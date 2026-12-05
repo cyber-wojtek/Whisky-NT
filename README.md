@@ -24,11 +24,13 @@ The objective is to reproduce the actual semantics expected by Windows binaries,
 
 ## Architecture
 
-Whisky's current architecture supersedes its original ptrace-based syscall-supervision implementation.
+Whisky implements a unified Windows NT execution environment integrated directly into the Linux kernel.
 
-The original implementation demonstrated native Windows userspace execution and progressed through portions of Windows system initialization. However, the current architecture moves NT compatibility into a Linux-integrated execution environment, establishing a common foundation for Windows userspace and kernel-mode execution.
+Windows userspace and kernel-mode binaries are intended to operate within the same NT environment, sharing executive services, object namespaces, memory-management infrastructure, security semantics, and I/O facilities.
 
-The original ptrace implementation is no longer the architectural basis of Whisky.
+Windows machine code executes natively on the processor, while Whisky provides the underlying NT interfaces and execution semantics. Linux remains responsible for the underlying system resources.
+
+The architecture is centred around `whisky_ntmm`, which provides the kernel infrastructure for native Windows execution and implements the NT executive services required by Windows binaries.
 
 ### Linux kernel integration
 
