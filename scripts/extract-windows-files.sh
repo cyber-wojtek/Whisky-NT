@@ -91,6 +91,7 @@ declare -a required=(
     'System32/ntoskrnl.exe'
     'System32/hal.dll'
     'System32/ntdll.dll'
+    'System32/PSHED.DLL'
     'System32/drivers/wmilib.sys'
     'System32/drivers/partmgr.sys'
     'System32/drivers/acpi.sys'

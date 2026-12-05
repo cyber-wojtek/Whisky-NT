@@ -128,6 +128,7 @@
 #define WHISKY_NT_STATUS_BUFFER_TOO_SMALL 0xc0000023UL
 #define WHISKY_NT_STATUS_NO_MORE_ENTRIES 0x8000001aUL
 #define WHISKY_NT_STATUS_BUFFER_OVERFLOW 0x80000005UL
+#define WHISKY_NT_STATUS_NO_MORE_ENTRIES 0x8000001aUL
 #define WHISKY_NT_STATUS_VERIFY_REQUIRED 0x80000016UL
 #define WHISKY_NT_STATUS_DATATYPE_MISALIGNMENT 0x80000002UL
 #define WHISKY_NT_STATUS_OBJECT_NAME_INVALID 0xc0000033UL
@@ -266,6 +267,7 @@ static bool whisky_memory_policy_initialized;
 #define WHISKY_NT_POOL_RAISE_IF_FAILURE 0x10U
 #define WHISKY_NT_POOL_NX 0x200U
 #define WHISKY_NT_POOL_CACHE_ALIGNED 4U
+#define WHISKY_NT_POOL_COLD_ALLOCATION 0x100U
 #define WHISKY_NT_POOL_SESSION 0x20U
 #define WHISKY_NT_POOL_MAGIC 0x594b4f50U
 #define WHISKY_NT_POOL_TAG_STRING 0x67727453U
@@ -348,6 +350,12 @@ static void *WHISKY_NT_MS_ABI whisky_nt_HalGetAcpiTable(
 static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheckEx(
     u32 code, unsigned long parameter1, unsigned long parameter2,
     unsigned long parameter3, unsigned long parameter4);
+static u8 WHISKY_NT_MS_ABI whisky_nt_VslGetSecurePciEnabled(void);
+static u8 WHISKY_NT_MS_ABI
+whisky_nt_VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
+    u32 segment, u8 bus, u8 device, u8 function);
+static void WHISKY_NT_MS_ABI whisky_nt_VslQuerySecureDevice(
+    const void *device_id, void *query_result);
 static struct whisky_task_context *whisky_find_task_context_rcu(
     struct task_struct *task);
 static struct whisky_nt_object *whisky_reference_native_body(
@@ -576,7 +584,8 @@ static bool whisky_nt_pool_is_valid_type(u32 pool_type)
 
     return valid_base &&
            !(pool_type & ~(0x0fU | WHISKY_NT_POOL_RAISE_IF_FAILURE |
-                           WHISKY_NT_POOL_SESSION | WHISKY_NT_POOL_NX));
+                           WHISKY_NT_POOL_SESSION | WHISKY_NT_POOL_NX |
+                           WHISKY_NT_POOL_COLD_ALLOCATION));
 }
 
 static bool whisky_nt_pool_is_executable(u32 pool_type)
@@ -2766,6 +2775,7 @@ struct whisky_registry_value_table {
     struct list_head values;
     struct list_head change_waiters;
     u64 value_generation;
+    u64 last_write_time_100ns;
 };
 
 struct whisky_registry_change_waiter {
@@ -5906,6 +5916,12 @@ static void whisky_registry_value_put(struct whisky_registry_value *value)
     kfree(value);
 }
 
+static u64 whisky_registry_current_time_100ns(void)
+{
+    return div_u64(ktime_get_real_ns(), 100) +
+           116444736000000000ULL;
+}
+
 static bool whisky_registry_delete_value(
     struct whisky_registry_value_table *table, const u16 *name, u16 length)
 {
@@ -5919,6 +5935,7 @@ static bool whisky_registry_delete_value(
         rb_erase(&value->index_node, &table->index);
         list_del(&value->node);
         ++table->value_generation;
+        table->last_write_time_100ns = whisky_registry_current_time_100ns();
     }
     mutex_unlock(&table->lock);
     whisky_registry_value_put(value);
@@ -5934,6 +5951,7 @@ static void whisky_registry_replace_values(
 
     mutex_lock(&table->lock);
     ++table->value_generation;
+    table->last_write_time_100ns = whisky_registry_current_time_100ns();
     for (size_t i = 0; i < count; ++i) {
         struct whisky_registry_value *value = values[i];
         struct rb_node *existing = rb_find_add(
@@ -7454,6 +7472,12 @@ struct whisky_nt_export {
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenKey(
     unsigned long *handle, u32 access,
     const struct whisky_nt_object_attributes_header *attributes);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryKey(
+    unsigned long handle, u32 information_class, void *information,
+    u32 length, u32 *result_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwEnumerateValueKey(
+    unsigned long handle, u32 index, u32 information_class,
+    void *information, u32 length, u32 *result_length);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwClose(unsigned long handle);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryValueKey(
     unsigned long handle, const struct whisky_nt_kernel_unicode_string *name,
@@ -7486,6 +7510,32 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlQueryRegistryValues(
     void *environment);
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlStringFromGUID(
     const u8 *guid, struct whisky_nt_kernel_unicode_string *string);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlInitializeBitMap(
+    void *bitmap_header, u32 *bitmap_buffer, u32 size_of_bitmap);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearAllBits(void *bitmap_header);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetBits(
+    void *bitmap_header, u32 starting_index, u32 number_to_set);
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlAreBitsClear(
+    void *bitmap_header, u32 starting_index, u32 length);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearBits(
+    void *bitmap_header, u32 starting_index, u32 number_to_clear);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetBit(void *bitmap_header,
+                                                  u32 bit_number);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindSetBits(
+    void *bitmap_header, u32 number_to_find, u32 hint_index);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNumberOfClearBits(
+    void *bitmap_header);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetAllBits(void *bitmap_header);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlCopyBitMap(
+    void *source_header, void *destination_header, u32 destination_index);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindLeastSignificantBit(u64 value);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindMostSignificantBit(u64 value);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNumberOfSetBitsUlongPtr(
+    uintptr_t value);
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlTestBit(void *bitmap_header,
+                                                u32 bit_number);
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearBit(void *bitmap_header,
+                                                   u32 bit_number);
 static u8 WHISKY_NT_MS_ABI whisky_nt_MmIsDriverVerifying(void *driver_object);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeQueryTimeIncrement(void);
 static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeSpinLock(u64 *spin_lock);
@@ -7513,6 +7563,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KsrQueryMetadata(
 static u32 WHISKY_NT_MS_ABI whisky_nt_KsrPersistMetadata(
     const void *guid, u32 type, const void *buffer, u32 buffer_length,
     u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrClaimPersistedMemory(
+    const void *guid, const void *claim, void *memory, u32 flags,
+    u32 option, u32 *required_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrMdlToMemoryRuns(
+    void *mdl, void *runs, u32 run_capacity, u32 *required_runs);
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrPersistMemory(
+    const void *guid, const void *runs, u32 run_count, void *metadata);
 static void WHISKY_NT_MS_ABI whisky_nt_KsrFreePersistedMemoryBlock(
     const void *guid, void *address, u32 flags);
 static void WHISKY_NT_MS_ABI whisky_nt_KsrFreePersistedMemory(
@@ -7569,6 +7626,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_C_specific_handler(
 
 static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeBugCheckEx", whisky_nt_KeBugCheckEx },
+    { "VslGetSecurePciEnabled", whisky_nt_VslGetSecurePciEnabled },
+    { "VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma",
+      whisky_nt_VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma },
+    { "VslQuerySecureDevice", whisky_nt_VslQuerySecureDevice },
     { "__C_specific_handler", whisky_nt_C_specific_handler },
     { "RtlInitUnicodeString", whisky_nt_RtlInitUnicodeString },
     { "MmGetSystemRoutineAddress", whisky_nt_MmGetSystemRoutineAddress },
@@ -7576,6 +7637,22 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlGetVersion", whisky_nt_RtlGetVersion },
     { "RtlQueryRegistryValues", whisky_nt_RtlQueryRegistryValues },
     { "RtlStringFromGUID", whisky_nt_RtlStringFromGUID },
+    { "RtlInitializeBitMap", whisky_nt_RtlInitializeBitMap },
+    { "RtlClearAllBits", whisky_nt_RtlClearAllBits },
+    { "RtlSetBits", whisky_nt_RtlSetBits },
+    { "RtlAreBitsClear", whisky_nt_RtlAreBitsClear },
+    { "RtlClearBits", whisky_nt_RtlClearBits },
+    { "RtlSetBit", whisky_nt_RtlSetBit },
+    { "RtlFindSetBits", whisky_nt_RtlFindSetBits },
+    { "RtlNumberOfClearBits", whisky_nt_RtlNumberOfClearBits },
+    { "RtlSetAllBits", whisky_nt_RtlSetAllBits },
+    { "RtlCopyBitMap", whisky_nt_RtlCopyBitMap },
+    { "RtlFindLeastSignificantBit", whisky_nt_RtlFindLeastSignificantBit },
+    { "RtlFindMostSignificantBit", whisky_nt_RtlFindMostSignificantBit },
+    { "RtlNumberOfSetBitsUlongPtr",
+      whisky_nt_RtlNumberOfSetBitsUlongPtr },
+    { "RtlTestBit", whisky_nt_RtlTestBit },
+    { "RtlClearBit", whisky_nt_RtlClearBit },
     { "MmIsDriverVerifying", whisky_nt_MmIsDriverVerifying },
     { "KeQueryTimeIncrement", whisky_nt_KeQueryTimeIncrement },
     { "KeInitializeSpinLock", whisky_nt_KeInitializeSpinLock },
@@ -7614,6 +7691,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlQueryRegistryValuesEx", whisky_nt_RtlQueryRegistryValuesEx },
     { "RtlCheckRegistryKey", whisky_nt_RtlCheckRegistryKey },
     { "ZwOpenKey", whisky_nt_ZwOpenKey },
+    { "ZwQueryKey", whisky_nt_ZwQueryKey },
+    { "ZwEnumerateValueKey", whisky_nt_ZwEnumerateValueKey },
     { "ZwClose", whisky_nt_ZwClose },
     { "ZwQueryValueKey", whisky_nt_ZwQueryValueKey },
     { "ZwSetValueKey", whisky_nt_ZwSetValueKey },
@@ -7843,6 +7922,32 @@ static __noreturn void whisky_nt_bugcheck(u32 code, unsigned long parameter)
     for (;;)
         cpu_relax();
 #endif
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_VslGetSecurePciEnabled(void)
+{
+    return 0;
+}
+
+static u8 WHISKY_NT_MS_ABI
+whisky_nt_VslGetSecurePciDeviceAlternateFunctionNumberForVtl0Dma(
+    u32 segment, u8 bus, u8 device, u8 function)
+{
+    (void)segment;
+    (void)bus;
+    (void)device;
+    (void)function;
+    return 0xff;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_VslQuerySecureDevice(
+    const void *device_id, void *query_result)
+{
+    u8 result[16] = {};
+
+    if (!device_id || !query_result)
+        return;
+    whisky_copy_to_kernel_nofault(query_result, result, sizeof(result));
 }
 
 static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheckEx(
@@ -8403,6 +8508,7 @@ static struct whisky_nt_object *whisky_alloc_native_object(
         mutex_init(&table->lock);
         table->index = RB_ROOT;
         INIT_LIST_HEAD(&table->values);
+        table->last_write_time_100ns = whisky_registry_current_time_100ns();
         object->registry_values = table;
     }
     refcount_set(&object->refs, 1);
@@ -9454,9 +9560,6 @@ static bool whisky_pe_cfg_policy_enabled(u32 request_flags, u32 guard_flags)
                        (WHISKY_NTMM_PE_GUARD_CF_INSTRUMENTED |
                         WHISKY_NTMM_PE_GUARD_CF_TABLE_PRESENT);
 
-    if (request_flags & WHISKY_NTMM_PE_EXPORT_PROVIDER)
-        return false;
-
     if (request_flags & WHISKY_NTMM_PE_USER_IMAGE) {
         int override = READ_ONCE(whisky_cfg_user_override);
 
@@ -9749,6 +9852,218 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlQueryRegistryValues(
     return whisky_nt_RtlQueryRegistryValuesEx(relative_to, path, table, context);
 }
 
+static void WHISKY_NT_MS_ABI whisky_nt_RtlInitializeBitMap(
+    void *bitmap_header, u32 *bitmap_buffer, u32 size_of_bitmap)
+{
+    struct {
+        u32 size_of_bitmap;
+        u32 alignment;
+        u32 *buffer;
+    } *header = bitmap_header;
+
+    header->size_of_bitmap = size_of_bitmap;
+    header->buffer = bitmap_buffer;
+}
+
+struct whisky_nt_rtl_bitmap {
+    u32 size_of_bitmap;
+    u32 alignment;
+    u32 *buffer;
+};
+static_assert(sizeof(struct whisky_nt_rtl_bitmap) == 16);
+
+static u8 *whisky_nt_bitmap_bytes(void *bitmap_header)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+
+    return (u8 *)bitmap->buffer;
+}
+
+static bool whisky_nt_bitmap_test(const u8 *buffer, u32 bit_number)
+{
+    return !!(buffer[bit_number >> 3] & BIT(bit_number & 7));
+}
+
+static void whisky_nt_bitmap_write(u8 *buffer, u32 bit_number, bool value)
+{
+    u8 mask = BIT(bit_number & 7);
+
+    if (value)
+        buffer[bit_number >> 3] |= mask;
+    else
+        buffer[bit_number >> 3] &= ~mask;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearAllBits(void *bitmap_header)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+    size_t bytes = DIV_ROUND_UP(bitmap->size_of_bitmap, 32) * sizeof(u32);
+
+    memset(bitmap->buffer, 0, bytes);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetBits(
+    void *bitmap_header, u32 starting_index, u32 number_to_set)
+{
+    u8 *buffer = whisky_nt_bitmap_bytes(bitmap_header);
+    u32 bit_number;
+
+    for (bit_number = starting_index;
+         bit_number < starting_index + number_to_set; ++bit_number)
+        whisky_nt_bitmap_write(buffer, bit_number, true);
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlAreBitsClear(
+    void *bitmap_header, u32 starting_index, u32 length)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+    u8 *buffer = whisky_nt_bitmap_bytes(bitmap_header);
+    u32 bit_number;
+
+    if (!length || starting_index >= bitmap->size_of_bitmap ||
+        length > bitmap->size_of_bitmap - starting_index)
+        return 0;
+    for (bit_number = starting_index;
+         bit_number < starting_index + length; ++bit_number) {
+        if (whisky_nt_bitmap_test(buffer, bit_number))
+            return 0;
+    }
+    return 1;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearBits(
+    void *bitmap_header, u32 starting_index, u32 number_to_clear)
+{
+    u8 *buffer = whisky_nt_bitmap_bytes(bitmap_header);
+    u32 bit_number;
+
+    for (bit_number = starting_index;
+         bit_number < starting_index + number_to_clear; ++bit_number)
+        whisky_nt_bitmap_write(buffer, bit_number, false);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetBit(void *bitmap_header,
+                                                  u32 bit_number)
+{
+    whisky_nt_bitmap_write(whisky_nt_bitmap_bytes(bitmap_header), bit_number,
+                           true);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindSetBits(
+    void *bitmap_header, u32 number_to_find, u32 hint_index)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+    u8 *buffer = whisky_nt_bitmap_bytes(bitmap_header);
+    u32 first = hint_index < bitmap->size_of_bitmap ? hint_index : 0;
+    u32 limit = bitmap->size_of_bitmap;
+    u32 run_start;
+    u32 run_length = 0;
+    u32 bit_number;
+
+    if (!number_to_find)
+        return first & ~7U;
+    for (bit_number = first; bit_number < limit; ++bit_number) {
+        if (whisky_nt_bitmap_test(buffer, bit_number)) {
+            if (!run_length)
+                run_start = bit_number;
+            if (++run_length == number_to_find)
+                return run_start;
+        } else {
+            run_length = 0;
+        }
+    }
+    run_length = 0;
+    for (bit_number = 0; bit_number < first; ++bit_number) {
+        if (whisky_nt_bitmap_test(buffer, bit_number)) {
+            if (!run_length)
+                run_start = bit_number;
+            if (++run_length == number_to_find)
+                return run_start;
+        } else {
+            run_length = 0;
+        }
+    }
+    return bitmap->size_of_bitmap;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNumberOfClearBits(
+    void *bitmap_header)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+    u32 clear_bits = 0;
+    u32 bit_number;
+
+    for (bit_number = 0; bit_number < bitmap->size_of_bitmap; ++bit_number)
+        clear_bits += !whisky_nt_bitmap_test(
+            (const u8 *)bitmap->buffer, bit_number);
+    return clear_bits;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlSetAllBits(void *bitmap_header)
+{
+    struct whisky_nt_rtl_bitmap *bitmap = bitmap_header;
+    size_t bytes = DIV_ROUND_UP(bitmap->size_of_bitmap, 32) * sizeof(u32);
+
+    memset(bitmap->buffer, 0xff, bytes);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlCopyBitMap(
+    void *source_header, void *destination_header, u32 destination_index)
+{
+    struct whisky_nt_rtl_bitmap *source = source_header;
+    struct whisky_nt_rtl_bitmap *destination = destination_header;
+    u8 *source_buffer = (u8 *)source->buffer;
+    u8 *destination_buffer = (u8 *)destination->buffer;
+    u32 bit_count;
+    u32 offset;
+
+    if (destination_index >= destination->size_of_bitmap)
+        return;
+    bit_count = min(source->size_of_bitmap,
+                    destination->size_of_bitmap - destination_index);
+    if (source_buffer == destination_buffer && destination_index)
+        for (offset = bit_count; offset > 0; --offset)
+            whisky_nt_bitmap_write(destination_buffer,
+                                   destination_index + offset - 1,
+                                   whisky_nt_bitmap_test(source_buffer,
+                                                         offset - 1));
+    else
+        for (offset = 0; offset < bit_count; ++offset)
+            whisky_nt_bitmap_write(destination_buffer,
+                                   destination_index + offset,
+                                   whisky_nt_bitmap_test(source_buffer, offset));
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindLeastSignificantBit(u64 value)
+{
+    return value ? __ffs64(value) : U32_MAX;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlFindMostSignificantBit(u64 value)
+{
+    return value ? fls64(value) - 1 : U32_MAX;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNumberOfSetBitsUlongPtr(
+    uintptr_t value)
+{
+    return hweight_long(value);
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlTestBit(void *bitmap_header,
+                                                u32 bit_number)
+{
+    return whisky_nt_bitmap_test(whisky_nt_bitmap_bytes(bitmap_header),
+                                 bit_number);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlClearBit(void *bitmap_header,
+                                                   u32 bit_number)
+{
+    whisky_nt_bitmap_write(whisky_nt_bitmap_bytes(bitmap_header), bit_number,
+                           false);
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlStringFromGUID(
     const u8 *guid, struct whisky_nt_kernel_unicode_string *string)
 {
@@ -9756,17 +10071,25 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlStringFromGUID(
     struct whisky_nt_kernel_unicode_string captured;
     u16 *buffer;
     int characters;
+    u32 status;
 
+    whisky_nt_xstate_suspend();
     if (!guid || !string || copy_from_kernel_nofault(
-            &captured, string, sizeof(captured)))
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            &captured, string, sizeof(captured))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto out;
+    }
     characters = whisky_nt_guid_ascii(guid, ascii);
-    if (characters != 38)
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (characters != 38) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto out;
+    }
     buffer = whisky_nt_pool_allocate(WHISKY_NT_POOL_PAGED,
                                      40 * sizeof(u16), 0x67725547U);
-    if (!buffer)
-        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    if (!buffer) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
     for (int index = 0; index < characters; ++index)
         buffer[index] = ascii[index];
     buffer[characters] = 0;
@@ -9777,9 +10100,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlStringFromGUID(
     if (whisky_copy_to_kernel_nofault(string, &captured, sizeof(captured))) {
         whisky_nt_pool_free(buffer, 0, false,
                             (unsigned long)__builtin_return_address(0));
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto out;
     }
-    return WHISKY_NT_STATUS_SUCCESS;
+    status = WHISKY_NT_STATUS_SUCCESS;
+out:
+    whisky_nt_xstate_resume();
+    return status;
 }
 
 static u8 WHISKY_NT_MS_ABI whisky_nt_MmIsDriverVerifying(void *driver_object)
@@ -9963,6 +10290,39 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KsrPersistMetadata(
     return WHISKY_NT_STATUS_NOT_SUPPORTED;
 }
 
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrClaimPersistedMemory(
+    const void *guid, const void *claim, void *memory, u32 flags,
+    u32 option, u32 *required_length)
+{
+    (void)guid;
+    (void)claim;
+    (void)memory;
+    (void)flags;
+    (void)option;
+    (void)required_length;
+    return WHISKY_NT_STATUS_NOT_SUPPORTED;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrMdlToMemoryRuns(
+    void *mdl, void *runs, u32 run_capacity, u32 *required_runs)
+{
+    (void)mdl;
+    (void)runs;
+    (void)run_capacity;
+    (void)required_runs;
+    return WHISKY_NT_STATUS_NOT_SUPPORTED;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_KsrPersistMemory(
+    const void *guid, const void *runs, u32 run_count, void *metadata)
+{
+    (void)guid;
+    (void)runs;
+    (void)run_count;
+    (void)metadata;
+    return WHISKY_NT_STATUS_NOT_SUPPORTED;
+}
+
 static void WHISKY_NT_MS_ABI whisky_nt_KsrFreePersistedMemoryBlock(
     const void *guid, void *address, u32 flags)
 {
@@ -9984,10 +10344,13 @@ static void *whisky_pe_find_ksr_export(const u8 *symbol_name,
 {
     if (by_ordinal) {
         switch (ordinal) {
+        case 0: return whisky_nt_KsrClaimPersistedMemory;
         case 3: return whisky_nt_KsrEnumeratePersistedMemory;
         case 5: return whisky_nt_KsrFreePersistedMemory;
         case 6: return whisky_nt_KsrFreePersistedMemoryBlock;
         case 7: return whisky_nt_KsrGetFirmwareInformation;
+        case 11: return whisky_nt_KsrMdlToMemoryRuns;
+        case 17: return whisky_nt_KsrPersistMemory;
         case 20: return whisky_nt_KsrPersistMetadata;
         case 21: return whisky_nt_KsrQueryMetadata;
         default: return NULL;
@@ -10005,6 +10368,15 @@ static void *whisky_pe_find_ksr_export(const u8 *symbol_name,
     if (whisky_pe_ascii_equal(symbol_name, symbol_length,
                               "KsrGetFirmwareInformation"))
         return whisky_nt_KsrGetFirmwareInformation;
+    if (whisky_pe_ascii_equal(symbol_name, symbol_length,
+                              "KsrClaimPersistedMemory"))
+        return whisky_nt_KsrClaimPersistedMemory;
+    if (whisky_pe_ascii_equal(symbol_name, symbol_length,
+                              "KsrMdlToMemoryRuns"))
+        return whisky_nt_KsrMdlToMemoryRuns;
+    if (whisky_pe_ascii_equal(symbol_name, symbol_length,
+                              "KsrPersistMemory"))
+        return whisky_nt_KsrPersistMemory;
     if (whisky_pe_ascii_equal(symbol_name, symbol_length,
                               "KsrPersistMetadata"))
         return whisky_nt_KsrPersistMetadata;
@@ -20354,6 +20726,282 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwClose(unsigned long handle)
     return status;
 }
 
+enum whisky_nt_key_information_class {
+    WHISKY_NT_KEY_BASIC_INFORMATION,
+    WHISKY_NT_KEY_NODE_INFORMATION,
+    WHISKY_NT_KEY_FULL_INFORMATION,
+    WHISKY_NT_KEY_NAME_INFORMATION,
+    WHISKY_NT_KEY_CACHED_INFORMATION,
+    WHISKY_NT_KEY_FLAGS_INFORMATION,
+    WHISKY_NT_KEY_VIRTUALIZATION_INFORMATION,
+};
+
+struct whisky_nt_key_basic_information {
+    u64 last_write_time;
+    u32 title_index;
+    u32 name_length;
+};
+
+struct whisky_nt_key_node_information {
+    u64 last_write_time;
+    u32 title_index;
+    u32 class_offset;
+    u32 class_length;
+    u32 name_length;
+};
+
+struct whisky_nt_key_full_information {
+    u64 last_write_time;
+    u32 title_index;
+    u32 class_offset;
+    u32 class_length;
+    u32 subkeys;
+    u32 max_name_length;
+    u32 max_class_length;
+    u32 values;
+    u32 max_value_name_length;
+    u32 max_value_data_length;
+};
+static_assert(sizeof(struct whisky_nt_key_full_information) == 0x30);
+
+struct whisky_nt_key_cached_information {
+    u64 last_write_time;
+    u32 title_index;
+    u32 subkeys;
+    u32 max_name_length;
+    u32 max_class_length;
+    u32 values;
+    u32 max_value_name_length;
+    u32 max_value_data_length;
+    u32 name_length;
+};
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryKey(
+    unsigned long handle, u32 information_class, void *information,
+    u32 length, u32 *result_length)
+{
+    struct whisky_task_context *context;
+    struct whisky_nt_object *key;
+    struct whisky_nt_object *child;
+    struct whisky_nt_object **ancestors = NULL;
+    struct whisky_registry_value_table *table;
+    struct whisky_registry_value *value;
+    struct whisky_nt_key_full_information full = {};
+    u16 *full_name = NULL;
+    u32 full_name_length = 0;
+    u32 name_length;
+    u32 fixed_length;
+    u32 required_length;
+    u32 status;
+    void *buffer = NULL;
+    u32 output_name_offset = 0;
+    u32 subkey_count = 0;
+    size_t ancestor_count = 0;
+
+    if (information_class > WHISKY_NT_KEY_VIRTUALIZATION_INFORMATION)
+        return 0xc0000003U;
+    if (length && !information)
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    whisky_nt_xstate_suspend();
+    context = whisky_find_task_context_get(current);
+    key = whisky_reference_handle(context ? context->process : NULL,
+                                  handle, WHISKY_NT_OBJECT_KEY,
+                                  WHISKY_NT_KEY_QUERY_VALUE, true, &status);
+    if (!key)
+        goto out;
+
+    mutex_lock(&whisky_nt_namespace_lock);
+    name_length = key->name_length;
+    for (child = key->children.next == &key->children ? NULL :
+         list_first_entry(&key->children, struct whisky_nt_object,
+                          namespace_node);
+         child; child = child->namespace_node.next == &key->children ? NULL :
+         list_entry(child->namespace_node.next, struct whisky_nt_object,
+                    namespace_node)) {
+        if (child->type == WHISKY_NT_OBJECT_KEY) {
+            ++subkey_count;
+            full.max_name_length = max_t(u32, full.max_name_length,
+                                         child->name_length);
+        }
+    }
+    if (information_class == WHISKY_NT_KEY_NAME_INFORMATION) {
+        struct whisky_nt_object *ancestor;
+
+        full_name_length = sizeof(u16);
+        for (ancestor = key; ancestor && ancestor != whisky_nt_root;
+             ancestor = ancestor->parent) {
+            if (ancestor_count == 256) {
+                status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+                mutex_unlock(&whisky_nt_namespace_lock);
+                goto release_key;
+            }
+            ++ancestor_count;
+            full_name_length += ancestor->name_length;
+            if (ancestor->parent != whisky_nt_root)
+                full_name_length += sizeof(u16);
+        }
+        full_name = kmalloc(full_name_length ?: sizeof(u16), GFP_KERNEL);
+        ancestors = kmalloc_array(ancestor_count, sizeof(*ancestors),
+                                  GFP_KERNEL);
+        if (!full_name || !ancestors) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            mutex_unlock(&whisky_nt_namespace_lock);
+            goto release_key;
+        }
+        {
+            size_t index = 0;
+            u32 offset = 0;
+
+            full_name[offset / sizeof(u16)] = '\\';
+            offset += sizeof(u16);
+            for (ancestor = key; ancestor && ancestor != whisky_nt_root;
+                 ancestor = ancestor->parent)
+                ancestors[index++] = ancestor;
+            while (index) {
+                ancestor = ancestors[--index];
+                memcpy((u8 *)full_name + offset, ancestor->name,
+                       ancestor->name_length);
+                offset += ancestor->name_length;
+                if (index) {
+                    full_name[offset / sizeof(u16)] = '\\';
+                    offset += sizeof(u16);
+                }
+            }
+            full_name_length = offset;
+        }
+    }
+    mutex_unlock(&whisky_nt_namespace_lock);
+
+    table = key->registry_values;
+    mutex_lock(&table->lock);
+    full.values = 0;
+    list_for_each_entry(value, &table->values, node) {
+        ++full.values;
+        full.max_value_name_length = max(full.max_value_name_length,
+                                         (u32)value->value_name_length);
+        full.max_value_data_length = max(full.max_value_data_length,
+                                         value->data_length);
+    }
+    full.last_write_time = table->last_write_time_100ns;
+    mutex_unlock(&table->lock);
+    full.subkeys = subkey_count;
+    full.max_class_length = 0;
+
+    switch (information_class) {
+    case WHISKY_NT_KEY_BASIC_INFORMATION:
+        fixed_length = sizeof(struct whisky_nt_key_basic_information);
+        output_name_offset = fixed_length;
+        required_length = fixed_length + name_length;
+        break;
+    case WHISKY_NT_KEY_NODE_INFORMATION:
+        fixed_length = sizeof(struct whisky_nt_key_node_information);
+        output_name_offset = fixed_length;
+        required_length = fixed_length + name_length;
+        break;
+    case WHISKY_NT_KEY_FULL_INFORMATION:
+        fixed_length = sizeof(full);
+        required_length = fixed_length;
+        break;
+    case WHISKY_NT_KEY_NAME_INFORMATION:
+        fixed_length = sizeof(u32);
+        output_name_offset = fixed_length;
+        required_length = fixed_length + full_name_length;
+        break;
+    case WHISKY_NT_KEY_CACHED_INFORMATION:
+        fixed_length = sizeof(struct whisky_nt_key_cached_information);
+        output_name_offset = fixed_length;
+        required_length = fixed_length + name_length;
+        break;
+    case WHISKY_NT_KEY_FLAGS_INFORMATION:
+    case WHISKY_NT_KEY_VIRTUALIZATION_INFORMATION:
+        fixed_length = sizeof(u32);
+        required_length = fixed_length;
+        break;
+    default:
+        status = 0xc0000003U;
+        goto release_key;
+    }
+    buffer = kzalloc(required_length ?: 1, GFP_KERNEL);
+    if (!buffer) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto release_key;
+    }
+    switch (information_class) {
+    case WHISKY_NT_KEY_BASIC_INFORMATION: {
+        struct whisky_nt_key_basic_information *basic = buffer;
+
+        basic->last_write_time = full.last_write_time;
+        basic->name_length = name_length;
+        if (name_length)
+            memcpy((u8 *)buffer + output_name_offset, key->name, name_length);
+        break;
+    }
+    case WHISKY_NT_KEY_NODE_INFORMATION: {
+        struct whisky_nt_key_node_information *node = buffer;
+
+        node->last_write_time = full.last_write_time;
+        node->name_length = name_length;
+        if (name_length)
+            memcpy((u8 *)buffer + output_name_offset, key->name, name_length);
+        break;
+    }
+    case WHISKY_NT_KEY_FULL_INFORMATION:
+        memcpy(buffer, &full, sizeof(full));
+        break;
+    case WHISKY_NT_KEY_NAME_INFORMATION:
+        *(u32 *)buffer = full_name_length;
+        if (full_name_length)
+            memcpy((u8 *)buffer + output_name_offset, full_name,
+                   full_name_length);
+        break;
+    case WHISKY_NT_KEY_CACHED_INFORMATION: {
+        struct whisky_nt_key_cached_information *cached = buffer;
+
+        cached->last_write_time = full.last_write_time;
+        cached->subkeys = full.subkeys;
+        cached->max_name_length = full.max_name_length;
+        cached->max_class_length = full.max_class_length;
+        cached->values = full.values;
+        cached->max_value_name_length = full.max_value_name_length;
+        cached->max_value_data_length = full.max_value_data_length;
+        cached->name_length = name_length;
+        if (name_length)
+            memcpy((u8 *)buffer + output_name_offset, key->name, name_length);
+        break;
+    }
+    case WHISKY_NT_KEY_FLAGS_INFORMATION:
+    case WHISKY_NT_KEY_VIRTUALIZATION_INFORMATION:
+        *(u32 *)buffer = 0;
+        break;
+    }
+    if (result_length && whisky_copy_to_kernel_nofault(
+            result_length, &required_length, sizeof(required_length))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto release_key;
+    }
+    if (length < fixed_length) {
+        status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+        goto release_key;
+    }
+    if (whisky_copy_to_kernel_nofault(information, buffer,
+                                      min(length, required_length))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto release_key;
+    }
+    status = length < required_length ? WHISKY_NT_STATUS_BUFFER_OVERFLOW :
+                                        WHISKY_NT_STATUS_SUCCESS;
+release_key:
+    kfree(buffer);
+    kfree(full_name);
+    kfree(ancestors);
+    whisky_object_put(key);
+out:
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
 enum whisky_nt_key_value_information_class {
     WHISKY_NT_KEY_VALUE_BASIC_INFORMATION,
     WHISKY_NT_KEY_VALUE_FULL_INFORMATION,
@@ -20539,6 +21187,68 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryValueKey(
     status = whisky_registry_query_value_key(
         context ? context->process : NULL, handle, name, information_class,
         buffer, length, result_length, true);
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwEnumerateValueKey(
+    unsigned long handle, u32 index, u32 information_class,
+    void *information, u32 length, u32 *result_length)
+{
+    struct whisky_task_context *context;
+    struct whisky_nt_object *key;
+    struct whisky_registry_value *value;
+    struct whisky_registry_value_table *table;
+    struct whisky_nt_kernel_unicode_string value_name = {};
+    u16 *name = NULL;
+    u32 value_index = 0;
+    u32 status;
+
+    whisky_nt_xstate_suspend();
+    context = whisky_find_task_context_get(current);
+    key = whisky_reference_handle(context ? context->process : NULL,
+                                  handle, WHISKY_NT_OBJECT_KEY,
+                                  WHISKY_NT_KEY_QUERY_VALUE, true, &status);
+    if (!key)
+        goto out;
+
+    table = key->registry_values;
+    mutex_lock(&table->lock);
+    list_for_each_entry(value, &table->values, node) {
+        if (value_index++ == index) {
+            name = kmalloc(value->value_name_length + sizeof(u16),
+                           GFP_KERNEL);
+            if (name) {
+                if (value->value_name_length)
+                    memcpy(name, value->value_name,
+                           value->value_name_length);
+                name[value->value_name_length / sizeof(u16)] = 0;
+                value_name.length = value->value_name_length;
+                value_name.maximum_length =
+                    value->value_name_length + sizeof(u16);
+                value_name.buffer = name;
+            }
+            break;
+        }
+    }
+    mutex_unlock(&table->lock);
+    if (!value_index || value_index <= index) {
+        status = WHISKY_NT_STATUS_NO_MORE_ENTRIES;
+        goto release_key;
+    }
+    if (!name) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto release_key;
+    }
+    status = whisky_registry_query_value_key(
+        context ? context->process : NULL, handle, &value_name,
+        information_class, information, length, result_length, true);
+release_key:
+    kfree(name);
+    whisky_object_put(key);
+out:
     if (context)
         whisky_context_put(context);
     whisky_nt_xstate_resume();
