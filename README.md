@@ -253,7 +253,7 @@ The reference UUP Dump entry is:
 
 https://uupdump.net/selectlang.php?id=baa6fbf9-7467-4ffa-8a30-289aad2d9aa5
 
-The required target is Windows 10 22H2, build 19045.2965, AMD64.
+The current compatibility target is Windows 10 22H2, build 19045.2965, AMD64. The download script remains pinned to the originally selected UUP Dump identifier for build 19045.6456. It will not silently switch builds. To test against 19045.2965, provide an authorized ISO for that build and run the extraction script with `ALLOW_UNVERIFIED_ISO=1`.
 
 Do not silently substitute another Windows release when reproducing build-specific compatibility results.
 
@@ -293,6 +293,8 @@ This script is a temporary environment preparation mechanism and is intended to 
 The driver graph test can run the `partmgr.sys` path, the ACPI path, the PCI path, or a combined ACPI/PCI path. The ACPI and PCI paths use `WppRecorder.sys` and `PSHED.DLL` as import providers. Pass the extracted `windows/C/Windows` directory as the Windows root argument. See the test's usage output for the exact argument order for each path.
 
 Some driver graph invocations also accept a Whisky Registry snapshot. The test expects its own `WHRG` binary format and stages the recorded values into the emulated Registry before starting drivers. The extraction script does not generate this snapshot from the Windows SYSTEM hive, and this repository does not yet include a converter for that format. The snapshot must be produced separately by compatible development tooling.
+
+The driver graph test can also load the NT Executive Metrics catalog from an `errata.inf` file. Set `WHISKY_EM_DATABASE` to the path of an authorized copy of that file before running the test. The file is optional for test paths that do not exercise Executive Metrics. The extractor does not copy or synthesize it.
 
 Refer to the scripts for their arguments, dependencies, and output configuration.
 

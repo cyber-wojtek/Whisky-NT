@@ -319,9 +319,11 @@ int main(int argc, char **argv)
     struct whisky_ntmm_pe_load *images[7];
     void *kernel_data = NULL, *hal_data = NULL, *wmilib_data = NULL,
          *wpp_data = NULL, *partmgr_data = NULL, *pshed_data = NULL,
-         *pci_data = NULL;
+         *pci_data = NULL, *em_data = NULL;
     size_t kernel_size, hal_size, wmilib_size, wpp_size = 0, partmgr_size;
-    size_t pshed_size = 0, pci_size = 0;
+    size_t pshed_size = 0, pci_size = 0, em_size = 0;
+    struct whisky_ntmm_em_database em_database = {};
+    const char *em_database_path = getenv("WHISKY_EM_DATABASE");
     uint16_t driver_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'P', 'a', 'r', 't', 'm', 'g', 'r', 0
     };
@@ -396,6 +398,8 @@ int main(int argc, char **argv)
     read_image(argv[1], &kernel_data, &kernel_size);
     read_image(argv[2], &hal_data, &hal_size);
     read_image(argv[3], &wmilib_data, &wmilib_size);
+    if (em_database_path)
+        read_image(em_database_path, &em_data, &em_size);
     if (acpi_mode || pshed_mode) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         fprintf(stderr, "reading WppRecorder %s\n", argv[4]);
@@ -455,8 +459,27 @@ int main(int argc, char **argv)
     selector = SYSCALL_DISPATCH_FILTER_BLOCK;
     trace_progress("staging export providers\n");
     stage(fd, gateway, "ntoskrnl.exe", kernel_data, kernel_size,
-          WHISKY_NTMM_PE_EXPORT_PROVIDER, &kernel,
+          WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
+              WHISKY_NTMM_PE_EXECUTABLE, &kernel,
           "\\SystemRoot\\System32\\ntoskrnl.exe");
+    if (em_data) {
+        em_database.data = (uintptr_t)em_data;
+        em_database.length = em_size;
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        long em_result = gateway_call(gateway, SYS_ioctl, fd,
+                                      WHISKY_NTMM_EM_DATABASE,
+                                      (long)(uintptr_t)&em_database);
+        if (em_result) {
+            int em_errno = errno;
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "EM database ioctl=%ld errno=%d length=%u\n",
+                    em_result, em_errno, em_database.length);
+            perror("load NT executive metrics database");
+            return 1;
+        }
+        selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        trace_progress("loaded NT executive metrics catalogs from errata.inf\n");
+    }
     stage(fd, gateway, "hal.dll", hal_data, hal_size,
           WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER, &hal,
           "\\SystemRoot\\System32\\hal.dll");
@@ -651,6 +674,7 @@ int main(int argc, char **argv)
     free(partmgr_data);
     free(pshed_data);
     free(pci_data);
+    free(em_data);
     (void)start;
     return 0;
 }

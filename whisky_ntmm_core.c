@@ -102,6 +102,7 @@
 #define WHISKY_NT_STATUS_INVALID_HANDLE 0xc0000008UL
 #define WHISKY_NT_STATUS_INVALID_SYSTEM_SERVICE 0xc000001cUL
 #define WHISKY_NT_STATUS_INVALID_PARAMETER 0xc000000dUL
+#define WHISKY_NT_STATUS_INVALID_IMAGE_FORMAT 0xc000007bUL
 #define WHISKY_NT_STATUS_FILE_CORRUPT_ERROR 0xc0000102UL
 #define WHISKY_NT_STATUS_UNSUCCESSFUL 0xc0000001UL
 #define WHISKY_NT_STATUS_ACCESS_VIOLATION 0xc0000005UL
@@ -123,6 +124,9 @@
 #define WHISKY_NT_STATUS_OBJECT_PATH_SYNTAX_BAD 0xc000003bUL
 #define WHISKY_NT_STATUS_SHARING_VIOLATION 0xc0000043UL
 #define WHISKY_NT_STATUS_NOT_SUPPORTED 0xc00000bbUL
+#define WHISKY_NT_STATUS_NOT_FOUND 0xc0000225UL
+#define WHISKY_NT_STATUS_PROCEDURE_NOT_FOUND 0xc000007aUL
+#define WHISKY_NT_STATUS_ALREADY_REGISTERED 0xc0000718UL
 #define WHISKY_NT_STATUS_NO_MEMORY 0xc0000017UL
 #define WHISKY_NT_STATUS_NAME_TOO_LONG 0xc0000106UL
 #define WHISKY_NT_STATUS_BUFFER_TOO_SMALL 0xc0000023UL
@@ -558,6 +562,9 @@ extern void whisky_call_nt_dpc(void *target, void *dpc, void *context,
                                void *system_argument1,
                                void *system_argument2);
 static void whisky_image_put(struct whisky_nt_image *image);
+static bool whisky_image_get(struct whisky_nt_image *image);
+static bool whisky_module_name_equal(const char *left, const u8 *right,
+                                    size_t right_length);
 static bool whisky_image_claim_callback(const void *callback,
                                         struct whisky_nt_image **owner);
 static void whisky_image_release_callback(struct whisky_nt_image *owner);
@@ -2944,6 +2951,12 @@ extern u32 whisky_call_nt_notification(void *target, void *notification,
 extern u32 whisky_call_nt_registry_callback(void *target, u32 notify_class,
                                             void *argument, void *context);
 static bool whisky_nt_guid_equal(const u8 left[16], const u8 right[16]);
+static u32 WHISKY_NT_MS_ABI whisky_nt_EmProviderRegister(
+    void *provider_owner, const void *provider_descriptors,
+    u32 provider_descriptor_count, const void *interface_descriptors,
+    u32 interface_descriptor_count, void **registration_out);
+static void WHISKY_NT_MS_ABI whisky_nt_EmProviderDeregister(
+    void *registration);
 static bool whisky_name_equal(const u16 *left, u16 left_length,
                               const u16 *right, u16 right_length);
 static void whisky_nt_pnp_node_put(struct whisky_nt_pnp_device_node *node);
@@ -3174,6 +3187,38 @@ struct whisky_nt_resource_state {
     bool exclusive;
     bool stopping;
 };
+
+struct whisky_nt_em_definition {
+    struct list_head node;
+    u8 guid[16];
+    char *name;
+    struct whisky_nt_em_provider *provider;
+};
+
+struct whisky_nt_em_provider {
+    struct list_head node;
+    refcount_t refs;
+    struct whisky_nt_object *owner;
+    u8 provider_guid[16];
+    u32 descriptor_count;
+    struct list_head interfaces;
+};
+
+struct whisky_nt_em_interface {
+    struct list_head node;
+    u8 guid[16];
+    void *callback;
+    void *context;
+    struct whisky_nt_image *callback_image;
+};
+
+static LIST_HEAD(whisky_nt_em_entry_types);
+static LIST_HEAD(whisky_nt_em_callbacks);
+static LIST_HEAD(whisky_nt_em_rule_types);
+static LIST_HEAD(whisky_nt_em_providers);
+static DEFINE_MUTEX(whisky_nt_em_lock);
+static bool whisky_nt_em_database_loaded;
+static void *whisky_nt_em_kernel_registration;
 
 static LIST_HEAD(whisky_nt_resources);
 static DEFINE_MUTEX(whisky_nt_resource_lock);
@@ -5769,6 +5814,532 @@ static bool whisky_nt_guid_equal(const u8 left[16], const u8 right[16])
     return !memcmp(left, right, 16);
 }
 
+static struct whisky_nt_em_definition *whisky_nt_em_find_definition_locked(
+    struct list_head *definitions, const u8 guid[16])
+{
+    struct whisky_nt_em_definition *definition;
+
+    list_for_each_entry(definition, definitions, node)
+        if (whisky_nt_guid_equal(definition->guid, guid))
+            return definition;
+    return NULL;
+}
+
+static int whisky_nt_em_guid_parse(const char *text, size_t length, u8 guid[16])
+{
+    u8 bytes[16];
+    unsigned int output = 0;
+    int high = -1;
+    size_t index;
+
+    if (length < 36 || text[0] != '{' || text[length - 1] != '}')
+        return -EINVAL;
+    for (index = 1; index + 1 < length; ++index) {
+        unsigned int nibble;
+        char character = text[index];
+
+        if (character == '-')
+            continue;
+        if (character >= '0' && character <= '9')
+            nibble = character - '0';
+        else if (character >= 'a' && character <= 'f')
+            nibble = character - 'a' + 10;
+        else if (character >= 'A' && character <= 'F')
+            nibble = character - 'A' + 10;
+        else
+            return -EINVAL;
+        if (high < 0) {
+            high = nibble;
+        } else {
+            if (output >= sizeof(bytes))
+                return -EINVAL;
+            bytes[output++] = (high << 4) | nibble;
+            high = -1;
+        }
+    }
+    if (output != sizeof(bytes) || high >= 0)
+        return -EINVAL;
+    guid[0] = bytes[3]; guid[1] = bytes[2];
+    guid[2] = bytes[1]; guid[3] = bytes[0];
+    guid[4] = bytes[5]; guid[5] = bytes[4];
+    guid[6] = bytes[7]; guid[7] = bytes[6];
+    memcpy(guid + 8, bytes + 8, 8);
+    return 0;
+}
+
+static void whisky_nt_em_free_definitions(struct list_head *definitions)
+{
+    struct whisky_nt_em_definition *definition, *next;
+
+    list_for_each_entry_safe(definition, next, definitions, node) {
+        list_del(&definition->node);
+        kfree(definition->name);
+        kfree(definition);
+    }
+}
+
+static unsigned int whisky_nt_em_definition_count(struct list_head *definitions)
+{
+    struct whisky_nt_em_definition *definition;
+    unsigned int count = 0;
+
+    list_for_each_entry(definition, definitions, node)
+        ++count;
+    return count;
+}
+
+static int whisky_nt_em_parse_definition_section(
+    struct list_head *definitions, const char *data, size_t length,
+    const char *section_name)
+{
+    char current_section[64] = {};
+    char *logical_line = kmalloc(4096, GFP_KERNEL);
+    size_t logical_length = 0;
+    size_t cursor = 0;
+    int result = 0;
+
+    if (!logical_line)
+        return -ENOMEM;
+    while (cursor < length) {
+        size_t line_start = cursor;
+        size_t line_length;
+        size_t end;
+        bool continued;
+
+        while (cursor < length && data[cursor] != '\n')
+            ++cursor;
+        line_length = cursor - line_start;
+        if (cursor < length)
+            ++cursor;
+        while (line_length && (data[line_start + line_length - 1] == '\r' ||
+                               data[line_start + line_length - 1] == ' ' ||
+                               data[line_start + line_length - 1] == '\t'))
+            --line_length;
+        if (!logical_length && line_length >= 2 &&
+            data[line_start] == '[' && data[line_start + line_length - 1] == ']') {
+            size_t name_length = line_length - 2;
+
+            if (name_length >= sizeof(current_section)) {
+                result = -EINVAL;
+                break;
+            }
+            memcpy(current_section, data + line_start + 1, name_length);
+            current_section[name_length] = 0;
+            continue;
+        }
+        if (strcasecmp(current_section, section_name)) {
+            logical_length = 0;
+            continue;
+        }
+        continued = line_length && data[line_start + line_length - 1] == '\\';
+        if (continued)
+            --line_length;
+        if (line_length > 4096 - logical_length) {
+            result = -E2BIG;
+            break;
+        }
+        memcpy(logical_line + logical_length, data + line_start, line_length);
+        logical_length += line_length;
+        if (continued)
+            continue;
+        logical_line[logical_length] = 0;
+        end = logical_length;
+        logical_length = 0;
+        while (end && (logical_line[end - 1] == ' ' ||
+                       logical_line[end - 1] == '\t'))
+            logical_line[--end] = 0;
+        char *line = logical_line;
+        while (*line == ' ' || *line == '\t')
+            ++line;
+        char *comment = strchr(line, ';');
+        if (comment)
+            *comment = 0;
+        end = strlen(line);
+        while (end && (line[end - 1] == ' ' || line[end - 1] == '\t'))
+            line[--end] = 0;
+        if (!end)
+            continue;
+        if (line[0] == '[' && line[end - 1] == ']') {
+            size_t name_length = end - 2;
+
+            if (name_length >= sizeof(current_section)) {
+                result = -EINVAL;
+                break;
+            }
+            memcpy(current_section, line + 1, name_length);
+            current_section[name_length] = 0;
+            continue;
+        }
+        if (strcasecmp(current_section, section_name))
+            continue;
+        char *equals = strchr(line, '=');
+        if (!equals)
+            continue;
+        *equals++ = 0;
+        char *name_end = line + strlen(line);
+        while (name_end > line && (name_end[-1] == ' ' || name_end[-1] == '\t'))
+            *--name_end = 0;
+        while (*equals == ' ' || *equals == '\t')
+            ++equals;
+        char *guid_end = strchr(equals, '}');
+        if (!guid_end || equals[0] != '{')
+            continue;
+        ++guid_end;
+        struct whisky_nt_em_definition *definition =
+            kzalloc(sizeof(*definition), GFP_KERNEL);
+        if (!definition) {
+            result = -ENOMEM;
+            break;
+        }
+        result = whisky_nt_em_guid_parse(equals, guid_end - equals,
+                                          definition->guid);
+        if (result) {
+            kfree(definition);
+            break;
+        }
+        definition->name = kstrdup(line, GFP_KERNEL);
+        if (!definition->name) {
+            kfree(definition);
+            result = -ENOMEM;
+            break;
+        }
+        INIT_LIST_HEAD(&definition->node);
+        list_add_tail(&definition->node, definitions);
+    }
+    kfree(logical_line);
+    return result;
+}
+
+static u32 whisky_nt_em_load_database(const void *data, u32 length)
+{
+    LIST_HEAD(entry_types);
+    LIST_HEAD(callbacks);
+    LIST_HEAD(rule_types);
+    int result;
+
+    if (!data || !length || length > 4 * 1024 * 1024)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    result = whisky_nt_em_parse_definition_section(
+        &entry_types, data, length, "EntryTypeGuidDef");
+    pr_info("whisky_ntmm: EM INF EntryTypeGuidDef status=%d count=%u\n",
+            result, whisky_nt_em_definition_count(&entry_types));
+    if (!result)
+        result = whisky_nt_em_parse_definition_section(
+            &callbacks, data, length, "CallbackGuidDef");
+    pr_info("whisky_ntmm: EM INF CallbackGuidDef status=%d count=%u\n",
+            result, whisky_nt_em_definition_count(&callbacks));
+    if (!result)
+        result = whisky_nt_em_parse_definition_section(
+            &rule_types, data, length, "RuleNameGuidDef");
+    pr_info("whisky_ntmm: EM INF RuleNameGuidDef status=%d count=%u\n",
+            result, whisky_nt_em_definition_count(&rule_types));
+    if (result || list_empty(&entry_types) || list_empty(&callbacks)) {
+        whisky_nt_em_free_definitions(&entry_types);
+        whisky_nt_em_free_definitions(&callbacks);
+        whisky_nt_em_free_definitions(&rule_types);
+        return result == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
+                                   WHISKY_NT_STATUS_INVALID_PARAMETER;
+    }
+    mutex_lock(&whisky_nt_em_lock);
+    if (whisky_nt_em_database_loaded) {
+        mutex_unlock(&whisky_nt_em_lock);
+        whisky_nt_em_free_definitions(&entry_types);
+        whisky_nt_em_free_definitions(&callbacks);
+        whisky_nt_em_free_definitions(&rule_types);
+        return WHISKY_NT_STATUS_ALREADY_REGISTERED;
+    }
+    list_splice_tail_init(&entry_types, &whisky_nt_em_entry_types);
+    list_splice_tail_init(&callbacks, &whisky_nt_em_callbacks);
+    list_splice_tail_init(&rule_types, &whisky_nt_em_rule_types);
+    whisky_nt_em_database_loaded = true;
+    mutex_unlock(&whisky_nt_em_lock);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 whisky_nt_em_reset_database(void)
+{
+    struct whisky_nt_em_provider *provider, *provider_next;
+    struct whisky_nt_em_definition *definition;
+    LIST_HEAD(retired_providers);
+    LIST_HEAD(retired_entry_types);
+    LIST_HEAD(retired_callbacks);
+    LIST_HEAD(retired_rules);
+    void *kernel_registration;
+
+    mutex_lock(&whisky_nt_em_lock);
+    kernel_registration = whisky_nt_em_kernel_registration;
+    whisky_nt_em_kernel_registration = NULL;
+    mutex_unlock(&whisky_nt_em_lock);
+    if (kernel_registration)
+        whisky_nt_EmProviderDeregister(kernel_registration);
+
+    mutex_lock(&whisky_nt_em_lock);
+    list_for_each_entry_safe(provider, provider_next, &whisky_nt_em_providers,
+                             node) {
+        list_del_init(&provider->node);
+        list_add_tail(&provider->node, &retired_providers);
+    }
+    list_for_each_entry(definition, &whisky_nt_em_entry_types, node)
+        definition->provider = NULL;
+    list_splice_init(&whisky_nt_em_entry_types, &retired_entry_types);
+    list_splice_init(&whisky_nt_em_callbacks, &retired_callbacks);
+    list_splice_init(&whisky_nt_em_rule_types, &retired_rules);
+    whisky_nt_em_database_loaded = false;
+    mutex_unlock(&whisky_nt_em_lock);
+
+    list_for_each_entry_safe(provider, provider_next, &retired_providers,
+                             node) {
+        struct whisky_nt_em_interface *interface, *interface_next;
+
+        list_del(&provider->node);
+        list_for_each_entry_safe(interface, interface_next,
+                                 &provider->interfaces, node) {
+            list_del(&interface->node);
+            whisky_image_release_callback(interface->callback_image);
+            kfree(interface);
+        }
+        whisky_object_put(provider->owner);
+        kfree(provider);
+    }
+    whisky_nt_em_free_definitions(&retired_entry_types);
+    whisky_nt_em_free_definitions(&retired_callbacks);
+    whisky_nt_em_free_definitions(&retired_rules);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 whisky_nt_em_initialize_kernel_provider(void)
+{
+    struct whisky_nt_image *kernel_image = NULL;
+    const void *interface_descriptors;
+    void *registration = NULL;
+    u32 status;
+
+    mutex_lock(&whisky_nt_image_lock);
+    list_for_each_entry(kernel_image, &whisky_nt_images, node) {
+        if (kernel_image->module_name &&
+            whisky_module_name_equal("ntoskrnl.exe",
+                                     (const u8 *)kernel_image->module_name,
+                                     strlen(kernel_image->module_name)) &&
+            whisky_image_get(kernel_image))
+            break;
+    }
+    if (&kernel_image->node == &whisky_nt_images)
+        kernel_image = NULL;
+    mutex_unlock(&whisky_nt_image_lock);
+    if (!kernel_image)
+        return WHISKY_NT_STATUS_DEVICE_NOT_READY;
+    if (kernel_image->image_size < 0x2d10 + 6 * 0x18) {
+        whisky_image_put(kernel_image);
+        return WHISKY_NT_STATUS_INVALID_IMAGE_FORMAT;
+    }
+    interface_descriptors = (u8 *)kernel_image->mapping + 0x2d10;
+    status = whisky_nt_EmProviderRegister(NULL, NULL, 0,
+                                           interface_descriptors, 6,
+                                           &registration);
+    mutex_lock(&whisky_nt_em_lock);
+    if ((s32)status >= 0)
+        whisky_nt_em_kernel_registration = registration;
+    mutex_unlock(&whisky_nt_em_lock);
+    whisky_nt_xstate_resume();
+    whisky_image_put(kernel_image);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_EmProviderRegister_impl(
+    void *provider_owner, const void *provider_descriptors,
+    u32 provider_descriptor_count, const void *interface_descriptors,
+    u32 interface_descriptor_count, void **registration_out)
+{
+    struct whisky_nt_em_provider *provider;
+    struct whisky_nt_object *owner = NULL;
+    u8 provider_guid[16];
+    u32 index;
+    u32 status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    void *null_registration = NULL;
+    bool have_provider_guid = false;
+
+    if (!registration_out ||
+        (provider_descriptor_count && !provider_descriptors) ||
+        (interface_descriptor_count && !interface_descriptors) ||
+        provider_descriptor_count > 256 || interface_descriptor_count > 256)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (whisky_copy_to_kernel_nofault(registration_out,
+                                      &null_registration,
+                                      sizeof(null_registration)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (provider_owner) {
+        owner = whisky_reference_native_body(provider_owner,
+                                              WHISKY_NT_OBJECT_DRIVER);
+        if (!owner) {
+            kfree(provider);
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        }
+    }
+    provider = kzalloc(sizeof(*provider), GFP_KERNEL);
+    if (!provider) {
+        whisky_object_put(owner);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    INIT_LIST_HEAD(&provider->node);
+    INIT_LIST_HEAD(&provider->interfaces);
+    refcount_set(&provider->refs, 1);
+    provider->owner = owner;
+    provider->descriptor_count = provider_descriptor_count;
+
+    mutex_lock(&whisky_nt_em_lock);
+    if (!whisky_nt_em_database_loaded) {
+        status = WHISKY_NT_STATUS_DEVICE_NOT_READY;
+        goto fail_locked;
+    }
+    for (index = 0; index < provider_descriptor_count; ++index) {
+        struct { const u8 *guid; u64 reserved0; u64 reserved1; } descriptor;
+        struct whisky_nt_em_definition *definition;
+
+        if (copy_from_kernel_nofault(
+                &descriptor,
+                (const u8 *)provider_descriptors + index * sizeof(descriptor),
+                sizeof(descriptor)) || !descriptor.guid ||
+            copy_from_kernel_nofault(provider_guid, descriptor.guid,
+                                     sizeof(provider_guid))) {
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            goto fail_locked;
+        }
+        definition = whisky_nt_em_find_definition_locked(
+            &whisky_nt_em_entry_types, provider_guid);
+        if (!definition) {
+            status = WHISKY_NT_STATUS_NOT_FOUND;
+            goto fail_locked;
+        }
+        if (definition->provider && definition->provider != provider) {
+            status = WHISKY_NT_STATUS_OBJECT_NAME_COLLISION;
+            goto fail_locked;
+        }
+        if (!have_provider_guid) {
+            memcpy(provider->provider_guid, provider_guid, sizeof(provider_guid));
+            have_provider_guid = true;
+        }
+        definition->provider = provider;
+    }
+    for (index = 0; index < interface_descriptor_count; ++index) {
+        struct {
+            const u8 *guid;
+            void *callback;
+            void *context;
+        } descriptor;
+        struct whisky_nt_em_definition *definition;
+        struct whisky_nt_em_interface *interface;
+        struct whisky_nt_image *callback_image = NULL;
+
+        if (copy_from_kernel_nofault(
+                &descriptor,
+                (const u8 *)interface_descriptors + index * sizeof(descriptor),
+                sizeof(descriptor)) || !descriptor.guid || !descriptor.callback ||
+            copy_from_kernel_nofault(provider_guid, descriptor.guid,
+                                     sizeof(provider_guid))) {
+            pr_info("whisky_ntmm: EM interface descriptor access failure index=%u descriptors=%px guid=%px callback=%px\n",
+                    index, interface_descriptors, descriptor.guid,
+                    descriptor.callback);
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            goto fail_locked;
+        }
+        definition = whisky_nt_em_find_definition_locked(
+            &whisky_nt_em_callbacks, provider_guid);
+        if (!definition) {
+            status = WHISKY_NT_STATUS_NOT_FOUND;
+            goto fail_locked;
+        }
+        if (!whisky_image_claim_callback(descriptor.callback, &callback_image)) {
+            pr_info("whisky_ntmm: EM callback is not owned index=%u guid=%pUb callback=%px\n",
+                    index, provider_guid, descriptor.callback);
+            status = WHISKY_NT_STATUS_PROCEDURE_NOT_FOUND;
+            goto fail_locked;
+        }
+        interface = kzalloc(sizeof(*interface), GFP_KERNEL);
+        if (!interface) {
+            whisky_image_release_callback(callback_image);
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto fail_locked;
+        }
+        INIT_LIST_HEAD(&interface->node);
+        memcpy(interface->guid, provider_guid, sizeof(interface->guid));
+        interface->callback = descriptor.callback;
+        interface->context = descriptor.context;
+        interface->callback_image = callback_image;
+        list_add_tail(&interface->node, &provider->interfaces);
+    }
+    list_add_tail(&provider->node, &whisky_nt_em_providers);
+    mutex_unlock(&whisky_nt_em_lock);
+    if (whisky_copy_to_kernel_nofault(registration_out, &provider,
+                                      sizeof(provider))) {
+        whisky_nt_EmProviderDeregister(provider);
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    return WHISKY_NT_STATUS_SUCCESS;
+
+fail_locked:
+    {
+        struct whisky_nt_em_definition *definition;
+        struct whisky_nt_em_interface *interface, *next;
+
+        list_for_each_entry(definition, &whisky_nt_em_entry_types, node)
+            if (definition->provider == provider)
+                definition->provider = NULL;
+        list_for_each_entry_safe(interface, next, &provider->interfaces, node) {
+            list_del(&interface->node);
+            whisky_image_release_callback(interface->callback_image);
+            kfree(interface);
+        }
+    }
+    mutex_unlock(&whisky_nt_em_lock);
+    whisky_object_put(owner);
+    kfree(provider);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_EmProviderRegister(
+    void *provider_owner, const void *provider_descriptors,
+    u32 provider_descriptor_count, const void *interface_descriptors,
+    u32 interface_descriptor_count, void **registration_out)
+{
+    u32 status;
+
+    whisky_nt_xstate_suspend();
+    status = whisky_nt_EmProviderRegister_impl(
+        provider_owner, provider_descriptors, provider_descriptor_count,
+        interface_descriptors, interface_descriptor_count, registration_out);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_EmProviderDeregister(void *registration)
+{
+    struct whisky_nt_em_provider *provider = registration;
+    struct whisky_nt_em_definition *definition;
+    struct whisky_nt_em_interface *interface, *next;
+    LIST_HEAD(retired_interfaces);
+
+    if (!provider)
+        return;
+    mutex_lock(&whisky_nt_em_lock);
+    if (list_empty(&provider->node)) {
+        mutex_unlock(&whisky_nt_em_lock);
+        return;
+    }
+    list_del_init(&provider->node);
+    list_for_each_entry(definition, &whisky_nt_em_entry_types, node)
+        if (definition->provider == provider)
+            definition->provider = NULL;
+    list_splice_init(&provider->interfaces, &retired_interfaces);
+    mutex_unlock(&whisky_nt_em_lock);
+    list_for_each_entry_safe(interface, next, &retired_interfaces, node) {
+        list_del(&interface->node);
+        whisky_image_release_callback(interface->callback_image);
+        kfree(interface);
+    }
+    whisky_object_put(provider->owner);
+    kfree(provider);
+}
+
 /* PnP callbacks own a reference across invocation. Unregister removes the
  * record immediately, while driver teardown waits for callback rundown before
  * the image can be released. */
@@ -7510,6 +8081,15 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlQueryRegistryValues(
     void *environment);
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlStringFromGUID(
     const u8 *guid, struct whisky_nt_kernel_unicode_string *string);
+static u32 WHISKY_NT_MS_ABI whisky_nt_EmProviderRegister(
+    void *provider_owner, const void *provider_descriptors,
+    u32 provider_descriptor_count, const void *interface_descriptors,
+    u32 interface_descriptor_count, void **registration_out);
+static void WHISKY_NT_MS_ABI whisky_nt_EmProviderDeregister(
+    void *registration);
+static u32 whisky_nt_em_load_database(const void *data, u32 length);
+static u32 whisky_nt_em_initialize_kernel_provider(void);
+static u32 whisky_nt_em_reset_database(void);
 static void WHISKY_NT_MS_ABI whisky_nt_RtlInitializeBitMap(
     void *bitmap_header, u32 *bitmap_buffer, u32 size_of_bitmap);
 static void WHISKY_NT_MS_ABI whisky_nt_RtlClearAllBits(void *bitmap_header);
@@ -7637,6 +8217,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlGetVersion", whisky_nt_RtlGetVersion },
     { "RtlQueryRegistryValues", whisky_nt_RtlQueryRegistryValues },
     { "RtlStringFromGUID", whisky_nt_RtlStringFromGUID },
+    { "EmProviderRegister", whisky_nt_EmProviderRegister },
+    { "EmProviderDeregister", whisky_nt_EmProviderDeregister },
     { "RtlInitializeBitMap", whisky_nt_RtlInitializeBitMap },
     { "RtlClearAllBits", whisky_nt_RtlClearAllBits },
     { "RtlSetBits", whisky_nt_RtlSetBits },
@@ -10832,6 +11414,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_HalQuerySystemInformation(
     if (whisky_copy_to_kernel_nofault(buffer, result, required_length))
         status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
     kfree(result);
+    if (READ_ONCE(whisky_pool_diagnostics))
+        pr_info("whisky_ntmm: HalQuerySystemInformation class=%u size=%u required=%u status=%08x\n",
+                information_class, buffer_size, required_length, status);
     return status;
 }
 
@@ -13620,12 +14205,6 @@ static int whisky_load_nt_image(const struct whisky_ntmm_pe_load *request,
                                     &image->image_path);
     if (result)
         goto out_image;
-    if (image->export_provider &&
-        !strcmp(image->module_name, "ntoskrnl.exe") &&
-        (request->flags & WHISKY_NTMM_PE_EXECUTABLE)) {
-        result = -EINVAL;
-        goto out_image;
-    }
     image->image_size = image_size;
     image->mapped_size = PAGE_ALIGN(image_size);
     image->kernel_image = !!(request->flags & WHISKY_NTMM_PE_KERNEL_IMAGE);
@@ -20705,6 +21284,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenKey(
     context = whisky_find_task_context_get(current);
     status = whisky_open_key(context ? context->process : NULL, attributes,
                             name->buffer, name->length, access, true, handle);
+    if (READ_ONCE(whisky_pool_diagnostics))
+        pr_info("whisky_ntmm: ZwOpenKey status=%08x handle=%lx access=%08x\n",
+                status, handle ? *handle : 0, access);
     if (context)
         whisky_context_put(context);
     whisky_nt_xstate_resume();
@@ -20990,6 +21572,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryKey(
     }
     status = length < required_length ? WHISKY_NT_STATUS_BUFFER_OVERFLOW :
                                         WHISKY_NT_STATUS_SUCCESS;
+    if (READ_ONCE(whisky_pool_diagnostics))
+        pr_info("whisky_ntmm: ZwQueryKey class=%u status=%08x length=%u required=%u subkeys=%u values=%u\n",
+                information_class, status, length, required_length,
+                full.subkeys, full.values);
 release_key:
     kfree(buffer);
     kfree(full_name);
@@ -21187,6 +21773,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryValueKey(
     status = whisky_registry_query_value_key(
         context ? context->process : NULL, handle, name, information_class,
         buffer, length, result_length, true);
+    if (READ_ONCE(whisky_pool_diagnostics))
+        pr_info("whisky_ntmm: ZwQueryValueKey class=%u status=%08x length=%u\n",
+                information_class, status, length);
     if (context)
         whisky_context_put(context);
     whisky_nt_xstate_resume();
@@ -21245,6 +21834,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwEnumerateValueKey(
     status = whisky_registry_query_value_key(
         context ? context->process : NULL, handle, &value_name,
         information_class, information, length, result_length, true);
+    if (READ_ONCE(whisky_pool_diagnostics))
+        pr_info("whisky_ntmm: ZwEnumerateValueKey index=%u class=%u status=%08x length=%u\n",
+                index, information_class, status, length);
 release_key:
     kfree(name);
     whisky_object_put(key);
@@ -25215,6 +25807,41 @@ registry_set_out:
         return copy_to_user((void __user *)argument, &boot_phase,
                             sizeof(boot_phase)) ? -EFAULT : 0;
     }
+    case WHISKY_NTMM_EM_DATABASE: {
+        struct whisky_ntmm_em_database database;
+        void *data;
+
+        if (!context || !context->authorized || context->task != current)
+            return -EPERM;
+        if (copy_from_user(&database, (void __user *)argument,
+                           sizeof(database)))
+            return -EFAULT;
+        if (database.reserved || !database.data || !database.length ||
+            database.length > 4 * 1024 * 1024)
+            return -EINVAL;
+        data = memdup_user((const void __user *)(unsigned long)database.data,
+                           database.length);
+        if (IS_ERR(data))
+            return PTR_ERR(data);
+        result = whisky_nt_em_load_database(data, database.length);
+        pr_info("whisky_ntmm: EM database load status=%08x bytes=%u\n",
+                result, database.length);
+        if (result == WHISKY_NT_STATUS_SUCCESS) {
+            result = whisky_nt_em_initialize_kernel_provider();
+            pr_info("whisky_ntmm: EM kernel provider registration status=%08x\n",
+                    result);
+            if ((s32)result < 0)
+                whisky_nt_em_reset_database();
+        }
+        kfree(data);
+        if (result == WHISKY_NT_STATUS_SUCCESS)
+            return 0;
+        if (result == WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES)
+            return -ENOMEM;
+        if (result == WHISKY_NT_STATUS_ALREADY_REGISTERED)
+            return -EALREADY;
+        return -EINVAL;
+    }
     case WHISKY_NTMM_BOOT_DRIVERS_COMPLETE: {
         bool already_complete;
 
@@ -25553,6 +26180,7 @@ static void __exit whisky_ntmm_exit(void)
     whisky_bugcheck_callback_unregister_image(NULL);
     whisky_destroy_kernel_namespace();
     whisky_nt_pnp_stop_worker();
+    whisky_nt_em_reset_database();
     whisky_unload_all_nt_images();
     whisky_nt_hal_cleanup();
     whisky_seh_cleanup();

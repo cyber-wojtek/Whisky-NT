@@ -160,6 +160,12 @@ struct whisky_ntmm_boot_phase {
     __u32 reserved;
 };
 
+struct whisky_ntmm_em_database {
+    __u64 data;
+    __u32 length;
+    __u32 reserved;
+};
+
 #define WHISKY_NTMM_PE_ALLOW_UNRESOLVED 0x00000001u
 #define WHISKY_NTMM_PE_KERNEL_IMAGE     0x00000002u
 #define WHISKY_NTMM_PE_USER_IMAGE       0x00000004u
@@ -189,5 +195,6 @@ struct whisky_ntmm_boot_phase {
 #define WHISKY_NTMM_BOOT_VOLUME _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x0f, struct whisky_ntmm_boot_volume)
 #define WHISKY_NTMM_BOOT_DRIVERS_COMPLETE _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x10)
 #define WHISKY_NTMM_BOOT_PHASE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x11, struct whisky_ntmm_boot_phase)
+#define WHISKY_NTMM_EM_DATABASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x12, struct whisky_ntmm_em_database)
 
 #endif
