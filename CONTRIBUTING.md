@@ -19,24 +19,29 @@ The current kernel-integrated architecture supersedes the original ptrace-based 
 
 New development should extend the current architecture rather than recreate the superseded syscall-supervision environment.
 
-## Compatibility target
+## Reverse engineering and compatibility target
+
+Reverse engineering is a fundamental part of Whisky's development.
 
 The primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.6456`.
 
-Windows-specific implementation decisions should be grounded in evidence applicable to this target.
+Contributions implementing Windows-specific behaviour should establish the relevant NT contract through evidence obtained from the compatibility target.
 
-Undocumented structures, internal routines, exported data, and behavioural contracts may differ between Windows releases.
+Relevant evidence includes:
 
-Where practical, provide supporting evidence from:
-
-- Documented Windows interfaces.
-- Available debugging information and symbols.
-- Observed Windows behaviour.
-- Examination of the compatibility target.
+- Disassembly and control-flow analysis.
+- PDB symbols and internal type information.
+- Reconstructed data structures.
+- Documented and undocumented NT interfaces.
+- Observed Windows runtime behaviour.
 - Reproducible semantic tests.
 - Genuine Windows binary execution.
 
-Distinguish verified behaviour from assumptions and incomplete observations.
+Document relevant symbol names, structure layouts, parameter semantics, observable side effects, and build-specific dependencies where applicable.
+
+Distinguish verified reverse-engineering findings from assumptions and incomplete observations.
+
+Reverse-engineered behaviour should be expressed through Whisky's own implementation. Do not introduce proprietary Windows source code or other material for which redistribution rights have not been established.
 
 ## Implementation standards
 
