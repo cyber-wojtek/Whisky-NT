@@ -248,8 +248,19 @@ int main(int argc, char **argv)
         'r', 'e', 'n', 't', 'C', 'o', 'n', 't', 'r', 'o', 'l', 'S', 'e', 't', '\\',
         'S', 'e', 'r', 'v', 'i', 'c', 'e', 's', '\\', 'A', 'C', 'P', 'I', 0
     };
+    uint16_t pci_driver_name[] = {
+        '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'P', 'C', 'I', 0
+    };
+    uint16_t pci_registry_path[] = {
+        '\\', 'R', 'e', 'g', 'i', 's', 't', 'r', 'y', '\\', 'M', 'a', 'c', 'h',
+        'i', 'n', 'e', '\\', 'S', 'y', 's', 't', 'e', 'm', '\\', 'C', 'u', 'r',
+        'r', 'e', 'n', 't', 'C', 'o', 'n', 't', 'r', 'o', 'l', 'S', 'e', 't', '\\',
+        'S', 'e', 'r', 'v', 'i', 'c', 'e', 's', '\\', 'P', 'C', 'I', 0
+    };
     bool acpi_mode;
+    bool pci_mode;
     const char *consumer_name;
+    const char *consumer_image_path;
     const char *windows_root;
     int fd;
     void *gateway;
@@ -257,12 +268,18 @@ int main(int argc, char **argv)
 
     if (argc != 6 && argc != 7) {
         fprintf(stderr, "usage: %s ntoskrnl.exe hal.dll wmilib.sys partmgr.sys windows-root\n"
-                "       %s ntoskrnl.exe hal.dll wmilib.sys WppRecorder.sys acpi.sys windows-root\n",
+                "       %s ntoskrnl.exe hal.dll wmilib.sys WppRecorder.sys DRIVER.sys windows-root\n",
                 argv[0], argv[0]);
         return 2;
     }
     acpi_mode = argc == 7;
-    consumer_name = acpi_mode ? "acpi.sys" : "partmgr.sys";
+    pci_mode = acpi_mode && strstr(argv[5], "pci.sys") != NULL;
+    consumer_name = !acpi_mode ? "partmgr.sys" :
+                    pci_mode ? "pci.sys" : "acpi.sys";
+    consumer_image_path = !acpi_mode ?
+        "\\SystemRoot\\System32\\drivers\\partmgr.sys" :
+        pci_mode ? "\\SystemRoot\\System32\\drivers\\pci.sys" :
+                   "\\SystemRoot\\System32\\drivers\\acpi.sys";
     windows_root = acpi_mode ? argv[6] : argv[5];
     stage_names[4] = consumer_name;
     read_image(argv[1], &kernel_data, &kernel_size);
@@ -273,7 +290,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "reading WppRecorder %s\n", argv[4]);
         fflush(stderr);
         read_image(argv[4], &wpp_data, &wpp_size);
-        fprintf(stderr, "reading ACPI %s\n", argv[5]);
+        fprintf(stderr, "reading %s %s\n", consumer_name, argv[5]);
         fflush(stderr);
         read_image(argv[5], &partmgr_data, &partmgr_size);
         selector = SYSCALL_DISPATCH_FILTER_BLOCK;
@@ -327,11 +344,10 @@ int main(int argc, char **argv)
               WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
                   WHISKY_NTMM_PE_EXECUTABLE, &wpp,
                   "\\SystemRoot\\System32\\drivers\\WppRecorder.sys");
-    stage(fd, gateway, acpi_mode ? "acpi.sys" : "partmgr.sys",
+    stage(fd, gateway, consumer_name,
           partmgr_data, partmgr_size,
           WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE, &partmgr,
-          acpi_mode ? "\\SystemRoot\\System32\\drivers\\acpi.sys" :
-                      "\\SystemRoot\\System32\\drivers\\partmgr.sys");
+          consumer_image_path);
     images[0] = &kernel;
     images[1] = &hal;
     images[2] = &wmilib;
@@ -339,40 +355,47 @@ int main(int argc, char **argv)
     images[4] = &partmgr;
     for (unsigned int index = 0; index < 5; ++index)
         image_ids[index] = images[index]->image_id;
-    if (!acpi_mode)
+    if (!acpi_mode && !pci_mode)
         stage_registry_value(fd, gateway);
 
     memset(&driver_name, 0, sizeof(driver_name));
     driver_name.length = acpi_mode ? sizeof(acpi_driver_name) - sizeof(uint16_t) :
+                         pci_mode ? sizeof(pci_driver_name) - sizeof(uint16_t) :
                                     sizeof(driver_name_buffer) - sizeof(uint16_t);
     driver_name.maximum_length = acpi_mode ? sizeof(acpi_driver_name) :
-                                             sizeof(driver_name_buffer);
+                                 pci_mode ? sizeof(pci_driver_name) :
+                                            sizeof(driver_name_buffer);
     driver_name.buffer = (uintptr_t)(acpi_mode ? acpi_driver_name :
-                                                 driver_name_buffer);
+                                     pci_mode ? pci_driver_name :
+                                                driver_name_buffer);
     memset(&registry_path, 0, sizeof(registry_path));
     registry_path.length = acpi_mode ? sizeof(acpi_registry_path) - sizeof(uint16_t) :
-                                       sizeof(registry_buffer) - sizeof(uint16_t);
+                           pci_mode ? sizeof(pci_registry_path) - sizeof(uint16_t) :
+                                      sizeof(registry_buffer) - sizeof(uint16_t);
     registry_path.maximum_length = acpi_mode ? sizeof(acpi_registry_path) :
-                                              sizeof(registry_buffer);
+                                  pci_mode ? sizeof(pci_registry_path) :
+                                             sizeof(registry_buffer);
     registry_path.buffer = (uintptr_t)(acpi_mode ? acpi_registry_path :
-                                                   registry_buffer);
+                                       pci_mode ? pci_registry_path :
+                                                  registry_buffer);
     start.image_id = partmgr.image_id;
     start.driver_name = (uintptr_t)&driver_name;
     start.registry_path = (uintptr_t)&registry_path;
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-    fprintf(stderr, "starting partmgr image=%llu\n",
+    fprintf(stderr, "starting %s image=%llu\n", consumer_name,
             (unsigned long long)start.image_id);
     selector = SYSCALL_DISPATCH_FILTER_BLOCK;
     if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
                      (long)(uintptr_t)&start)) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         fprintf(stderr, "%s start ioctl=%d status=0x%x\n",
-                acpi_mode ? "ACPI" : "partmgr", errno,
+                consumer_name, errno,
                 start.entry_status);
         return 1;
     }
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-    fprintf(stderr, "partmgr start ioctl returned status=0x%x object=%p\n",
+    fprintf(stderr, "%s start ioctl returned status=0x%x object=%p\n",
+            consumer_name,
             start.entry_status, (void *)(uintptr_t)start.driver_object);
     if ((int32_t)start.entry_status < 0) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
@@ -385,7 +408,7 @@ int main(int argc, char **argv)
     fflush(stderr);
     if (!start.driver_object) {
         fprintf(stderr, "%s DriverEntry returned success without DRIVER_OBJECT\n",
-                acpi_mode ? "ACPI" : "partmgr");
+                consumer_name);
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         return 1;
     }
@@ -393,17 +416,17 @@ int main(int argc, char **argv)
     if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
                      (long)(uintptr_t)&stop)) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-        perror(acpi_mode ? "stop ACPI driver" : "stop partmgr driver");
+        perror(consumer_name);
         return 1;
     }
     if (!stop.unload_called) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         fprintf(stderr, "%s did not invoke its registered DriverUnload\n",
-                acpi_mode ? "ACPI" : "partmgr");
+                consumer_name);
         return 1;
     }
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-    fprintf(stderr, "%s DriverUnload passed\n", acpi_mode ? "ACPI" : "partmgr");
+    fprintf(stderr, "%s DriverUnload passed\n", consumer_name);
     fflush(stderr);
     for (int index = 4; index >= 0; --index) {
         if ((index == 3 && !acpi_mode) || !image_ids[index])

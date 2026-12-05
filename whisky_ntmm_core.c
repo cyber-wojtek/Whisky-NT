@@ -950,6 +950,7 @@ struct whisky_nt_type_descriptor {
 static const u16 whisky_type_name_directory[] = u"Directory";
 static const u16 whisky_type_name_symbolic_link[] = u"SymbolicLink";
 static const u16 whisky_type_name_section[] = u"Section";
+static const u16 whisky_type_name_device[] = u"Device";
 static const u16 whisky_type_name_key[] = u"Key";
 static const u16 whisky_type_name_token[] = u"Token";
 static const u16 whisky_type_name_file[] = u"File";
@@ -984,6 +985,16 @@ static struct whisky_nt_type_descriptor whisky_type_section = {
                   .generic_execute = 0x20008, .generic_all = 0xf001f,
                   .valid_access = 0xf001f,
                   .type_index = WHISKY_NT_OBJECT_SECTION},
+};
+static struct whisky_nt_type_descriptor whisky_type_device = {
+    .type_list = LIST_HEAD_INIT(whisky_type_device.type_list),
+    .callback_list = LIST_HEAD_INIT(whisky_type_device.callback_list),
+    .name = WHISKY_NT_TYPE_NAME(whisky_type_name_device),
+    .index = WHISKY_NT_OBJECT_DEVICE,
+    .type_info = {.generic_read = 0x20089, .generic_write = 0x20116,
+                  .generic_execute = 0x200a0, .generic_all = 0x1f01ff,
+                  .valid_access = 0x1f01ff,
+                  .type_index = WHISKY_NT_OBJECT_DEVICE},
 };
 static struct whisky_nt_type_descriptor whisky_type_key = {
     .type_list = LIST_HEAD_INIT(whisky_type_key.type_list),
@@ -1040,6 +1051,8 @@ static struct whisky_nt_type_descriptor whisky_type_thread = {
 };
 static struct whisky_nt_type_descriptor *whisky_io_file_object_type =
     &whisky_type_file;
+static struct whisky_nt_type_descriptor *whisky_io_device_object_type =
+    &whisky_type_device;
 static_assert(offsetof(struct whisky_nt_type_info, generic_read) == 0x0c);
 static_assert(offsetof(struct whisky_nt_type_info, valid_access) == 0x1c);
 static_assert(offsetof(struct whisky_nt_type_info, open_procedure) == 0x38);
@@ -7072,6 +7085,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EtwRegister(
     void *callback_context,
     u64 *registration_handle);
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwUnregister(u64 registration_handle);
+static void whisky_etw_cleanup_image(struct whisky_nt_image *image);
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwSetInformation(
     u64 registration_handle, u32 information_class, const void *information,
     u32 information_length);
@@ -8420,6 +8434,9 @@ static struct whisky_nt_object *whisky_alloc_native_object(
     case WHISKY_NT_OBJECT_SECTION:
         object->type_descriptor = &whisky_type_section;
         break;
+    case WHISKY_NT_OBJECT_DEVICE:
+        object->type_descriptor = &whisky_type_device;
+        break;
     case WHISKY_NT_OBJECT_KEY:
         object->type_descriptor = &whisky_type_key;
         break;
@@ -8670,6 +8687,8 @@ static struct whisky_nt_type_descriptor *whisky_resolve_type_token(
         return &whisky_type_symbolic_link;
     if (object_type == &whisky_type_section)
         return &whisky_type_section;
+    if (object_type == whisky_io_device_object_type)
+        return &whisky_type_device;
     if (object_type == &whisky_type_key)
         return &whisky_type_key;
     if (object_type == &whisky_type_token)
@@ -8741,6 +8760,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ObReferenceObjectByHandle(
         requested = &whisky_type_symbolic_link;
     else if (object_type == &whisky_type_section)
         requested = &whisky_type_section;
+    else if (object_type == whisky_io_device_object_type)
+        requested = &whisky_type_device;
     else if (object_type == &whisky_type_key)
         requested = &whisky_type_key;
     else if (object_type == &whisky_type_token)
@@ -9105,6 +9126,10 @@ static bool whisky_image_claim_callback(const void *callback,
             test_bit((address - base) >> PAGE_SHIFT, image->executable_pages)) {
             atomic_inc(&image->callback_users);
             *owner = image;
+            pr_emerg("whisky_ntmm: callback claim target=%s+0x%lx caller=%px users=%d\n",
+                     image->module_name, address - base,
+                     __builtin_return_address(0),
+                     atomic_read(&image->callback_users));
             break;
         }
     }
@@ -9114,8 +9139,11 @@ static bool whisky_image_claim_callback(const void *callback,
 
 static void whisky_image_release_callback(struct whisky_nt_image *owner)
 {
-    if (owner)
+    if (owner) {
+        pr_emerg("whisky_ntmm: callback release owner=%s users=%d\n",
+                 owner->module_name, atomic_read(&owner->callback_users));
         atomic_dec(&owner->callback_users);
+    }
 }
 
 bool whisky_seh_callback_image_claim(void *callback, void **image)
@@ -9996,7 +10024,8 @@ static void *whisky_pe_find_data_export(const u8 *name, size_t name_length)
 static bool whisky_pe_known_data_export(const u8 *name, size_t length)
 {
     static const char *const data_exports[] = {
-        "SeExports", "PsJobType", "IoFileObjectType", "KiBugCheckData",
+        "SeExports", "PsJobType", "IoFileObjectType", "IoDeviceObjectType",
+        "KiBugCheckData",
         "HalDispatchTable", "HalPrivateDispatchTable", "KdDebuggerEnabled",
         "InitSafeBootMode", "KdHvComPortInUse", "KdComPortInUse"
     };
@@ -10450,7 +10479,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_HalInitPnpDriver(
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
     if (captured.signature != 0x41435049 || captured.version != 2)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    owner = whisky_find_image_containing_get((unsigned long)interface);
+    owner = whisky_find_image_containing_get(
+        (unsigned long)__builtin_return_address(0));
+    pr_emerg("whisky_ntmm: HAL ACPI client callsite=%px owner=%s callbacks=%px,%px,%px,%px\n",
+             __builtin_return_address(0),
+             owner ? owner->module_name : "<none>",
+             captured.callbacks[0], captured.callbacks[1],
+             captured.callbacks[2], captured.callbacks[3]);
     if (!owner)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
     client = kzalloc(sizeof(*client), GFP_KERNEL);
@@ -10464,6 +10499,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_HalInitPnpDriver(
         if (captured.callbacks[index])
             whisky_image_claim_callback(captured.callbacks[index],
                                         &client->callback_images[index]);
+        pr_emerg("whisky_ntmm: HAL ACPI callback index=%u target=%px owner=%px users=%d\n",
+                 index, captured.callbacks[index], client->callback_images[index],
+                 client->callback_images[index] ?
+                     atomic_read(&client->callback_images[index]->callback_users) : 0);
     }
     if (whisky_copy_to_kernel_nofault(dispatch_out, &dispatch,
                                       sizeof(dispatch))) {
@@ -10520,10 +10559,15 @@ static void whisky_nt_hal_cleanup_image(struct whisky_nt_image *image)
     struct whisky_nt_hal_acpi_client *client, *next;
     LIST_HEAD(retired);
 
+    pr_emerg("whisky_ntmm: HAL ACPI cleanup image=%s ptr=%px\n",
+             image ? image->module_name : "<all>", image);
+
     mutex_lock(&whisky_nt_hal_lock);
     list_for_each_entry_safe(client, next, &whisky_nt_hal_acpi_clients, node) {
         if (client->owner_image != image)
             continue;
+        pr_emerg("whisky_ntmm: HAL ACPI retire client owner=%px\n",
+                 client->owner_image);
         list_move_tail(&client->node, &retired);
     }
     mutex_unlock(&whisky_nt_hal_lock);
@@ -10531,8 +10575,13 @@ static void whisky_nt_hal_cleanup_image(struct whisky_nt_image *image)
         unsigned int index;
 
         list_del_init(&client->node);
-        for (index = 0; index < ARRAY_SIZE(client->callback_images); ++index)
+        for (index = 0; index < ARRAY_SIZE(client->callback_images); ++index) {
+            if (client->callback_images[index])
+                pr_emerg("whisky_ntmm: HAL ACPI release callback index=%u owner=%px users=%d\n",
+                         index, client->callback_images[index],
+                         atomic_read(&client->callback_images[index]->callback_users));
             whisky_image_release_callback(client->callback_images[index]);
+        }
         whisky_image_put(client->owner_image);
         kfree(client);
     }
@@ -10584,6 +10633,8 @@ static void *whisky_pe_data_export_address(const u8 *name, size_t name_length)
         return &whisky_se_exports_pointer;
     if (whisky_pe_ascii_equal(name, name_length, "IoFileObjectType"))
         return &whisky_io_file_object_type;
+    if (whisky_pe_ascii_equal(name, name_length, "IoDeviceObjectType"))
+        return &whisky_io_device_object_type;
     if (whisky_pe_ascii_equal(name, name_length, "KiBugCheckData"))
         return whisky_ki_bugcheck_data;
     if (whisky_pe_ascii_equal(name, name_length, "HalDispatchTable"))
@@ -10740,6 +10791,24 @@ static void whisky_etw_provider_put(struct whisky_etw_provider *provider)
     whisky_image_release_callback(provider->callback_image);
     kfree(provider->traits);
     kfree(provider);
+}
+
+static void whisky_etw_cleanup_image(struct whisky_nt_image *image)
+{
+    struct whisky_etw_provider *provider, *next;
+    LIST_HEAD(retired);
+
+    mutex_lock(&whisky_etw_lock);
+    list_for_each_entry_safe(provider, next, &whisky_etw_providers, node) {
+        if (provider->callback_image != image)
+            continue;
+        list_move_tail(&provider->node, &retired);
+    }
+    mutex_unlock(&whisky_etw_lock);
+    list_for_each_entry_safe(provider, next, &retired, node) {
+        list_del_init(&provider->node);
+        whisky_etw_provider_put(provider);
+    }
 }
 
 static u32 whisky_nt_EtwRegister_impl(
@@ -14375,10 +14444,6 @@ static void whisky_destroy_native_driver(struct whisky_nt_object *object)
     struct whisky_nt_driver_extension_layout *extension;
 
     whisky_registry_unregister_driver_callbacks(object);
-    whisky_bugcheck_callback_unregister_image(object->native_image);
-    whisky_nt_timer2_cleanup_image(object->native_image);
-    whisky_nt_hal_cleanup_image(object->native_image);
-    whisky_nt_resource_cleanup_image(object->native_image);
 
     if (driver) {
         extension = driver->driver_extension;
@@ -15327,6 +15392,13 @@ static void whisky_discard_driver_object(struct whisky_nt_object *object,
     wait_event(whisky_nt_driver_rundown,
                !atomic_read(&object->pnp_active_callbacks) &&
                !atomic_read(&object->active_dispatches));
+    if (object->native_image) {
+        whisky_nt_hal_cleanup_image(object->native_image);
+        whisky_nt_resource_cleanup_image(object->native_image);
+        whisky_nt_timer2_cleanup_image(object->native_image);
+        whisky_bugcheck_callback_unregister_image(object->native_image);
+        whisky_etw_cleanup_image(object->native_image);
+    }
     whisky_discard_driver_attachment_edges(object);
     while (driver) {
         mutex_lock(&whisky_nt_native_lock);
@@ -15966,6 +16038,7 @@ static struct whisky_nt_type_descriptor *whisky_type_descriptor(unsigned int typ
     case WHISKY_NT_OBJECT_DIRECTORY: return &whisky_type_directory;
     case WHISKY_NT_OBJECT_SYMBOLIC_LINK: return &whisky_type_symbolic_link;
     case WHISKY_NT_OBJECT_SECTION: return &whisky_type_section;
+    case WHISKY_NT_OBJECT_DEVICE: return &whisky_type_device;
     case WHISKY_NT_OBJECT_KEY: return &whisky_type_key;
     case WHISKY_NT_OBJECT_TOKEN: return &whisky_type_token;
     case WHISKY_NT_OBJECT_THREAD: return &whisky_type_thread;
@@ -16098,6 +16171,9 @@ static unsigned long whisky_create_object_handle(
         break;
     case WHISKY_NT_OBJECT_SECTION:
         object->type_descriptor = &whisky_type_section;
+        break;
+    case WHISKY_NT_OBJECT_DEVICE:
+        object->type_descriptor = &whisky_type_device;
         break;
     case WHISKY_NT_OBJECT_KEY:
         object->type_descriptor = &whisky_type_key;
