@@ -10,6 +10,7 @@ readonly EXPECTED_UUP_ID="baa6fbf9-7467-4ffa-8a30-289aad2d9aa5"
 
 output_dir="${WHISKY_WINDOWS_DIR:-${PWD}/windows}"
 iso=""
+image_source=""
 image_index="${WINDOWS_IMAGE_INDEX:-1}"
 allow_unverified="${ALLOW_UNVERIFIED_ISO:-0}"
 
@@ -17,25 +18,28 @@ die() { printf 'extract-windows-files.sh: %s\n' "$*" >&2; exit 1; }
 info() { printf 'extract-windows-files.sh: %s\n' "$*"; }
 usage() {
     cat <<'EOF'
-Usage: scripts/extract-windows-files.sh --iso PATH [--output-dir DIR] [--image-index N]
+Usage: scripts/extract-windows-files.sh (--iso PATH | --image PATH) [--output-dir DIR] [--image-index N]
 
 Extracts the selected install.wim/install.esd image into DIR/C/Windows and
 copies the PE inputs currently required by Whisky into DIR/files. DIR defaults
-to ./windows. The ISO must have metadata from download-windows-iso.sh unless
-ALLOW_UNVERIFIED_ISO=1 is explicitly set.
+to ./windows. ISO input is checked against download metadata unless
+ALLOW_UNVERIFIED_ISO=1. Existing WIM or ESD input is checked against its image metadata.
 EOF
 }
 while (($#)); do
     case "$1" in
         --iso) (($# >= 2)) || die "--iso requires a path"; iso=$2; shift 2 ;;
+        --image) (($# >= 2)) || die "--image requires a path"; image_source=$2; shift 2 ;;
         --output-dir) (($# >= 2)) || die "--output-dir requires a directory"; output_dir=$2; shift 2 ;;
         --image-index) (($# >= 2)) || die "--image-index requires a number"; image_index=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1" ;;
     esac
 done
-[[ -n "$iso" ]] || die "--iso is required"
-[[ -f "$iso" ]] || die "ISO does not exist: $iso"
+[[ -n "$iso" || -n "$image_source" ]] || die "--iso or --image is required"
+[[ -z "$iso" || -z "$image_source" ]] || die "specify either --iso or --image"
+[[ -z "$iso" || -f "$iso" ]] || die "ISO does not exist: $iso"
+[[ -z "$image_source" || -f "$image_source" ]] || die "image does not exist: $image_source"
 [[ "$image_index" =~ ^[0-9]+$ ]] || die "image index must be numeric"
 
 missing=()
@@ -45,11 +49,12 @@ done
 ((${#missing[@]} == 0)) || die "missing commands: ${missing[*]}. Install p7zip, wimtools, xorriso, and Python 3"
 
 output_dir=$(mkdir -p "$output_dir" && cd "$output_dir" && pwd)
-iso=$(cd "$(dirname "$iso")" && pwd)/$(basename "$iso")
-metadata="${iso%.iso}.json"
-if [[ "$allow_unverified" != 1 ]]; then
-    [[ -f "$metadata" ]] || die "missing ISO metadata $metadata; use download-windows-iso.sh or set ALLOW_UNVERIFIED_ISO=1 explicitly"
-    python3 - "$metadata" "$iso" "$EXPECTED_UUP_ID" "$EXPECTED_BUILD" "$EXPECTED_ARCH" <<'PY'
+if [[ -n "$iso" ]]; then
+    iso=$(cd "$(dirname "$iso")" && pwd)/$(basename "$iso")
+    metadata="${iso%.iso}.json"
+    if [[ "$allow_unverified" != 1 ]]; then
+        [[ -f "$metadata" ]] || die "missing ISO metadata $metadata; use download-windows-iso.sh or set ALLOW_UNVERIFIED_ISO=1 explicitly"
+        python3 - "$metadata" "$iso" "$EXPECTED_UUP_ID" "$EXPECTED_BUILD" "$EXPECTED_ARCH" <<'PY'
 import hashlib, json, sys
 metadata, iso, expected_id, expected_build, expected_arch = sys.argv[1:]
 with open(metadata, encoding='utf-8') as stream: data=json.load(stream)
@@ -62,28 +67,54 @@ expected=(expected_id,expected_build,expected_arch,digest)
 if actual != expected:
     raise SystemExit(f'ISO metadata mismatch: {actual!r} != {expected!r}')
 PY
+    fi
+    xorriso -indev "$iso" -toc >/dev/null 2>&1 || die "ISO is not readable"
 fi
-xorriso -indev "$iso" -toc >/dev/null 2>&1 || die "ISO is not readable"
 
 staging="$output_dir/.extract-${EXPECTED_BUILD}"
 root_parent="$output_dir/C"
 windows_root="$root_parent/Windows"
 files_root="$output_dir/files"
-mkdir -p "$staging/iso" "$root_parent" "$files_root"
-if [[ ! -f "$staging/iso/sources/install.wim" && ! -f "$staging/iso/sources/install.esd" ]]; then
-    info "extracting ISO contents into $staging/iso"
-    7z x -y -o"$staging/iso" "$iso" >/dev/null || die "ISO extraction failed"
+mkdir -p "$root_parent" "$files_root"
+if [[ -n "$image_source" ]]; then
+    image=$(cd "$(dirname "$image_source")" && pwd)/$(basename "$image_source")
+    info "checking image index $image_index metadata"
+    mkdir -p "$staging"
+    image_info="$staging/image-info.txt"
+    wimlib-imagex info "$image" "$image_index" > "$image_info" \
+        || die "could not read WIM image metadata"
+    python3 - "$image_info" "$EXPECTED_BUILD" "$EXPECTED_ARCH" <<'PY'
+import re, sys
+path, expected_build, expected_arch = sys.argv[1:]
+with open(path, encoding='utf-8') as stream:
+    text = stream.read()
+fields = dict(re.findall(r'^([^:]+):\s*(.*?)\s*$', text, re.M))
+expected_revision = expected_build.split('.', 1)[1]
+actual = (fields.get('Architecture'), fields.get('Major Version'),
+          fields.get('Minor Version'), fields.get('Build'),
+          fields.get('Service Pack Build'))
+expected = ("x86_64", "10", "0", "19041", expected_revision)
+if actual != expected or expected_arch != "amd64":
+    raise SystemExit(f'WIM image metadata mismatch: {actual!r} != {expected!r}')
+print(f"verified {fields.get('Name')} as Windows 10 22H2 {expected_build} AMD64")
+PY
+else
+    mkdir -p "$staging/iso"
+    if [[ ! -f "$staging/iso/sources/install.wim" && ! -f "$staging/iso/sources/install.esd" ]]; then
+        info "extracting ISO contents into $staging/iso"
+        7z x -y -o"$staging/iso" "$iso" >/dev/null || die "ISO extraction failed"
+    fi
+    image=""
+    [[ -f "$staging/iso/sources/install.wim" ]] && image="$staging/iso/sources/install.wim"
+    [[ -n "$image" || ! -f "$staging/iso/sources/install.esd" ]] || image="$staging/iso/sources/install.esd"
+    [[ -n "$image" ]] || die "ISO has no sources/install.wim or install.esd"
+    info "available Windows images"
+    wimlib-imagex info "$image" | sed -n '1,100p'
 fi
-image=""
-[[ -f "$staging/iso/sources/install.wim" ]] && image="$staging/iso/sources/install.wim"
-[[ -n "$image" || ! -f "$staging/iso/sources/install.esd" ]] || image="$staging/iso/sources/install.esd"
-[[ -n "$image" ]] || die "ISO has no sources/install.wim or sources/install.esd"
-info "available Windows images"
-wimlib-imagex info "$image" | sed -n '1,100p'
 rm -rf -- "$windows_root"
 mkdir -p "$root_parent"
 info "extracting image index $image_index into $root_parent"
-wimlib-imagex extract "$image" "$image_index" --dest-dir="$root_parent" --no-acls --no-sparse \
+wimlib-imagex extract "$image" "$image_index" --dest-dir="$root_parent" --no-acls \
     || die "Windows image extraction failed"
 [[ -d "$windows_root/System32" ]] || die "selected image did not produce C/Windows/System32"
 

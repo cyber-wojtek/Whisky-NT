@@ -206,6 +206,7 @@ The primary Windows compatibility target is:
 | OS build | 19045.2965 |
 | NTOSKrnl version| 10.0.19041.2965 |
 | UUP Dump identifier | `baa6fbf9-7467-4ffa-8a30-289aad2d9aa5` |
+| Official installation media | [Microsoft Windows 10 ISO](https://www.microsoft.com/en-us/software-download/windows10ISO) |
 
 This build is intentionally selected as the reference for reverse engineering, implementation, and semantic validation.
 
@@ -255,6 +256,29 @@ https://uupdump.net/selectlang.php?id=baa6fbf9-7467-4ffa-8a30-289aad2d9aa5
 The required target is Windows 10 22H2, build 19045.2965, AMD64.
 
 Do not silently substitute another Windows release when reproducing build-specific compatibility results.
+
+#### Alternative: official Microsoft installation media
+
+If the download script fails because historical UUP packages
+are no longer available on Microsoft's servers, the required
+installation image can also be obtained directly from Microsoft:
+
+[Download Windows 10 ISO — Microsoft](https://www.microsoft.com/en-us/software-download/windows10ISO)
+
+Select Windows 10 22H2 and the 64-bit (AMD64) architecture.
+
+Microsoft's public download page currently provides the May 2023
+installation media corresponding to build **19045.2965**.
+
+Known SHA-256 checksums:
+
+| Language | SHA-256 |
+|---|---|
+| English (x64) | `a6f470ca6d331eb353b815c043e327a347f594f37ff525f17764738fe812852e` |
+| Polish (x64) | `96aad9e4b20b6e3f5fea40b981263e854f6c879472369d5ce8324aae1f6b7556` |
+
+Verify the downloaded ISO before proceeding with the extraction
+script, as Microsoft may update the installation media in the future.
 
 ### Extracting the required Windows files
 
