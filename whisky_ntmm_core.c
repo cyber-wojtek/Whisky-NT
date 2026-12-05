@@ -3107,6 +3107,7 @@ struct whisky_nt_dispatch_event {
 
 struct whisky_nt_system_thread {
     struct whisky_nt_dispatch_event dispatcher;
+    struct list_head exit_node;
     struct whisky_nt_object *object;
     struct task_struct *task;
     struct whisky_task_context *context;
@@ -3118,11 +3119,14 @@ struct whisky_nt_system_thread {
     u32 start_status;
     struct completion started_completion;
     bool image_execution_user;
+    bool running_reference;
     bool started;
 };
 static_assert(offsetof(struct whisky_nt_system_thread, dispatcher) == 0);
 
 static DEFINE_SPINLOCK(whisky_nt_dispatch_lock);
+static DEFINE_SPINLOCK(whisky_nt_system_thread_lock);
+static LIST_HEAD(whisky_nt_system_threads);
 static LIST_HEAD(whisky_nt_owned_mutants);
 static wait_queue_head_t whisky_nt_event_waiters[WHISKY_NT_EVENT_WAIT_COUNT];
 static struct tracepoint *whisky_sched_process_exit_tracepoint;
@@ -3246,8 +3250,26 @@ static void whisky_nt_abandon_mutants(struct task_struct *task)
 static void whisky_nt_dispatch_owner_exit(void *unused,
                                            struct task_struct *task)
 {
+    struct whisky_nt_system_thread *thread, *matched = NULL;
+    unsigned long flags;
+
     whisky_nt_abandon_mutants(task);
     whisky_nt_finish_host_exit(task);
+    spin_lock_irqsave(&whisky_nt_system_thread_lock, flags);
+    list_for_each_entry(thread, &whisky_nt_system_threads, exit_node) {
+        if (thread->task != task || !thread->running_reference)
+            continue;
+        thread->running_reference = false;
+        thread->task = NULL;
+        matched = thread;
+        break;
+    }
+    spin_unlock_irqrestore(&whisky_nt_system_thread_lock, flags);
+    if (matched) {
+        pr_emerg("whisky_ntmm: system thread host exit drops body=%px refs=%d\n",
+                 matched, refcount_read(&matched->object->refs));
+        whisky_object_put(matched->object);
+    }
 }
 
 static void whisky_nt_find_process_exit_tracepoint(struct tracepoint *tracepoint,
@@ -4033,7 +4055,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExInitializeResourceLite(void *resource)
     INIT_LIST_HEAD(&state->holders);
     state->resource = resource;
     state->owner_image = whisky_find_image_containing_get(
-        (unsigned long)resource);
+        (unsigned long)__builtin_return_address(0));
 
     memset(resource, 0, 0x68);
     wait_list = resource;
@@ -4098,6 +4120,39 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExReleaseResourceLite(void *resource)
         up_write(&state->semaphore);
     else if (release_shared)
         up_read(&state->semaphore);
+}
+
+static void whisky_nt_resource_destroy_state(
+    struct whisky_nt_resource_state *state)
+{
+    whisky_image_put(state->owner_image);
+    kfree(state);
+}
+
+static void whisky_nt_resource_cleanup_image(struct whisky_nt_image *image)
+{
+    struct whisky_nt_resource_state *state, *next;
+    LIST_HEAD(retired);
+
+    mutex_lock(&whisky_nt_resource_lock);
+    list_for_each_entry_safe(state, next, &whisky_nt_resources, node) {
+        if (image && state->owner_image != image)
+            continue;
+        mutex_lock(&state->owner_lock);
+        state->stopping = true;
+        if (!list_empty(&state->holders)) {
+            mutex_unlock(&state->owner_lock);
+            mutex_unlock(&whisky_nt_resource_lock);
+            whisky_nt_bugcheck(0xc4, (unsigned long)state->resource);
+        }
+        mutex_unlock(&state->owner_lock);
+        list_move_tail(&state->node, &retired);
+    }
+    mutex_unlock(&whisky_nt_resource_lock);
+    list_for_each_entry_safe(state, next, &retired, node) {
+        list_del_init(&state->node);
+        whisky_nt_resource_destroy_state(state);
+    }
 }
 
 static char *whisky_nls_case_path;
@@ -8468,6 +8523,10 @@ static void whisky_schedule_object_destroy(struct whisky_nt_object *object)
 
 static void whisky_object_put(struct whisky_nt_object *object)
 {
+    if (object && object->type == WHISKY_NT_OBJECT_THREAD)
+        pr_emerg("whisky_ntmm: thread object put body=%px refs-before=%d caller=%pS\n",
+                 object->native_body, refcount_read(&object->refs),
+                 __builtin_return_address(0));
     if (object && refcount_dec_and_test(&object->refs))
         whisky_schedule_object_destroy(object);
 }
@@ -8482,8 +8541,13 @@ static bool whisky_name_equal(const u16 *left, u16 left_length,
 static struct whisky_nt_object *whisky_object_get(
     struct whisky_nt_object *object)
 {
-    if (object && refcount_inc_not_zero(&object->refs))
+    if (object && refcount_inc_not_zero(&object->refs)) {
+        if (object->type == WHISKY_NT_OBJECT_THREAD)
+            pr_emerg("whisky_ntmm: thread object get body=%px refs=%d caller=%pS\n",
+                     object->native_body, refcount_read(&object->refs),
+                     __builtin_return_address(0));
         return object;
+    }
     return NULL;
 }
 
@@ -8495,8 +8559,37 @@ static long whisky_change_native_object_reference(void *body, int change)
 
     rcu_read_lock();
     object = whisky_find_native_body_rcu(body, 0);
-    if (!object)
+    if (!object) {
+        struct whisky_nt_object *listed;
+
+        rcu_read_unlock();
+        mutex_lock(&whisky_nt_native_lock);
+        list_for_each_entry(listed, &whisky_nt_native_objects, native_node) {
+            if (listed->native_body == body) {
+                pr_emerg("whisky_ntmm: object reference fallback list body=%px type=%u refs=%d indexed=%u\n",
+                         body, listed->type, refcount_read(&listed->refs),
+                         !hlist_unhashed(&listed->native_body_node));
+                break;
+            }
+        }
+        mutex_unlock(&whisky_nt_native_lock);
+        struct whisky_nt_image *caller_image =
+            whisky_find_image_containing_get(
+                (unsigned long)__builtin_return_address(0));
+        pr_emerg("whisky_ntmm: object reference change=%d missing body=%px current=%px caller=%s+0x%lx ntcaller=%pS\n",
+                 change, body, current,
+                 caller_image ? caller_image->module_name : "<host>",
+                 caller_image ?
+                     (unsigned long)__builtin_return_address(0) -
+                         (unsigned long)caller_image->mapping : 0UL,
+                 __builtin_return_address(1));
+        whisky_image_put(caller_image);
         whisky_nt_bugcheck(0x18, (unsigned long)body);
+    }
+    if (object->type_descriptor == &whisky_type_thread)
+        pr_info("whisky_ntmm: thread object ref body=%px change=%d refs=%d caller=%pS\n",
+                body, change, refcount_read(&object->refs),
+                __builtin_return_address(0));
     count = refcount_read(&object->refs);
     do {
         if (count < 1 || count == INT_MAX)
@@ -8553,6 +8646,10 @@ static u32 whisky_ob_reference_handle(
         info.attributes = attributes;
         info.granted_access = granted_access;
         *object_out = object->native_body;
+        if (object->type_descriptor == &whisky_type_thread)
+        pr_emerg("whisky_ntmm: thread handle ref body=%px refs=%d handles=%d handle=%lx\n",
+                    object->native_body, refcount_read(&object->refs),
+                    atomic_read(&object->handles), handle);
         if (handle_information)
             memcpy(handle_information, &info, sizeof(info));
         status = WHISKY_NT_STATUS_SUCCESS;
@@ -8654,6 +8751,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ObReferenceObjectByHandle(
         requested = &whisky_type_file;
     else if (object_type)
         return WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+    if (object_type == NULL)
+        pr_emerg("whisky_ntmm: ObReferenceObjectByHandle NULL-type handle=%lx access=%x mode=%u\n",
+                handle, desired_access, access_mode);
     return whisky_ob_reference_handle(handle, desired_access,
                                       requested ? requested->index : 0, requested,
                                       access_mode, object, handle_information, 0);
@@ -13292,6 +13392,11 @@ static int whisky_unload_nt_image(u64 id)
             spin_lock_irq(&whisky_nt_image_callback_lock);
             if (atomic_read(&image->callback_users) ||
                 atomic_read(&image->execution_users)) {
+                pr_err("whisky_ntmm: PE unload busy module=%s callbacks=%d execution=%d refs=%d\n",
+                       image->module_name,
+                       atomic_read(&image->callback_users),
+                       atomic_read(&image->execution_users),
+                       refcount_read(&image->refs));
                 spin_unlock_irq(&whisky_nt_image_callback_lock);
                 mutex_unlock(&whisky_nt_image_lock);
                 return -EBUSY;
@@ -14273,6 +14378,7 @@ static void whisky_destroy_native_driver(struct whisky_nt_object *object)
     whisky_bugcheck_callback_unregister_image(object->native_image);
     whisky_nt_timer2_cleanup_image(object->native_image);
     whisky_nt_hal_cleanup_image(object->native_image);
+    whisky_nt_resource_cleanup_image(object->native_image);
 
     if (driver) {
         extension = driver->driver_extension;
@@ -14392,12 +14498,22 @@ static bool whisky_nt_emulate_kpcr_current_thread_load(
     bool handled = false;
 
     if (copy_from_kernel_nofault(instruction, (void *)instruction_pointer(regs),
-                                 sizeof(instruction)) ||
-        instruction[0] != 0x65 || (instruction[1] & 0xf8) != 0x48 ||
+                                 sizeof(instruction))) {
+        pr_info("whisky_ntmm: cannot read GS fault instruction rip=%px\n",
+                (void *)instruction_pointer(regs));
+        return false;
+    }
+    pr_emerg("whisky_ntmm: GS fault decode rip=%px address=%px bytes=%*phN\n",
+            (void *)instruction_pointer(regs), (void *)fault_address,
+            (int)sizeof(instruction), instruction);
+    if (instruction[0] != 0x65 || (instruction[1] & 0xf8) != 0x48 ||
         !(instruction[1] & 0x08) || instruction[2] != 0x8b ||
         instruction[3] != 0x04 || instruction[4] != 0x25 ||
-        get_unaligned_le32(instruction + 5) != 0x188)
+        get_unaligned_le32(instruction + 5) != 0x188) {
+        pr_emerg("whisky_ntmm: GS page-fault instruction mismatch %*phN\n",
+                (int)sizeof(instruction), instruction);
         return false;
+    }
 
     reg = ((instruction[3] >> 3) & 7) | ((instruction[1] & 4) ? 8 : 0);
     if (reg == 4)
@@ -14411,11 +14527,23 @@ static bool whisky_nt_emulate_kpcr_current_thread_load(
     thread_object = task_context ? READ_ONCE(task_context->thread_object) : NULL;
     thread_body = thread_object ? (unsigned long)thread_object->native_body : 0;
     rcu_read_unlock();
-    if (!thread_body)
+    pr_emerg("whisky_ntmm: GS fault context=%px thread_object=%px body=%px task=%px\n",
+            task_context, thread_object, (void *)thread_body, current);
+    if (!thread_body) {
+        pr_info("whisky_ntmm: KPCR.CurrentThread context=%px thread_object=%px body=%px task=%px\n",
+                task_context, thread_object,
+                thread_object ? thread_object->native_body : NULL, current);
         return false;
+    }
+
+    pr_info("whisky_ntmm: emulating KPCR.CurrentThread task=%px body=%px\n",
+            current, (void *)thread_body);
 
     whisky_nt_set_register_value(regs, reg, thread_body);
     instruction_pointer_set(regs, instruction_pointer(regs) + sizeof(instruction));
+    pr_emerg("whisky_ntmm: KPCR.CurrentThread emulated body=%px register=%u next=%px\n",
+            (void *)thread_body, reg,
+            (void *)instruction_pointer(regs));
     handled = true;
     return handled;
 }
@@ -23381,9 +23509,20 @@ release_callback:
 static void whisky_nt_system_thread_destroy(struct whisky_nt_object *object)
 {
     struct whisky_nt_system_thread *thread = object->native_body;
+    unsigned long flags;
 
     if (!thread)
         return;
+    spin_lock_irqsave(&whisky_nt_system_thread_lock, flags);
+    if (!list_empty(&thread->exit_node))
+        list_del_init(&thread->exit_node);
+    spin_unlock_irqrestore(&whisky_nt_system_thread_lock, flags);
+    pr_emerg("whisky_ntmm: system thread destroy body=%px refs=%d handles=%d exit=%x task=%px\n",
+             thread, refcount_read(&object->refs), atomic_read(&object->handles),
+             thread->exit_status, thread->task);
+    pr_info("whisky_ntmm: system thread body destroyed body=%px refs=%d handles=%d exit=%x task=%px\n",
+            thread, refcount_read(&object->refs), atomic_read(&object->handles),
+            thread->exit_status, thread->task);
     if (thread->callback_image)
         whisky_image_release_callback(thread->callback_image);
     if (thread->image) {
@@ -23391,8 +23530,6 @@ static void whisky_nt_system_thread_destroy(struct whisky_nt_object *object)
             atomic_dec(&thread->image->execution_users);
         whisky_image_put(thread->image);
     }
-    if (thread->task)
-        put_task_struct(thread->task);
     kfree(thread);
     object->native_body = NULL;
 }
@@ -23410,14 +23547,22 @@ static void whisky_nt_system_thread_finish(
         whisky_nt_rundown_current_thread(context);
         if (READ_ONCE(context->linked))
             whisky_remove_task_context(context);
-        synchronize_rcu();
         if (frame)
             whisky_nt_xstate_frame_end(context, frame);
+        if (context->thread_object)
+            pr_emerg("whisky_ntmm: system thread context drops body=%px refs=%d\n",
+                    context->thread_object->native_body,
+                    refcount_read(&context->thread_object->refs));
+        if (context->thread_object)
+            whisky_object_put(context->thread_object);
         context->thread_object = NULL;
         thread->context = NULL;
         whisky_context_put(context);
     }
     WRITE_ONCE(thread->dispatcher.signal_state, 1);
+    pr_emerg("whisky_ntmm: system thread signals body=%px refs=%d handles=%d\n",
+            thread, refcount_read(&thread->object->refs),
+            atomic_read(&thread->object->handles));
     wake_up_all(whisky_nt_event_wait_queue(&thread->dispatcher));
     if (image) {
         if (thread->image_execution_user)
@@ -23429,7 +23574,6 @@ static void whisky_nt_system_thread_finish(
     whisky_image_release_callback(thread->callback_image);
     thread->callback_image = NULL;
     complete_all(&thread->started_completion);
-    whisky_object_put(thread->object); /* running-thread reference */
 }
 
 static int whisky_nt_system_thread_main(void *opaque)
@@ -23448,7 +23592,6 @@ static int whisky_nt_system_thread_main(void *opaque)
         thread->image = NULL;
         whisky_image_release_callback(thread->callback_image);
         thread->callback_image = NULL;
-        whisky_object_put(thread->object);
         return -ECANCELED;
     }
 
@@ -23462,7 +23605,6 @@ static int whisky_nt_system_thread_main(void *opaque)
         thread->image = NULL;
         whisky_image_release_callback(thread->callback_image);
         thread->callback_image = NULL;
-        whisky_object_put(thread->object);
         return -ENOMEM;
     }
     context->process = whisky_process_get_current();
@@ -23476,17 +23618,30 @@ static int whisky_nt_system_thread_main(void *opaque)
         thread->image = NULL;
         whisky_image_release_callback(thread->callback_image);
         thread->callback_image = NULL;
-        whisky_object_put(thread->object);
         return -ENOMEM;
     }
     context->task = current;
-    context->thread_object = thread->object;
+    context->thread_object = whisky_object_get(thread->object);
+    if (!context->thread_object) {
+        whisky_context_put(context);
+        thread->context = NULL;
+        thread->start_status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        complete_all(&thread->started_completion);
+        atomic_dec(&thread->image->execution_users);
+        thread->image_execution_user = false;
+        whisky_image_put(thread->image);
+        thread->image = NULL;
+        whisky_image_release_callback(thread->callback_image);
+        thread->callback_image = NULL;
+        return -ENOMEM;
+    }
     thread->context = context;
     thread->task = current;
     status = whisky_nt_xstate_frame_begin(context, &frame);
     if (status) {
         thread->start_status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
         thread->context = NULL;
+        whisky_object_put(context->thread_object);
         context->thread_object = NULL;
         whisky_context_put(context);
         complete_all(&thread->started_completion);
@@ -23496,7 +23651,6 @@ static int whisky_nt_system_thread_main(void *opaque)
         thread->image = NULL;
         whisky_image_release_callback(thread->callback_image);
         thread->callback_image = NULL;
-        whisky_object_put(thread->object);
         return status;
     }
     spin_lock(&whisky_task_context_lock);
@@ -23531,6 +23685,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
         unsigned long thread_id;
     } client_ids;
     u32 status;
+
+    pr_emerg("whisky_ntmm: PsCreateSystemThread start=%px handle_out=%px client_id=%px\n",
+            start_routine, thread_handle, client_id);
 
     whisky_nt_xstate_suspend();
     if (thread_handle && whisky_copy_to_kernel_nofault(
@@ -23605,6 +23762,12 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
     }
     thread->object = thread_object;
     thread_object->native_destroy = whisky_nt_system_thread_destroy;
+    INIT_LIST_HEAD(&thread->exit_node);
+    mutex_lock(&whisky_nt_native_lock);
+    whisky_publish_native_object_locked(thread_object);
+    mutex_unlock(&whisky_nt_native_lock);
+    pr_emerg("whisky_ntmm: system thread created object=%px body=%px refs=%d\n",
+            thread_object, thread, refcount_read(&thread_object->refs));
     if (!whisky_object_get(thread_object)) {
         callback_image = thread->callback_image;
         thread->callback_image = NULL;
@@ -23629,6 +23792,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
         goto release_driver_image;
     }
     thread->task = task;
+    thread->running_reference = true;
+    spin_lock(&whisky_nt_system_thread_lock);
+    list_add_tail(&thread->exit_node, &whisky_nt_system_threads);
+    spin_unlock(&whisky_nt_system_thread_lock);
     if (thread_handle) {
         handle = whisky_open_object_handle(&whisky_kernel_handles,
                                             thread_object,
@@ -23641,6 +23808,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
             status = handle_status;
             goto release_driver_image;
         }
+        pr_emerg("whisky_ntmm: system thread opened handle=%lx refs=%d handles=%d\n",
+                handle, refcount_read(&thread_object->refs),
+                atomic_read(&thread_object->handles));
         handle |= WHISKY_NT_HANDLE_KERNEL_MASK;
     }
     if (thread_handle && whisky_copy_to_kernel_nofault(
@@ -24591,6 +24761,7 @@ static void __exit whisky_ntmm_exit(void)
     whisky_unload_all_nt_section_views();
     whisky_nt_pnp_cleanup(NULL);
     whisky_discard_all_driver_objects();
+    whisky_nt_resource_cleanup_image(NULL);
     whisky_wmi_registration_cleanup();
     whisky_nt_timer2_cleanup_image(NULL);
     whisky_bugcheck_callback_unregister_image(NULL);
