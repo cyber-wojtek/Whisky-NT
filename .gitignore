@@ -1,0 +1,51 @@
+# Build output from Kbuild and the C test targets
+*.o
+*.ko
+*.mod
+*.mod.c
+*.obj
+*.sys
+*.lib
+*.dll
+*.exe
+*.d
+.*.cmd
+Module.symvers
+modules.order
+
+# CMake and other local build directories
+build/
+build-*/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+.cmake/
+cmake_install.cmake
+build.ninja
+compile_commands.json
+Testing/
+
+# Local test binaries without a file extension
+/probe_test
+/nt_dispatch_test
+/pe_loader_test
+/provider_graph_test
+/driver_graph_test
+/dispatcher_graph_test
+/pe_loader_test
+
+# Windows and virtual-machine inputs or outputs
+C/
+*.img
+*.iso
+*.qcow2
+*.raw
+*.vhd
+*.vhdx
+*.vmdk
+*.dmp
+*.evtx
+*.reg
+*.pcap
+*.log
+qemu-*/

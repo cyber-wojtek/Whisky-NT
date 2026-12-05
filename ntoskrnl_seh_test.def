@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    __C_specific_handler
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    RtlAddFunctionTable
+    RtlDeleteFunctionTable
+    RtlVirtualUnwind
+    RtlInstallFunctionTableCallback
+    RtlDispatchException
+    RtlCaptureContext
+    RtlRestoreContext
+    RtlUnwindEx
+    RtlLookupFunctionEntry
+    ExAllocatePoolWithTag
+    ExRaiseException

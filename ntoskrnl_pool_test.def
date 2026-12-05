@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag
+    KeRaiseIrql
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
+    KeGetCurrentIrql

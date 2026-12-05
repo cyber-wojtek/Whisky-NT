@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateMdl
+    IoFreeMdl
+    MmBuildMdlForNonPagedPool
+    MmProbeAndLockPages
+    MmUnlockPages
+    MmGetSystemAddressForMdlSafe

@@ -1,0 +1,23 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    IoFreeIrp
+    IoInitializeIrp
+    IoReuseIrp
+    IoCreateDevice
+    IoDeleteDevice
+    IoAttachDeviceToDeviceStack
+    IoAttachDeviceToDeviceStackSafe
+    IoDetachDevice
+    IoGetAttachedDevice
+    IoGetAttachedDeviceReference
+    IoGetLowerDeviceObject
+    IoGetDeviceAttachmentBaseRef
+    IoGetRelatedDeviceObject
+    IoGetDeviceObjectPointer
+    IofCompleteRequest
+    ObGetObjectType
+    IoFileObjectType
+    ObfDereferenceObject
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql

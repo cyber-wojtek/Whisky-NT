@@ -1,0 +1,338 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#include <linux/linkage.h>
+#include <linux/objtool.h>
+#include <asm/linkage.h>
+#include <asm/nospec-branch.h>
+
+.text
+
+SYM_FUNC_START(whisky_xstate_save)
+	movl $7, %eax
+	xorl %edx, %edx
+	xsave64 (%rdi)
+	RET
+SYM_FUNC_END(whisky_xstate_save)
+
+SYM_FUNC_START(whisky_xstate_restore)
+	movl $7, %eax
+	xorl %edx, %edx
+	xrstor64 (%rdi)
+	RET
+SYM_FUNC_END(whisky_xstate_restore)
+
+SYM_FUNC_START(whisky_xstate_save_mask)
+ movl %esi, %eax
+ shrq $32, %rsi
+ movl %esi, %edx
+ xsave64 (%rdi)
+ RET
+SYM_FUNC_END(whisky_xstate_save_mask)
+
+SYM_FUNC_START(whisky_xstate_restore_mask)
+ movl %esi, %eax
+ shrq $32, %rsi
+ movl %esi, %edx
+ xrstor64 (%rdi)
+ RET
+SYM_FUNC_END(whisky_xstate_restore_mask)
+
+SYM_FUNC_START(whisky_xstate_load_ymm6)
+	vmovdqu (%rdi), %ymm6
+	RET
+SYM_FUNC_END(whisky_xstate_load_ymm6)
+
+SYM_FUNC_START(whisky_xstate_store_ymm6)
+	vmovdqu %ymm6, (%rdi)
+	RET
+SYM_FUNC_END(whisky_xstate_store_ymm6)
+
+/* Linux kernel callers can enter with only eight-byte stack alignment. */
+.macro WHISKY_NT_CALL_FRAME size
+	pushq %rbp
+	movq %rsp, %rbp
+	andq $-16, %rsp
+	subq $\size, %rsp
+.endm
+
+.macro WHISKY_NT_RETURN_FRAME
+	movq %rbp, %rsp
+	popq %rbp
+	RET
+.endm
+
+/* Enter a foreign Microsoft-ABI target without an IBT-checked indirect call. */
+SYM_FUNC_START(whisky_call_nt_driver_entry)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_driver_entry)
+STACK_FRAME_NON_STANDARD whisky_call_nt_driver_entry
+
+SYM_FUNC_START(whisky_call_nt_system_thread_start)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_system_thread_start)
+STACK_FRAME_NON_STANDARD whisky_call_nt_system_thread_start
+
+/* Invoke a Microsoft-ABI KDPC deferred routine with four arguments. */
+SYM_FUNC_START(whisky_call_nt_dpc)
+	movq %rdi, %r11
+	movq %r8, %r10
+	movq %rcx, %r8
+	movq %r10, %r9
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_dpc)
+STACK_FRAME_NON_STANDARD whisky_call_nt_dpc
+
+/* Invoke a three-argument Microsoft-ABI lookaside allocator callback. */
+SYM_FUNC_START(whisky_call_nt_lookaside_allocate)
+	movq %rdi, %r11
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_lookaside_allocate)
+STACK_FRAME_NON_STANDARD whisky_call_nt_lookaside_allocate
+
+SYM_FUNC_START(whisky_call_nt_driver_reinitialization)
+    movq %rdi, %r11
+    movl %ecx, %r8d
+    movq %rsi, %rcx
+    WHISKY_NT_CALL_FRAME 0x20
+    leaq 1f(%rip), %rax
+    pushq %rax
+    pushq %r11
+    ANNOTATE_UNRET_SAFE
+    ret
+1:
+    WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_driver_reinitialization)
+STACK_FRAME_NON_STANDARD whisky_call_nt_driver_reinitialization
+
+SYM_FUNC_START(whisky_call_nt_apc_kernel)
+	movq %rdi, %r11
+	movq %r9, %r10
+	movq %r8, %r9
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x30
+	movq %r10, 0x20(%rsp)
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_apc_kernel)
+STACK_FRAME_NON_STANDARD whisky_call_nt_apc_kernel
+
+SYM_FUNC_START(whisky_call_nt_apc_normal)
+	movq %rdi, %r11
+	movq %rcx, %rax
+	movq %rsi, %rcx
+	movq %rax, %r8
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_apc_normal)
+STACK_FRAME_NON_STANDARD whisky_call_nt_apc_normal
+
+SYM_FUNC_START(whisky_call_nt_apc_rundown)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_apc_rundown)
+STACK_FRAME_NON_STANDARD whisky_call_nt_apc_rundown
+
+SYM_FUNC_START(whisky_call_nt_completion)
+	movq %rdi, %r11
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_completion)
+STACK_FRAME_NON_STANDARD whisky_call_nt_completion
+
+SYM_FUNC_START(whisky_call_nt_notification)
+	movq %rdi, %r11
+	movq %rdx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_notification)
+STACK_FRAME_NON_STANDARD whisky_call_nt_notification
+
+SYM_FUNC_START(whisky_call_nt_registry_callback)
+	movq %rdi, %r11
+	movq %rdx, %r8
+	movl %esi, %edx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_registry_callback)
+STACK_FRAME_NON_STANDARD whisky_call_nt_registry_callback
+
+SYM_FUNC_START(whisky_call_nt_dispatch)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	movq %rdx, %r10
+	movq %r10, %rdx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_dispatch)
+STACK_FRAME_NON_STANDARD whisky_call_nt_dispatch
+
+SYM_FUNC_START(whisky_call_nt_cancel)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	movq %rdx, %rdx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_cancel)
+STACK_FRAME_NON_STANDARD whisky_call_nt_cancel
+
+/* Invoke a Windows RTL_QUERY_REGISTRY_ROUTINE.  The C entry uses the
+ * SysV seven-argument ABI while the PE callback uses the Microsoft ABI:
+ * (ValueName, ValueType, ValueData, ValueLength, Context, EntryContext).
+ * The final two arguments are written into the native Windows stack slots
+ * after the four-register argument area and the required shadow space. */
+SYM_FUNC_START(whisky_call_nt_registry_query)
+	movq %rdi, %r11
+	movq %rsi, %rax
+	movq %rcx, %r10
+	movq %r9, %rsi
+	movq %r8, %r9
+	movq %r10, %r8
+	movq %rax, %rcx
+	WHISKY_NT_CALL_FRAME 0x30
+	/* After the two RET-stack pushes the callback sees rsp+0x28 and
+	 * rsp+0x30 as its fifth and sixth Microsoft ABI arguments. */
+	movq %rsi, 0x20(%rsp)
+	movq 0x10(%rbp), %rax
+	movq %rax, 0x28(%rsp)
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_registry_query)
+STACK_FRAME_NON_STANDARD whisky_call_nt_registry_query
+
+/* Invoke Windows driver callbacks without a host-IBT checked indirect call. */
+SYM_FUNC_START(whisky_call_nt_avl_compare)
+	movq %rdi, %r11
+	movq %rcx, %r8
+	movq %rdx, %r10
+	movq %rsi, %rcx
+	movq %r10, %rdx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_avl_compare)
+STACK_FRAME_NON_STANDARD whisky_call_nt_avl_compare
+
+SYM_FUNC_START(whisky_call_nt_avl_allocate)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_avl_allocate)
+STACK_FRAME_NON_STANDARD whisky_call_nt_avl_allocate
+
+SYM_FUNC_START(whisky_call_nt_avl_free)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_avl_free)
+STACK_FRAME_NON_STANDARD whisky_call_nt_avl_free

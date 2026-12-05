@@ -1,0 +1,19 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlQueryRegistryValuesEx
+    RtlCheckRegistryKey
+    RtlFreeUnicodeString
+    ZwOpenKey
+    ZwClose
+    ZwQueryValueKey
+    ZwSetValueKey
+    ZwDeleteValueKey
+    CmRegisterCallbackEx
+    CmUnRegisterCallback
+    ObReferenceObjectByHandle
+    ObReferenceObjectByHandleWithTag
+    ObfDereferenceObjectWithTag
+    ObGetObjectType
+    ObReferenceObjectByPointer
+    ObReferenceObjectSafe
+    IoFileObjectType
