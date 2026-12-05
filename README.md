@@ -253,7 +253,7 @@ The reference UUP Dump entry is:
 
 https://uupdump.net/selectlang.php?id=baa6fbf9-7467-4ffa-8a30-289aad2d9aa5
 
-The current compatibility target is Windows 10 22H2, build 19045.2965, AMD64. The download script remains pinned to the originally selected UUP Dump identifier for build 19045.6456. It will not silently switch builds. To test against 19045.2965, provide an authorized ISO for that build and run the extraction script with `ALLOW_UNVERIFIED_ISO=1`.
+The current compatibility target is Windows 10 22H2, build 19045.2965, AMD64. The download script is pinned to the UUP Dump identifier above and validates the title, build, and architecture before downloading.
 
 Do not silently substitute another Windows release when reproducing build-specific compatibility results.
 
@@ -282,19 +282,44 @@ script, as Microsoft may update the installation media in the future.
 
 ### Extracting the required Windows files
 
-The extraction script prepares the selected installation image under `windows/C/Windows` and copies the PE inputs currently used by the integration tests into `windows/files`. These include `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`. It also stages `Windows/INF/errata.inf` because ntoskrnl uses its provider and callback definitions during executive initialization.
+The extraction script accepts the ISO produced above or a previously extracted `install.wim` or `install.esd`. It checks the image metadata for Windows 10 22H2 build 19045.2965 AMD64, extracts the selected image under `windows/C/Windows`, then copies the required PE inputs into `windows/files`. These include `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`. It also copies `Windows/INF/errata.inf` to `windows/files/INF/errata.inf` for the NT Executive Metrics catalog.
 
 ```sh
-bash scripts/extract-windows-files.sh
+bash scripts/extract-windows-files.sh \
+  --iso windows/Windows-10-22H2-19045.2965-amd64.iso
+```
+
+To use installation media without the downloader's sidecar metadata, extract its `install.wim` or `install.esd` and pass the image directly. The extractor validates the image's version and architecture.
+
+```sh
+bash scripts/extract-windows-files.sh \
+  --image /path/to/install.wim
 ```
 
 This script is a temporary environment preparation mechanism and is intended to be superseded as Whisky's installation and initialization infrastructure develops.
 
 The driver graph test can run the `partmgr.sys` path, the ACPI path, the PCI path, or a combined ACPI/PCI path. The ACPI and PCI paths use `WppRecorder.sys` and `PSHED.DLL` as import providers. Pass the extracted `windows/C/Windows` directory as the Windows root argument. See the test's usage output for the exact argument order for each path.
 
-Some driver graph invocations also accept a Whisky Registry snapshot. The test expects its own `WHRG` binary format and stages the recorded values into the emulated Registry before starting drivers. The extraction script does not generate this snapshot from the Windows SYSTEM hive, and this repository does not yet include a converter for that format. The snapshot must be produced separately by compatible development tooling.
+For driver graph tests that need Registry values, `scripts/registry_hive_snapshot.py` exports the `Select`, `ControlSet001\Control`, and `ControlSet001\Services` branches from the user's Windows SYSTEM hive into the test's `WHRG` snapshot format. It requires the Python `hivex` module.
 
-The driver graph test can also load the NT Executive Metrics catalog from an `errata.inf` file. Set `WHISKY_EM_DATABASE` to the path of an authorized copy of that file before running the test. The file is optional for test paths that do not exercise Executive Metrics. The extractor does not copy or synthesize it.
+```sh
+python3 scripts/registry_hive_snapshot.py \
+  windows/C/Windows/System32/config/SYSTEM \
+  windows/files/system.whrg
+```
+
+The exporter copies `Select` and `ControlSet001` values. It does not select a different control set based on the `Current` value.
+
+The driver graph test loads the NT Executive Metrics catalog from the extracted `errata.inf` when `WHISKY_EM_DATABASE` points to it. For example, the `partmgr.sys` path accepts the registry snapshot as its final argument.
+
+```sh
+WHISKY_EM_DATABASE=windows/files/INF/errata.inf \
+  ./driver_graph_test windows/files/System32/ntoskrnl.exe \
+  windows/files/System32/hal.dll \
+  windows/files/System32/drivers/wmilib.sys \
+  windows/files/System32/drivers/partmgr.sys \
+  windows/C/Windows windows/files/system.whrg
+```
 
 Refer to the scripts for their arguments, dependencies, and output configuration.
 
@@ -313,6 +338,7 @@ Depending on the components being built, Whisky requires:
 - CMake 3.20 or newer for the optional CMake workflow.
 - DKMS for DKMS-managed kernel module installations.
 - QEMU for isolated development and testing.
+- Python `hivex` bindings for Registry snapshot export.
 - Additional dependencies required by the Windows environment preparation scripts.
 
 ## Building
