@@ -4,9 +4,9 @@ set -Eeuo pipefail
 
 # TEMPORARY PREPARATION SCRIPT. This layout is intended to be superseded by a
 # dedicated Windows-file staging tool once Whisky's fixture ABI is stable.
-readonly EXPECTED_BUILD="19045.6456"
+readonly EXPECTED_BUILD="19045.2965"
 readonly EXPECTED_ARCH="amd64"
-readonly EXPECTED_UUP_ID="fecdba26-1a88-4564-8b2e-4c2853eb9bf0"
+readonly EXPECTED_UUP_ID="baa6fbf9-7467-4ffa-8a30-289aad2d9aa5"
 
 output_dir="${WHISKY_WINDOWS_DIR:-${PWD}/windows}"
 iso=""

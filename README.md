@@ -14,7 +14,7 @@
 <p align="center">
   <a href="#current-development-status"><img alt="Status: active development" src="https://img.shields.io/badge/status-active%20development-eab308?style=flat-square"></a>
   <a href="#architecture"><img alt="Architecture: AMD64" src="https://img.shields.io/badge/arch-AMD64-475569?style=flat-square&amp;logo=linux&amp;logoColor=white"></a>
-  <a href="#windows-compatibility-target"><img alt="Windows target: 19045.6456" src="https://img.shields.io/badge/Windows%20target-19045.6456-0078D4?style=flat-square"></a>
+  <a href="#windows-compatibility-target"><img alt="Windows target: 19045.2965" src="https://img.shields.io/badge/Windows%20target-19045.2965-0078D4?style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -203,8 +203,9 @@ The primary Windows compatibility target is:
 | Operating system | Windows 10 |
 | Version | 22H2 |
 | Architecture | AMD64 |
-| OS build | 19045.6456 |
-| UUP Dump identifier | `fecdba26-1a88-4564-8b2e-4c2853eb9bf0` |
+| OS build | 19045.2965 |
+| NTOSKrnl version| 10.0.19041.2965 |
+| UUP Dump identifier | `baa6fbf9-7467-4ffa-8a30-289aad2d9aa5` |
 
 This build is intentionally selected as the reference for reverse engineering, implementation, and semantic validation.
 
@@ -249,9 +250,9 @@ bash scripts/download-windows-iso.sh
 
 The reference UUP Dump entry is:
 
-https://uupdump.net/selectlang.php?id=fecdba26-1a88-4564-8b2e-4c2853eb9bf0
+https://uupdump.net/selectlang.php?id=baa6fbf9-7467-4ffa-8a30-289aad2d9aa5
 
-The required target is Windows 10 22H2, build 19045.6456, AMD64.
+The required target is Windows 10 22H2, build 19045.2965, AMD64.
 
 Do not silently substitute another Windows release when reproducing build-specific compatibility results.
 
@@ -423,7 +424,7 @@ Implementation decisions are grounded in:
 - Reproducible semantic fixtures and integration tests.
 - Execution of genuine, unmodified Windows binaries.
 
-The primary reverse-engineering target is Windows 10 22H2, AMD64, build 19045.6456.
+The primary reverse-engineering target is Windows 10 22H2, AMD64, build 19045.2965.
 
 Whisky aims to reproduce actual Windows NT semantics, including parameter interpretation, state transitions, synchronization requirements, object lifetime, memory ownership, error handling, and observable side effects.
 
@@ -453,7 +454,8 @@ Internal interfaces and implementation details remain subject to change.
 
 Whisky is an independent open-source project. Supporting its development helps cover reverse engineering, AI-assisted development and API costs, testing infrastructure, and the ongoing work of reconstructing Windows NT semantics on Linux.
 
-If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical feedback, and sharing the project are also greatly appreciated.
+If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical feedback, and sharing the project are also greatly apprecihttps://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical
+https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white)ated.
 
 ![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white)
 

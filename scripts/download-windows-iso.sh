@@ -22,7 +22,7 @@ usage() {
 Usage: scripts/download-windows-iso.sh [--output-dir DIR] [--clean-work]
 
 Downloads and converts the fixed UUP Dump identifier for Windows 10 22H2,
-build 19045.6456, AMD64. The default output directory is ./windows.
+build 19045.2965, AMD64. The default output directory is ./windows.
 
 Environment:
   WHISKY_WINDOWS_DIR       Default output directory.
