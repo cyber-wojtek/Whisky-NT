@@ -18,7 +18,9 @@
 </p>
 
 <p align="center">
-  <a href="https://zrzutka.pl/en/rfbt4x"><img alt="Support Whisky-NT on Zrzutka.pl" src="https://img.shields.io/badge/Support%20Whisky--NT-Zrzutka.pl-EA4AAA?style=for-the-badge&amp;logo=githubsponsors&amp;logoColor=white"></a>
+  <a href="https://zrzutka.pl/en/rfbt4x">
+    <img src="https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support Whisky-NT"/>
+  </a>
 </p>
 
 <p align="center">
@@ -449,7 +451,7 @@ Whisky is an independent open-source project. Supporting its development helps c
 
 If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical feedback, and sharing the project are also greatly appreciated.
 
-[![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Donate%20via-Zrzutka.pl-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://zrzutka.pl/en/rfbt4x)
+![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white)
 
 ## Contributing
 
