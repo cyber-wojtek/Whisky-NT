@@ -1,10 +1,12 @@
 # Whisky-NT
 
-**Native Windows NT compatibility on Linux — from userspace to kernel mode.**
+**Reverse-engineered Windows NT compatibility on Linux — from userspace to kernel mode.**
 
-Whisky is an experimental implementation of the Windows NT environment integrated directly into Linux, aiming to execute unmodified Windows applications, native system processes, and kernel drivers without virtualizing Windows.
+Whisky is an experimental reimplementation of the Windows NT environment, developed through reverse engineering of Windows NT and integrated directly into Linux.
 
-Rather than implementing Windows compatibility exclusively in userspace, Whisky aims to reproduce the underlying NT execution environment and executive semantics through native integration with the Linux kernel.
+Its objective is to execute unmodified Windows applications, native system processes, and kernel drivers without virtualizing Windows or replacing the Linux kernel.
+
+Whisky reconstructs Windows NT executive interfaces, internal data structures, execution semantics, and subsystem interactions through analysis of genuine Windows binaries.
 
 Linux remains the host kernel. Whisky provides the NT environment expected by Windows binaries.
 
@@ -369,17 +371,30 @@ Support for additional Linux kernel versions will evolve alongside the implement
 
 Whisky currently makes no promise of compatibility with arbitrary Linux kernels.
 
-## Development philosophy
+## Reverse engineering and development methodology
 
-Whisky aims to implement genuine Windows NT semantics.
+Reverse engineering Windows NT is central to Whisky's development.
 
-Implementation decisions are guided by documented interfaces, observed Windows behaviour, available debugging information, examination of the selected Windows compatibility target, and reproducible runtime tests.
+The project reconstructs NT executive contracts, native interfaces, internal data structures, and execution semantics from genuine Windows binaries and reimplements them within the Linux environment.
+
+Implementation decisions are grounded in:
+
+- Disassembly and control-flow analysis of Windows binaries.
+- Analysis of documented and undocumented NT interfaces.
+- PDB debugging symbols and type information.
+- Reconstruction of internal data structures and subsystem interactions.
+- Analysis of exported functions, imported data, and internal routines.
+- Observed Windows runtime behaviour.
+- Reproducible semantic fixtures and integration tests.
+- Execution of genuine, unmodified Windows binaries.
+
+The primary reverse-engineering target is Windows 10 22H2, AMD64, build 19045.6456.
+
+Whisky aims to reproduce actual Windows NT semantics, including parameter interpretation, state transitions, synchronization requirements, object lifetime, memory ownership, error handling, and observable side effects.
 
 The project prioritizes semantic correctness over artificially advancing execution through incomplete implementations.
 
-Imported functions should not merely return success when their callers depend on actual side effects.
-
-Executive subsystems should provide coherent behaviour across the environment rather than implement unrelated workarounds for individual binaries.
+Reverse-engineered findings must be distinguished from assumptions. Imported functions must not merely return success when their callers depend on actual side effects.
 
 Incomplete functionality must remain explicitly identified.
 
