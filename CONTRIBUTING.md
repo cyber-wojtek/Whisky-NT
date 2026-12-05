@@ -1,13 +1,224 @@
 # Contributing to Whisky-NT
 
-Whisky-NT is experimental kernel work. Contributions should keep the source tree reproducible and should state the Linux kernel build used for validation.
+Whisky is an experimental implementation of the Windows NT environment integrated directly into Linux, encompassing both userspace and kernel-mode compatibility.
+
+Contributions are welcome across the entire project, including NT executive semantics, Linux integration, native Windows execution, driver infrastructure, semantic verification, build infrastructure, and documentation.
+
+## Architectural principles
+
+Contributions should preserve Whisky's fundamental architectural objectives:
+
+- Linux remains the underlying host kernel.
+- Windows binaries execute natively wherever possible.
+- Windows binaries should not require modification.
+- Compatibility must not depend on virtualizing Windows.
+- Windows userspace and kernel-mode execution should share a coherent NT environment.
+- NT interfaces must reproduce their actual semantics rather than merely provide successful return values.
+
+The current kernel-integrated architecture supersedes the original ptrace-based implementation.
+
+New development should extend the current architecture rather than recreate the superseded syscall-supervision environment.
+
+## Compatibility target
+
+The primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.6456`.
+
+Windows-specific implementation decisions should be grounded in evidence applicable to this target.
+
+Undocumented structures, internal routines, exported data, and behavioural contracts may differ between Windows releases.
+
+Where practical, provide supporting evidence from:
+
+- Documented Windows interfaces.
+- Available debugging information and symbols.
+- Observed Windows behaviour.
+- Examination of the compatibility target.
+- Reproducible semantic tests.
+- Genuine Windows binary execution.
+
+Distinguish verified behaviour from assumptions and incomplete observations.
+
+## Implementation standards
+
+Whisky prioritizes semantic correctness.
+
+Implementations should account for the complete observable contract of an NT interface, including relevant interactions with other executive subsystems.
+
+Depending on the interface, this may include:
+
+- Parameter validation and interpretation.
+- Return values and NTSTATUS semantics.
+- Object ownership, references, and lifetime.
+- Memory allocation, ownership, and protection.
+- Synchronization requirements.
+- Execution contexts and IRQL restrictions.
+- Error and exception behaviour.
+- Registry and configuration dependencies.
+- Observable side effects.
+- Cleanup and failure handling.
+
+Arguments must not be silently discarded without evidence that the compatibility target does not use them in the relevant context.
+
+Do not introduce arbitrary success paths, fabricated state, or driver-specific workarounds solely to advance initialization.
+
+A passing test is meaningful only when the implementation satisfies the contract being tested.
+
+Where complete implementation is not yet possible, explicitly identify the unsupported behaviour and its limitations.
+
+## Areas of contribution
+
+Contributions may address any part of Whisky's current architecture or intended NT compatibility environment, including:
+
+- Native AMD64 PE execution.
+- NT system-call handling.
+- Windows-compatible virtual memory.
+- NT Object Manager.
+- NT Memory Manager.
+- NT I/O Manager.
+- Configuration Manager and Registry.
+- Process and Thread Manager.
+- Security Reference Monitor.
+- Kernel Dispatcher.
+- Kernel Transaction Manager.
+- Driver loading and initialization.
+- Interrupt and execution-context semantics.
+- Structured exception handling and unwinding.
+- HAL, PnP, and power-management interfaces.
+- Linux kernel integration.
+- Windows userspace execution.
+- Semantic fixtures and regression testing.
+- Build and environment preparation infrastructure.
+- Documentation.
+
+Major changes to the execution architecture, userspace-facing ABI, or executive subsystem design should preferably be discussed through the issue tracker before substantial implementation work begins.
+
+## Linux kernel integration
+
+Whisky depends on architecture-specific Linux kernel facilities and internal implementation details.
+
+Changes involving Linux kernel integration should identify relevant kernel-version and configuration dependencies.
+
+Do not assume that behaviour observed on one Linux kernel release is necessarily valid on another.
+
+Where practical, distinguish compatibility-specific logic from Linux kernel-version-specific integration code.
+
+Kernel build failures and runtime failures should be reported separately.
+
+## Testing
+
+Changes should be accompanied by relevant verification.
+
+Depending on the affected component, verification may include:
+
+- Native Linux tests.
+- Windows-target semantic fixtures.
+- Kernel integration tests.
+- Genuine Windows driver execution.
+- Native Windows binary execution.
+- Executive-wide regression tests.
+
+Kernel-mode testing should initially take place in a disposable Linux environment, preferably the project's QEMU-based development environment.
+
+QEMU provides development isolation. It is not part of Whisky's Windows compatibility mechanism.
+
+### Semantic fixtures
+
+Semantic fixtures should exercise the actual behaviour required by an NT contract.
+
+Where relevant, tests should cover successful execution, failure cases, invalid inputs, state transitions, cleanup, and interactions between executive subsystems.
+
+A fixture should not simply assert that an imported function returns success.
+
+New fixtures should be reproducible using the documented Windows-target toolchain and should not depend on proprietary files being committed to the repository.
+
+### Runtime verification
+
+A runtime verification record should include:
+
+- Whisky commit.
+- Linux kernel release and relevant configuration.
+- Compiler and toolchain versions.
+- Windows build and relevant input binaries.
+- Exact test commands.
+- Expected and observed behaviour.
+- Remaining limitations or untested execution paths.
+
+Successful compilation does not establish runtime compatibility.
+
+Successful driver initialization does not establish complete driver functionality.
+
+A passing semantic fixture establishes only the behaviour exercised by that fixture.
 
 ## Before opening a pull request
 
-- Build the module against a disposable test kernel with `make KDIR=...`.
-- Build the user-space tests and any Windows-target semantic fixtures affected by the change.
-- Keep Windows binaries, registry exports, VM images, logs, credentials, and generated build output out of Git.
-- Include the test command, kernel release, compiler versions, and whether the run happened in QEMU.
-- Do not report a fixture compile or static semantic check as Windows runtime compatibility.
+- Build the affected components.
+- Run applicable semantic and regression tests.
+- Document changes to externally observable behaviour.
+- Explain the evidence supporting Windows-specific implementation decisions.
+- Identify incomplete implementations and known limitations.
+- Check for regressions in related executive subsystems.
+- Verify that no proprietary or private materials are included.
 
-Changes that depend on private Windows files should accept paths supplied by the caller and should include a clear fixture description. Use the issue tracker for design discussions before changing the UAPI or kernel-memory experiments.
+For changes affecting the kernel module, build against the intended Linux kernel using the provided kernel build workflow.
+
+For changes affecting Windows-target fixtures, build and run the relevant fixtures using the documented toolchain and runtime environment.
+
+If complete runtime verification was not possible, explicitly state this in the pull request.
+
+## Windows files and reproducibility
+
+Do not commit proprietary Windows binaries, installation images, PDB files, registry dumps, Windows SDK materials without redistribution rights, or other non-redistributable files.
+
+Tests requiring genuine Windows files must accept user-supplied inputs or use the project's documented environment preparation workflow.
+
+Avoid hardcoded personal paths and assumptions about individual development machines.
+
+Generated build products, private logs, credentials, VM images, and temporary debugging artifacts must remain outside version control.
+
+## Source provenance and licensing
+
+Contributors must ensure that submitted material can legally be distributed under the applicable project license.
+
+Preserve required copyright notices and third-party attribution.
+
+Do not submit proprietary Windows source code, confidential material, or code obtained under incompatible licensing terms.
+
+Where third-party implementations or documentation influence a contribution, provide appropriate attribution and comply with the applicable licensing requirements.
+
+## AI-assisted contributions
+
+AI-assisted development is permitted.
+
+Contributors remain responsible for the correctness, provenance, maintainability, and licensing of submitted code, regardless of how it was produced.
+
+AI-generated implementations are subject to the same engineering and verification requirements as manually written implementations.
+
+Generated claims about Windows behaviour must be independently supported by evidence.
+
+Do not present speculative implementations or unverified generated output as established NT semantics.
+
+## Reporting issues
+
+Issue reports should identify the affected component and provide sufficient information to reproduce the behaviour.
+
+Where relevant, include:
+
+- Whisky commit.
+- Linux kernel release.
+- Windows build.
+- Expected behaviour.
+- Observed behaviour.
+- Relevant diagnostic information.
+- Minimal reproducible test case.
+
+Do not disclose credentials, private registry data, proprietary binaries, or sensitive system information.
+
+Security-related issues should be reported according to [SECURITY.md](SECURITY.md).
+
+## Development status
+
+Whisky is actively evolving.
+
+Its internal architecture, execution interfaces, userspace-facing ABI, and executive implementations may change as broader NT compatibility is established.
+
+Contributions should support long-term semantic correctness, maintainability, and integration across the NT environment rather than treating the current implementation as a finished architecture.

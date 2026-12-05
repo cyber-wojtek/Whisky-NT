@@ -1,126 +1,424 @@
 # Whisky-NT
 
-Whisky-NT is an experimental Linux kernel module and test suite for exploring a narrow NT-compatible execution boundary inside a Linux kernel. The project studies how selected Windows kernel concepts can be represented while the host remains a Linux kernel. It is a research project and does not claim general Windows or Wine compatibility.
+**Native Windows NT compatibility on Linux — from userspace to kernel mode.**
+
+Whisky is an experimental implementation of the Windows NT environment integrated directly into Linux, aiming to execute unmodified Windows applications, native system processes, and kernel drivers without virtualizing Windows.
+
+Rather than implementing Windows compatibility exclusively in userspace, Whisky aims to reproduce the underlying NT execution environment and executive semantics through native integration with the Linux kernel.
+
+Linux remains the host kernel. Whisky provides the NT environment expected by Windows binaries.
+
+The project is under active development and remains substantially incomplete.
+
+## Objectives
+
+- Native execution of unmodified AMD64 Windows binaries.
+- Windows userspace and kernel-mode compatibility within a unified NT environment.
+- Native execution and functional operation of Windows kernel drivers.
+- Implementation of Windows NT system calls and executive services.
+- Windows-compatible memory management, process management, object namespaces, security, and I/O.
+- Integration with the underlying Linux system.
+- Compatibility without virtualizing Windows or replacing the Linux kernel.
+
+The objective is to reproduce the actual semantics expected by Windows binaries, rather than merely satisfy imported symbols or provide application-specific workarounds.
 
 ## Architecture
 
-The `whisky_ntmm` DKMS module exposes a misc device at `/dev/whisky_ntmm`. Its implementation is split between the main NT memory and dispatch boundary in `whisky_ntmm_core.c`, structured exception handling support in `whisky_seh.c`, and small x86-64 assembly entry and no-fault helpers. The public header `whisky_ntmm.h` defines the user-space ioctl ABI.
+Whisky's current architecture supersedes its original ptrace-based syscall-supervision implementation.
 
-The module currently combines several experimental paths.
+The original implementation demonstrated native Windows userspace execution and progressed through portions of Windows system initialization. However, the current architecture moves NT compatibility into a Linux-integrated execution environment, establishing a common foundation for Windows userspace and kernel-mode execution.
 
-- A bounded user mapping experiment allocates module-owned pages, creates a separate upper page-table branch for each address space, changes read, write, and execute protections, and removes mappings through MMU-notifier cleanup.
-- A PE loader copies supplied x86-64 Windows images into kernel-owned memory, applies relocations, resolves imports between staged images, checks executable sections, and can invoke selected driver entry and unload paths.
-- NT dispatch support covers selected APC, IRP, pool, registry, token, ETW, PnP, and system-thread operations used by the included fixtures.
-- SEH and unwind support parses Windows runtime-function metadata and supplies the assembly callbacks needed by the emulation boundary.
+The original ptrace implementation is no longer the architectural basis of Whisky.
 
-The repository includes user-space probes, graph and dispatch tests, and freestanding Windows-target semantic fixtures. The `.def` files describe the small imported symbol sets used when those fixtures are linked. They are test inputs, not Windows system binaries.
+### Linux kernel integration
 
-## Demonstrated capability
+The current implementation is centred around `whisky_ntmm`, an out-of-tree Linux kernel module that provides the infrastructure required for NT-compatible execution.
 
-The source tree demonstrates the following at the time of this snapshot.
+The module implements or provides foundations for:
 
-- The module builds as an out-of-tree Linux kernel module on the recorded host kernel, Linux `6.18.66-1-lts`, using the kernel build interface.
-- User-space probes compile with a normal Linux C toolchain.
-- The semantic fixtures can be compiled and linked as x86-64 Windows native images with Clang and LLVM's linker tools when those tools are installed.
-- The probe sources exercise PTI-root reporting, shared mappings, upper mappings, protection transitions, PE metadata checks, import-provider graphs, dispatcher behaviour, and SEH metadata through the module device.
+- Windows-compatible virtual address-space management.
+- Kernel-integrated NT syscall dispatch.
+- Native execution of Windows AMD64 PE images.
+- NT executive interfaces and associated semantics.
+- Windows kernel driver loading and execution.
+- Windows-compatible execution contexts.
+- Integration of NT operations with Linux kernel facilities.
 
-A fixture build or a Linux-host test executable does not establish compatibility with a Windows release. No Windows guest version was recorded with this snapshot. Runtime claims should be accompanied by a reproducible QEMU configuration, guest build number, host kernel release, and exact input files.
+The module exposes a control interface through `/dev/whisky_ntmm`. Its userspace-facing ABI is defined in `whisky_ntmm.h`.
 
-## Current limitations and risks
+The current implementation uses architecture-specific Linux kernel facilities and is initially focused on AMD64 systems.
 
-The module is highly dependent on x86-64 Linux kernel internals, exported symbols, page-table layout, ftrace behaviour, and the target kernel configuration. It is not a stable kernel ABI and has no compatibility promise across kernel releases. Incorrect inputs or a kernel bug can panic the host, corrupt memory, or leave a test VM unusable.
+### Windows userspace
 
-The QEMU lab is the supported environment for loading the module. The implementation does not provide complete NT object, I/O, memory-manager, driver, security, or Windows API coverage. Pageable image backing, stable-address reclaim, and many memory-manager registry mappings remain incomplete. The semantic fixtures cover selected contracts and are partial checks, not complete Windows conformance tests.
+Whisky's architecture is intended to support Windows userspace through native execution of PE binaries and kernel-integrated handling of NT system calls.
+
+Unlike the previous ptrace-based architecture, the current implementation establishes NT services within the kernel-integrated compatibility environment itself.
+
+The long-term objective is for Windows userspace binaries to interact with this environment through the same NT contracts used on Windows, including process and thread management, virtual memory, object management, synchronization, registry operations, security, and I/O.
+
+General userspace compatibility under the current architecture remains incomplete. Results obtained with the superseded implementation should not be interpreted as runtime compatibility guarantees for the current implementation.
+
+### Windows kernel mode
+
+Whisky supports native execution of genuine Windows AMD64 kernel images within the Linux kernel environment.
+
+Windows kernel drivers execute directly as AMD64 machine code. Their execution does not rely on CPU interpretation or a virtualized Windows operating system.
+
+The implementation includes:
+
+- AMD64 PE32+ image loading.
+- Base relocation and import resolution.
+- Inter-image dependencies and forwarded exports.
+- Imported data symbols.
+- Microsoft AMD64 calling conventions.
+- Native driver entry-point execution.
+- Driver and device object infrastructure.
+- IRP dispatch and completion.
+- NT kernel memory and pool interfaces.
+- System threads and synchronization primitives.
+- Interrupt request level semantics.
+- Timers, DPCs, APCs, and work items.
+- Structured exception handling and AMD64 stack unwinding.
+- Selected Object Manager, Registry, security, HAL, ETW, and PnP interfaces.
+
+These subsystems are at different stages of implementation and validation.
+
+Whisky does not boot a Windows kernel as a guest operating system. Instead, it implements the NT environment required by Windows binaries while retaining Linux as the underlying kernel.
+
+### NT executive
+
+The NT executive is a central part of Whisky's architecture.
+
+Its implementation is intended to provide coherent contracts across Windows userspace and kernel mode, including:
+
+| Subsystem | Scope |
+|---|---|
+| Object Manager | Object namespaces, types, handles, references, and lifetime management |
+| Memory Manager | Virtual memory, image mappings, pool allocation, and memory-management contracts |
+| I/O Manager | Driver objects, device objects, IRPs, dispatch, and completion |
+| Configuration Manager | Registry keys, values, and configuration services |
+| Process and Thread Manager | Windows execution contexts and process/thread semantics |
+| Security Reference Monitor | Tokens, security descriptors, and access-control semantics |
+| Kernel Dispatcher | Synchronization, timers, wait operations, and execution-context management |
+| Kernel Transaction Manager | Transaction-related infrastructure |
+| HAL | Hardware abstraction interfaces |
+| Plug and Play Manager | Device enumeration and lifecycle management |
+| Power Manager | Power-related interfaces and device transitions |
+
+This table describes the intended architectural scope, not a claim that every listed subsystem is complete.
+
+## Current development status
+
+Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
+
+Whisky has progressed beyond static PE loading, import resolution, and isolated function stubs.
+
+Genuine Windows AMD64 kernel driver execution and initialization have been demonstrated, alongside runtime tests of individual executive contracts.
+
+| Component | Status |
+|---|---|
+| AMD64 PE image loading | Demonstrated |
+| PE relocation and import resolution | Demonstrated |
+| Multi-image dependency resolution | Demonstrated |
+| Native Windows kernel-mode execution | Demonstrated |
+| Windows DriverEntry execution | Demonstrated |
+| Driver and device object creation | Demonstrated |
+| Kernel-integrated NT syscall dispatch foundation | Demonstrated |
+| NT executive implementation | In active development |
+| IRP dispatch and completion | Partial implementation |
+| Registry infrastructure | Partial implementation |
+| Kernel synchronization and execution semantics | Partial implementation |
+| Native AMD64 SEH and unwinding | Partial implementation under continuing validation |
+| HAL infrastructure | Partial implementation |
+| PnP and power management | In development |
+| General Windows userspace compatibility | Incomplete |
+| General Windows driver compatibility | Incomplete |
+
+### Driver initialization
+
+Development has involved genuine Windows system drivers, including:
+
+- `null.sys`
+- `hwpolicy.sys`
+- `tm.sys`
+- `clfs.sys`
+- `afd.sys`
+- `acpi.sys`
+
+Successful driver initialization and integration milestones have been demonstrated for selected drivers, including `null.sys`, `tm.sys`, and `clfs.sys`.
+
+Other drivers remain under investigation or require additional NT executive functionality.
+
+Successful initialization of a driver does not establish complete functional compatibility with that driver. Runtime compatibility claims must be limited to the operations and execution paths that have actually been validated.
+
+### Semantic validation
+
+Whisky includes dedicated Windows-target semantic fixtures and regression tests.
+
+These fixtures exercise individual NT contracts, including memory management, pool allocation, exception handling, object management, registry operations, synchronization, and I/O behaviour.
+
+Development aims to reproduce the behaviour of the selected Windows compatibility target rather than introduce arbitrary success paths to allow a particular driver to initialize.
+
+## Windows compatibility target
+
+The primary Windows compatibility target is:
+
+| Property | Target |
+|---|---|
+| Operating system | Windows 10 |
+| Version | 22H2 |
+| Architecture | AMD64 |
+| OS build | 19045.6456 |
+| UUP Dump identifier | `fecdba26-1a88-4564-8b2e-4c2853eb9bf0` |
+
+This build is intentionally selected as the reference for implementation and semantic validation.
+
+Internal Windows structures, exports, implementation details, and behavioural contracts may differ between releases. Other Windows builds are not currently guaranteed to work.
+
+The selected Windows build is a source of reference binaries and compatibility requirements, not a guest operating system required to run Whisky.
+
+## Repository structure
+
+The repository contains the current kernel-integrated Whisky implementation, its supporting userspace tools, and its test infrastructure.
+
+Principal components include:
+
+| Component | Purpose |
+|---|---|
+| `whisky_ntmm_core.c` | Main NT implementation and Linux kernel integration |
+| `whisky_ntmm.h` | Userspace-facing control ABI and shared definitions |
+| `whisky_seh.c` | Structured exception handling and unwind support |
+| AMD64 assembly sources | Architecture-specific execution support |
+| Linux-host probes | Runtime verification of the compatibility infrastructure |
+| Windows-target fixtures | Semantic verification of selected NT interfaces |
+| Makefile and CMake configuration | Build infrastructure |
+| `scripts/` | Windows environment preparation and supporting utilities |
+
+The included `.def` files define import sets used by locally compiled Windows-target fixtures. They are not proprietary Windows binaries.
+
+## Preparing the Windows environment
+
+Whisky requires genuine Windows system files for integration tests and native Windows binary execution.
+
+The repository does not distribute proprietary Windows executables, DLLs, drivers, PDB files, installation images, or registry data.
+
+Users must obtain the required files from a Windows installation or installation image that they are authorised to use.
+
+### Downloading the Windows installation ISO
+
+The Windows ISO preparation script uses the designated UUP Dump release to download and assemble the required Windows installation image.
+
+```sh
+bash scripts/download-windows-iso.sh
+```
+
+The reference UUP Dump entry is:
+
+https://uupdump.net/selectlang.php?id=fecdba26-1a88-4564-8b2e-4c2853eb9bf0
+
+The required target is Windows 10 22H2, build 19045.6456, AMD64.
+
+Do not silently substitute another Windows release when reproducing build-specific compatibility results.
+
+### Extracting the required Windows files
+
+The extraction script prepares the required Windows system files and associated data from the installation image.
+
+```sh
+bash scripts/extract-windows-files.sh
+```
+
+This script is a temporary environment preparation mechanism and is intended to be superseded as Whisky's installation and initialization infrastructure develops.
+
+Refer to the scripts for their arguments, dependencies, and output configuration.
+
+Downloaded and extracted Windows materials must remain outside version control.
 
 ## Dependencies
 
-A Linux build needs the following.
+Depending on the components being built, Whisky requires:
 
-- A configured Linux kernel build tree for the target kernel, normally `/lib/modules/$(uname -r)/build`.
-- GNU Make, GCC or another Linux C compiler, and standard Linux development headers.
-- Clang, `lld-link`, and `llvm-lib` for the freestanding Windows-target fixture targets.
+- An AMD64 Linux system.
+- A configured Linux kernel build tree.
+- GNU Make.
+- GCC or a compatible native C toolchain.
+- Clang.
+- LLVM linker and library tools, including `lld-link` and `llvm-lib`.
 - CMake 3.20 or newer for the optional CMake workflow.
-- DKMS only when installing the module through a DKMS-managed system.
-- A disposable x86-64 QEMU environment for module loading and integration tests.
+- DKMS for DKMS-managed kernel module installations.
+- QEMU for isolated development and testing.
+- Additional dependencies required by the Windows environment preparation scripts.
 
-The repository does not ship Windows binaries, PDB files, registry dumps, VM images, or Windows SDK files.
+## Building
 
-## Build
+### Linux kernel module
 
-Build the module directly against a selected kernel tree.
+Build the module against the intended Linux kernel:
 
 ```sh
 make KDIR=/lib/modules/$(uname -r)/build
 ```
 
-`KDIR` may point to any compatible configured kernel build directory. `BUGCHECK_PANIC=0` disables the module's panic-on-bugcheck test policy when the target supports that option.
+An alternative configured kernel build directory can be supplied through `KDIR`.
 
-Build the Linux-host probes with Make.
+The module must be built against the kernel on which it will be loaded.
+
+Where supported, `BUGCHECK_PANIC=0` disables the module's panic-on-bugcheck test policy. This does not prevent other kernel failures.
+
+### Linux-host probes
+
+Build the supporting native Linux test programs:
 
 ```sh
-make probe-test nt-dispatch-test pe-loader-test provider-graph-test driver-graph-test dispatcher-graph-test
+make probe-test \
+     nt-dispatch-test \
+     pe-loader-test \
+     provider-graph-test \
+     driver-graph-test \
+     dispatcher-graph-test
 ```
 
-Build the module and the three CMake-managed probes in an isolated directory.
+### CMake
+
+The optional CMake workflow builds the kernel module and CMake-managed supporting components:
 
 ```sh
 cmake -S . -B build -DKDIR=/lib/modules/$(uname -r)/build
 cmake --build build
 ```
 
-Build a Windows-target semantic fixture with the LLVM tools.
+### Windows-target semantic fixtures
+
+The semantic fixtures are compiled as native AMD64 Windows images using Clang and LLVM tools.
+
+For example:
 
 ```sh
 make seh-semantic-test
 ```
 
-The other `*-semantic-test` targets follow the same pattern. They produce ignored `.obj`, `.lib`, and `.sys` files in the build directory. Set `CLANG`, `LLD_LINK`, `LLVM_LIB`, and `WINDOWS_TARGET` when the tools or target triple are installed under different names.
+Other `*-semantic-test` targets follow the same convention.
 
-## Isolated testing
+The fixture toolchain can be configured through:
 
-Do not load this module on a production host. In a disposable QEMU guest, build the module against the guest kernel, install or load it using the guest's normal kernel-module workflow, and verify that `/dev/whisky_ntmm` is available before running a probe.
+- `CLANG`
+- `LLD_LINK`
+- `LLVM_LIB`
+- `WINDOWS_TARGET`
 
-The integration tests deliberately require caller-supplied files. Keep them outside Git and pass their paths on the command line.
+Generated `.obj`, `.lib`, and `.sys` files are build artifacts and should not be committed.
 
-- `pe_loader_test` accepts one Windows PE image and expected metadata values.
-- `provider_graph_test` accepts `ntoskrnl.exe`, `hal.dll`, `wmilib.sys`, and a consumer driver. Its optional module-import mode uses the locally built provider and consumer fixtures.
-- `driver_graph_test` accepts `ntoskrnl.exe`, `hal.dll`, `wmilib.sys`, a consumer driver, and a Windows system root. An ACPI variant also accepts `WppRecorder.sys` and `acpi.sys`.
-- `nt_dispatch_test` looks for `ntdll.dll`, `null.sys`, `hwpolicy.sys`, and the locally built semantic fixtures. It first checks `C/Windows/System32/...` and then the current directory.
-- `probe_test` exercises the shared and upper mapping paths and does not need Windows files.
+## Testing
 
-Supply files copied from a Windows installation that you are authorised to use. Do not commit those files or registry exports. The exact Windows build, image hashes, and QEMU command line belong in a private test record.
+Whisky's kernel-mode infrastructure is experimental and should initially be tested in a disposable Linux environment.
 
-## Linux and Windows version record
+QEMU is used during development to isolate experimental Linux kernel behaviour from the developer's primary system.
 
-The module source was built in this snapshot against Linux kernel `6.18.66-1-lts` on x86-64. The source does not record a Windows guest release, and no Windows version is claimed as tested here. Record the guest build number before describing a Windows runtime result.
+**QEMU is not Whisky's Windows compatibility mechanism.**
 
-## Project status
+Within the Linux testing environment, Windows binaries execute natively through Whisky. No virtualized Windows operating system is involved.
 
-This is active research code. The initial public repository should be treated as a reviewable snapshot while development continues elsewhere. UAPI changes, kernel-version ports, and broader NT coverage are expected to be breaking changes until the project establishes compatibility tests and a release policy.
+### Test infrastructure
+
+The included test programs cover several aspects of the implementation:
+
+| Test | Purpose |
+|---|---|
+| `probe_test` | Memory-management infrastructure |
+| `pe_loader_test` | PE image handling and metadata validation |
+| `provider_graph_test` | Image dependencies and import-provider relationships |
+| `driver_graph_test` | Driver dependencies and initialization |
+| `dispatcher_graph_test` | NT dispatcher integration |
+| `nt_dispatch_test` | NT dispatch and executive integration |
+
+Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, and selected Windows drivers.
+
+These inputs must be supplied by the user or obtained through the documented preparation procedure.
+
+### Reproducing results
+
+Runtime test reports should identify:
+
+- The exact Whisky commit.
+- The Linux kernel release and relevant configuration.
+- Compiler and toolchain versions.
+- The Windows compatibility target.
+- Relevant Windows image hashes.
+- The test command and configuration.
+- Expected and observed results.
+- Known limitations and untested paths.
+
+A successful compilation or fixture link does not establish runtime compatibility.
+
+A successful driver initialization does not establish unrestricted driver functionality.
+
+## Linux kernel compatibility
+
+Whisky relies on Linux kernel implementation details that may vary between kernel releases and configurations.
+
+Linux kernel versions used during development include:
+
+- `6.18.66-1-lts`
+- `7.3.6-arch1-1`
+
+Build compatibility and runtime compatibility are distinct. Not every milestone has been validated against every listed kernel.
+
+Support for additional Linux kernel versions will evolve alongside the implementation.
+
+Whisky currently makes no promise of compatibility with arbitrary Linux kernels.
+
+## Development philosophy
+
+Whisky aims to implement genuine Windows NT semantics.
+
+Implementation decisions are guided by documented interfaces, observed Windows behaviour, available debugging information, examination of the selected Windows compatibility target, and reproducible runtime tests.
+
+The project prioritizes semantic correctness over artificially advancing execution through incomplete implementations.
+
+Imported functions should not merely return success when their callers depend on actual side effects.
+
+Executive subsystems should provide coherent behaviour across the environment rather than implement unrelated workarounds for individual binaries.
+
+Incomplete functionality must remain explicitly identified.
+
+## Limitations and safety
+
+Whisky is experimental systems software.
+
+Windows kernel drivers executed through Whisky run with kernel privileges within the Linux execution environment.
+
+Whisky does not currently constitute a security sandbox for arbitrary Windows binaries.
+
+Defects in Whisky or supplied Windows drivers may cause kernel panics, memory corruption, data loss, or other system failures.
+
+Use a disposable Linux testing environment and trusted Windows binaries.
+
+The project currently does not provide complete NT executive semantics, general Windows application compatibility, unrestricted Windows driver functionality, or production-ready stability.
+
+Internal interfaces and implementation details remain subject to change.
+
+## Contributing
+
+Contributions to NT compatibility, native execution, Linux integration, executive semantics, driver infrastructure, testing, documentation, and reproducibility are welcome.
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and contribution guidelines.
+
+See [SECURITY.md](SECURITY.md) for security considerations and vulnerability reporting.
 
 ## Licensing
 
-All files in this snapshot are released under GPL-2.0. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
+Whisky's source code is distributed under GPL-2.0, subject to the licensing and attribution information supplied with individual components.
 
-## Preparing Windows files
+See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
-The repository includes two scripts under [`scripts/`](scripts/). They write to `./windows` by default, which is ignored by Git. Set `WHISKY_WINDOWS_DIR` or pass `--output-dir` to place the material elsewhere.
+Proprietary Windows system files are not included in this repository.
 
-`download-windows-iso.sh` validates the fixed UUP Dump identifier `fecdba26-1a88-4564-8b2e-4c2853eb9bf0` against Windows 10 22H2 build `19045.6456`, AMD64, then downloads the UUP converter package, resumes interrupted transfers, runs the generated Linux converter, verifies the ISO, and writes a sidecar JSON record containing the identifier, build, architecture, source URLs, and ISO SHA-256. It refuses a different build. The converter workspace is retained by default so a failed download or conversion can resume. Use `--clean-work` after a successful run when it is no longer needed.
+## Project status
 
-Install the converter dependencies through your distribution package manager, or opt into the script's Debian/Ubuntu installation path.
+Whisky is under continuous development.
 
-```sh
-INSTALL_DEPENDENCIES=1 scripts/download-windows-iso.sh
-```
+The current implementation establishes the foundations of a unified Windows NT compatibility environment integrated directly into Linux.
 
-`extract-windows-files.sh` is temporary preparation infrastructure intended to be superseded when Whisky's fixture ABI stabilizes. It verifies the sidecar metadata, extracts `install.wim` or `install.esd` image index 1 by default, and prepares the full root at `windows/C/Windows`. It also copies and hashes the exact PE inputs currently required by the source tests under `windows/files`.
+Native Windows kernel execution is already a demonstrated capability. Broader NT compatibility, including userspace execution under the current architecture, remains an ongoing engineering objective.
 
-```sh
-scripts/extract-windows-files.sh \
-  --iso windows/Windows-10-22H2-19045.6456-amd64.iso
-```
-
-The prepared root is the `windows-root` argument for `driver_graph_test`. The copied files are `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`, using their `System32` and `System32/drivers` paths from the Windows image. The driver graph test can use either the `partmgr.sys` path or the ACPI path with `WppRecorder.sys` and `acpi.sys`. The dispatch test discovers `ntdll.dll`, `null.sys`, and `hwpolicy.sys` below `C/Windows` when run from a directory containing that tree.
-
-An ISO from another source must be explicitly acknowledged with `ALLOW_UNVERIFIED_ISO=1`. This bypass is intended for controlled experiments and does not change the fixed-build download script.
+**Linux remains the kernel. Whisky provides the NT environment.**

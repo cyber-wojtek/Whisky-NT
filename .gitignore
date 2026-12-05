@@ -1,19 +1,48 @@
-# Build output from Kbuild and the C test targets
+# Linux kernel / Kbuild / DKMS artifacts
 *.o
 *.ko
+*.ko.*
 *.mod
 *.mod.c
-*.obj
-*.sys
-*.lib
-*.dll
-*.exe
+*.mod.o
+*.cmd
 *.d
-.*.cmd
+.tmp_versions/
 Module.symvers
+Module.markers
 modules.order
 
-# CMake and other local build directories
+# Native compilation artifacts
+*.a
+*.so
+*.so.*
+*.out
+*.obj
+*.lib
+*.ilk
+*.exp
+*.pch
+*.gch
+
+# Windows binaries and debugging symbols
+*.[eE][xX][eE]
+*.[dD][lL][lL]
+*.[sS][yY][sS]
+*.[pP][dD][bB]
+*.[mM][uU][iI]
+*.[dD][bB][gG]
+*.ocx
+*.cpl
+
+# Local test executables
+/probe_test
+/nt_dispatch_test
+/pe_loader_test
+/provider_graph_test
+/driver_graph_test
+/dispatcher_graph_test
+
+# CMake and Ninja artifacts
 build/
 build-*/
 cmake-build-*/
@@ -21,41 +50,149 @@ CMakeCache.txt
 CMakeFiles/
 .cmake/
 cmake_install.cmake
-build.ninja
+CTestTestfile.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
 compile_commands.json
+build.ninja
+rules.ninja
+.ninja_deps
+.ninja_log
 Testing/
+install_manifest.txt
 
-# Local test binaries without a file extension
-/probe_test
-/nt_dispatch_test
-/pe_loader_test
-/provider_graph_test
-/driver_graph_test
-/dispatcher_graph_test
-/pe_loader_test
+# Windows installation and extraction directories
+/C/
+/windows/
+/files/
+uup-*/
+.extract-*/
 
-# Windows and virtual-machine inputs or outputs
-C/
-*.img
+# Windows installation media
 *.iso
+*.wim
+*.swm
+*.esd
+*.cab
+*.msu
+*.msi
+*.psf
+*.cat
+
+# Windows registry data
+*.reg
+*.hiv
+*.hive
+*.LOG1
+*.LOG2
+*.blf
+*.regtrans-ms
+SYSTEM
+SOFTWARE
+SAM
+SECURITY
+DEFAULT
+COMPONENTS
+NTUSER.DAT
+UsrClass.dat
+
+# Virtual machine images and runtime artifacts
+*.img
+*.qcow
 *.qcow2
 *.raw
 *.vhd
 *.vhdx
 *.vmdk
-*.dmp
-*.evtx
-*.reg
-*.pcap
-*.log
+*.vdi
+*.sav
+*.vmem
+*.vmss
+*.vmrs
+*.pid
+*.sock
 qemu-*/
 
-# User-supplied Windows media and extracted installation files
-windows/
-uup-*/
-*.iso
-*.wim
-*.esd
-*.cab
-*.msu
+# Crash dumps, diagnostics and traces
+core
+core.*
+*.core
+*.dmp
+*.dump
+*.log
+*.trace
+*.evtx
+*.etl
+*.pcap
+*.pcapng
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# Downloaded archives and incomplete downloads
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tar.xz
+*.tar.zst
 *.part
+*.partial
+*.aria2
+*.crdownload
+
+# Temporary files and backups
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+.cache/
+tmp/
+temp/
+
+# Python support tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE and editor configuration
+.idea/
+.vscode/
+.vs/
+.clangd/
+.cache/clangd/
+*.iml
+CMakeUserPresets.json
+
+# Credentials and private configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+credentials.json
+secrets.json
+
+# Local AI development artifacts
+.codex/
+.claude/
+.aider*
+AGENTS.local.md
+
+# Operating system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
