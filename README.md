@@ -101,3 +101,26 @@ This is active research code. The initial public repository should be treated as
 ## Licensing
 
 All files in this snapshot are released under GPL-2.0. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
+
+## Preparing Windows files
+
+The repository includes two scripts under [`scripts/`](scripts/). They write to `./windows` by default, which is ignored by Git. Set `WHISKY_WINDOWS_DIR` or pass `--output-dir` to place the material elsewhere.
+
+`download-windows-iso.sh` validates the fixed UUP Dump identifier `fecdba26-1a88-4564-8b2e-4c2853eb9bf0` against Windows 10 22H2 build `19045.6456`, AMD64, then downloads the UUP converter package, resumes interrupted transfers, runs the generated Linux converter, verifies the ISO, and writes a sidecar JSON record containing the identifier, build, architecture, source URLs, and ISO SHA-256. It refuses a different build. The converter workspace is retained by default so a failed download or conversion can resume. Use `--clean-work` after a successful run when it is no longer needed.
+
+Install the converter dependencies through your distribution package manager, or opt into the script's Debian/Ubuntu installation path.
+
+```sh
+INSTALL_DEPENDENCIES=1 scripts/download-windows-iso.sh
+```
+
+`extract-windows-files.sh` is temporary preparation infrastructure intended to be superseded when Whisky's fixture ABI stabilizes. It verifies the sidecar metadata, extracts `install.wim` or `install.esd` image index 1 by default, and prepares the full root at `windows/C/Windows`. It also copies and hashes the exact PE inputs currently required by the source tests under `windows/files`.
+
+```sh
+scripts/extract-windows-files.sh \
+  --iso windows/Windows-10-22H2-19045.6456-amd64.iso
+```
+
+The prepared root is the `windows-root` argument for `driver_graph_test`. The copied files are `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`, using their `System32` and `System32/drivers` paths from the Windows image. The driver graph test can use either the `partmgr.sys` path or the ACPI path with `WppRecorder.sys` and `acpi.sys`. The dispatch test discovers `ntdll.dll`, `null.sys`, and `hwpolicy.sys` below `C/Windows` when run from a directory containing that tree.
+
+An ISO from another source must be explicitly acknowledged with `ALLOW_UNVERIFIED_ISO=1`. This bypass is intended for controlled experiments and does not change the fixed-build download script.

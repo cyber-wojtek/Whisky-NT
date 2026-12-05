@@ -49,3 +49,13 @@ C/
 *.pcap
 *.log
 qemu-*/
+
+# User-supplied Windows media and extracted installation files
+windows/
+uup-*/
+*.iso
+*.wim
+*.esd
+*.cab
+*.msu
+*.part
