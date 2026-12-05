@@ -257,13 +257,17 @@ Do not silently substitute another Windows release when reproducing build-specif
 
 ### Extracting the required Windows files
 
-The extraction script prepares the required Windows system files and associated data from the installation image.
+The extraction script prepares the selected installation image under `windows/C/Windows` and copies the PE inputs currently used by the integration tests into `windows/files`. These include `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`.
 
 ```sh
 bash scripts/extract-windows-files.sh
 ```
 
 This script is a temporary environment preparation mechanism and is intended to be superseded as Whisky's installation and initialization infrastructure develops.
+
+The driver graph test can run the `partmgr.sys` path, the ACPI path, the PCI path, or a combined ACPI/PCI path. The ACPI and PCI paths use `WppRecorder.sys` and `PSHED.DLL` as import providers. Pass the extracted `windows/C/Windows` directory as the Windows root argument. See the test's usage output for the exact argument order for each path.
+
+Some driver graph invocations also accept a Whisky Registry snapshot. The test expects its own `WHRG` binary format and stages the recorded values into the emulated Registry before starting drivers. The extraction script does not generate this snapshot from the Windows SYSTEM hive, and this repository does not yet include a converter for that format. The snapshot must be produced separately by compatible development tooling.
 
 Refer to the scripts for their arguments, dependencies, and output configuration.
 
@@ -362,11 +366,11 @@ The included test programs cover several aspects of the implementation:
 | `probe_test` | Memory-management infrastructure |
 | `pe_loader_test` | PE image handling and metadata validation |
 | `provider_graph_test` | Image dependencies and import-provider relationships |
-| `driver_graph_test` | Driver dependencies and initialization |
+| `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `dispatcher_graph_test` | NT dispatcher integration |
 | `nt_dispatch_test` | NT dispatch and executive integration |
 
-Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, and selected Windows drivers.
+Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, and selected Windows drivers. The driver graph test's optional Registry input is a separate `WHRG` snapshot, not a raw hive.
 
 These inputs must be supplied by the user or obtained through the documented preparation procedure.
 
