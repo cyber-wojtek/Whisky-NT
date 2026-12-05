@@ -12,9 +12,9 @@ Windows kernel drivers execute natively with kernel privileges within the Linux 
 
 Windows-compatible address spaces, object namespaces, security descriptors, access tokens, and execution interfaces must not be interpreted as guarantees of isolation from the Linux host.
 
-Although Whisky implements Windows security-related contracts, complete Windows security semantics and enforcement have not yet been established.
+Whisky reconstructs Windows NT contracts through reverse engineering. Implemented security-related interfaces may reproduce selected Windows behaviours, but complete Windows security semantics and enforcement have not yet been established.
 
-Security properties that have not been explicitly implemented and validated must be treated as unsupported.
+Compatibility with a reverse-engineered security contract does not, by itself, establish an effective security boundary.
 
 ## Safe development and testing
 
