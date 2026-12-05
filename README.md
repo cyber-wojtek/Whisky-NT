@@ -257,7 +257,7 @@ Do not silently substitute another Windows release when reproducing build-specif
 
 ### Extracting the required Windows files
 
-The extraction script prepares the selected installation image under `windows/C/Windows` and copies the PE inputs currently used by the integration tests into `windows/files`. These include `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`.
+The extraction script prepares the selected installation image under `windows/C/Windows` and copies the PE inputs currently used by the integration tests into `windows/files`. These include `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, `wmilib.sys`, `partmgr.sys`, `acpi.sys`, `WppRecorder.sys`, `null.sys`, and `hwpolicy.sys`. It also stages `Windows/INF/errata.inf` because ntoskrnl uses its provider and callback definitions during executive initialization.
 
 ```sh
 bash scripts/extract-windows-files.sh

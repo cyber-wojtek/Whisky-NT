@@ -98,6 +98,7 @@ declare -a required=(
     'System32/drivers/WppRecorder.sys'
     'System32/drivers/null.sys'
     'System32/drivers/hwpolicy.sys'
+    'INF/errata.inf'
 )
 for relative in "${required[@]}"; do
     [[ -s "$windows_root/$relative" ]] || die "required Windows file is missing: C/Windows/$relative"

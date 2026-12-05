@@ -4,10 +4,10 @@ set -Eeuo pipefail
 
 # Whisky-NT Windows media preparation. The identifier and build are deliberate
 # constants. Changing them requires a reviewed update to this script and README.
-readonly UUP_ID="fecdba26-1a88-4564-8b2e-4c2853eb9bf0"
+readonly UUP_ID="baa6fbf9-7467-4ffa-8a30-289aad2d9aa5"
 readonly EXPECTED_ARCH="amd64"
-readonly EXPECTED_BUILD="19045.6456"
-readonly EXPECTED_TITLE="Feature update to Windows 10, version 22H2 (19045.6456)"
+readonly EXPECTED_BUILD="19045.2965"
+readonly EXPECTED_TITLE="Feature update to Windows 10, version 22H2 (19045.2965)"
 readonly API_URL="https://api.uupdump.net/get.php?id=${UUP_ID}"
 readonly PACKAGE_URL="https://uupdump.net/get.php?id=${UUP_ID}&pack=en-us&edition=professional&autodl=2"
 
