@@ -90,7 +90,7 @@ Contributions may address any part of Whisky's current architecture or intended 
 - Build and environment preparation infrastructure.
 - Documentation.
 
-Major changes to the execution architecture, userspace-facing ABI, or executive subsystem design should preferably be discussed through the issue tracker before substantial implementation work begins.
+Major changes to the execution architecture, userspace-facing ABI, or executive subsystem design should preferably be discussed before substantial implementation work begins.
 
 ## Linux kernel integration
 
