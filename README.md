@@ -1,6 +1,36 @@
-# Whisky-NT
+<h1 align="center">Whisky-NT</h1>
 
-**Reverse-engineered Windows NT compatibility on Linux — from userspace to kernel mode.**
+<p align="center">
+  <strong>Reverse-engineered Windows NT compatibility on Linux — from userspace to kernel mode.</strong><br>
+  Native execution. No Windows virtualization.
+</p>
+
+<p align="center">
+  <a href="https://github.com/cyber-wojtek/Whisky-NT/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/cyber-wojtek/Whisky-NT?style=flat-square&amp;logo=github&amp;color=e3b341"></a>
+  <a href="https://github.com/cyber-wojtek/Whisky-NT/forks"><img alt="GitHub forks" src="https://img.shields.io/github/forks/cyber-wojtek/Whisky-NT?style=flat-square&amp;logo=github&amp;color=64748b"></a>
+  <a href="https://github.com/cyber-wojtek/Whisky-NT/commits/main/"><img alt="Last commit" src="https://img.shields.io/github/last-commit/cyber-wojtek/Whisky-NT/main?style=flat-square&amp;logo=git&amp;color=2563eb"></a>
+  <a href="LICENSE"><img alt="GPL-2.0 license" src="https://img.shields.io/github/license/cyber-wojtek/Whisky-NT?style=flat-square&amp;color=2563eb"></a>
+</p>
+<p align="center">
+  <a href="#current-development-status"><img alt="Status: active development" src="https://img.shields.io/badge/status-active%20development-eab308?style=flat-square"></a>
+  <a href="#architecture"><img alt="Architecture: AMD64" src="https://img.shields.io/badge/arch-AMD64-475569?style=flat-square&amp;logo=linux&amp;logoColor=white"></a>
+  <a href="#windows-compatibility-target"><img alt="Windows target: 19045.6456" src="https://img.shields.io/badge/Windows%20target-19045.6456-0078D4?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="https://zrzutka.pl/en/rfbt4x"><img alt="Support Whisky-NT on Zrzutka.pl" src="https://img.shields.io/badge/Support%20Whisky--NT-Zrzutka.pl-EA4AAA?style=for-the-badge&amp;logo=githubsponsors&amp;logoColor=white"></a>
+</p>
+
+<p align="center">
+  <a href="#architecture">Architecture</a> ·
+  <a href="#current-development-status">Development status</a> ·
+  <a href="#preparing-the-windows-environment">Setup</a> ·
+  <a href="#building">Build</a> ·
+  <a href="#reverse-engineering-and-development-methodology">Reverse engineering</a> ·
+  <a href="#support-whisky-nt">Support</a>
+</p>
+
+---
 
 Whisky is an experimental reimplementation of the Windows NT environment, developed through reverse engineering of Windows NT and integrated directly into Linux.
 
@@ -10,7 +40,8 @@ Whisky reconstructs Windows NT executive interfaces, internal data structures, e
 
 Linux remains the host kernel. Whisky provides the NT environment expected by Windows binaries.
 
-The project is under active development and remains substantially incomplete.
+> [!IMPORTANT]
+> Whisky is under active development and remains substantially incomplete. Native Windows kernel driver execution has been demonstrated, but general Windows application and driver compatibility is not yet established. Test only in a disposable Linux environment.
 
 ## Objectives
 
@@ -56,11 +87,9 @@ The current implementation uses architecture-specific Linux kernel facilities an
 
 Whisky's architecture is intended to support Windows userspace through native execution of PE binaries and kernel-integrated handling of NT system calls.
 
-Unlike the previous ptrace-based architecture, the current implementation establishes NT services within the kernel-integrated compatibility environment itself.
-
 The long-term objective is for Windows userspace binaries to interact with this environment through the same NT contracts used on Windows, including process and thread management, virtual memory, object management, synchronization, registry operations, security, and I/O.
 
-General userspace compatibility under the current architecture remains incomplete. Results obtained with the superseded implementation should not be interpreted as runtime compatibility guarantees for the current implementation.
+General Windows userspace compatibility remains incomplete.
 
 ### Windows kernel mode
 
@@ -175,7 +204,7 @@ The primary Windows compatibility target is:
 | OS build | 19045.6456 |
 | UUP Dump identifier | `fecdba26-1a88-4564-8b2e-4c2853eb9bf0` |
 
-This build is intentionally selected as the reference for implementation and semantic validation.
+This build is intentionally selected as the reference for reverse engineering, implementation, and semantic validation.
 
 Internal Windows structures, exports, implementation details, and behavioural contracts may differ between releases. Other Windows builds are not currently guaranteed to work.
 
@@ -413,6 +442,14 @@ Use a disposable Linux testing environment and trusted Windows binaries.
 The project currently does not provide complete NT executive semantics, general Windows application compatibility, unrestricted Windows driver functionality, or production-ready stability.
 
 Internal interfaces and implementation details remain subject to change.
+
+## Support Whisky-NT
+
+Whisky is an independent open-source project. Supporting its development helps cover reverse engineering, AI-assisted development and API costs, testing infrastructure, and the ongoing work of reconstructing Windows NT semantics on Linux.
+
+If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical feedback, and sharing the project are also greatly appreciated.
+
+[![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Donate%20via-Zrzutka.pl-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://zrzutka.pl/en/rfbt4x)
 
 ## Contributing
 
