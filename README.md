@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://zrzutka.pl/en/rfbt4x">
+  <a href="https://zrzutka.pl/en/xur6yf">
     <img src="https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Support Whisky-NT"/>
   </a>
 </p>
@@ -308,7 +308,7 @@ This script is a temporary environment preparation mechanism and is intended to 
 
 The driver graph test can run the `partmgr.sys` path, the ACPI path, the PCI path, or a combined ACPI/PCI path. The ACPI and PCI paths use `WppRecorder.sys` and `PSHED.DLL` as import providers. Pass the extracted `windows/C/Windows` directory as the Windows root argument. See the test's usage output for the exact argument order for each path.
 
-For driver graph tests that need Registry values, `scripts/registry_hive_snapshot.py` exports the `Select`, `ControlSet001\Control`, and `ControlSet001\Services` branches from the user's Windows SYSTEM hive into the test's `WHRG` snapshot format. It requires the Python `hivex` module.
+For driver graph tests that need Registry values, `scripts/registry_hive_snapshot.py` exports the `Select`, `ControlSet001\Control`, and `ControlSet001\Services` branches from the user's Windows SYSTEM hive into the test's `WHR2` snapshot format. The snapshot includes key last-write timestamps. Older `WHRG` snapshots remain readable. It requires the Python `hivex` module.
 
 ```sh
 python3 scripts/registry_hive_snapshot.py \
@@ -518,9 +518,9 @@ Internal interfaces and implementation details remain subject to change.
 
 Whisky is an independent open-source project. Supporting its development helps cover reverse engineering, AI-assisted development and API costs, testing infrastructure, and the ongoing work of reconstructing Windows NT semantics on Linux.
 
-If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/rfbt4x). Contributions, technical feedback, and sharing the project are also greatly appreciated.
+If you find the project interesting, consider [starring the repository](https://github.com/cyber-wojtek/Whisky-NT) or [supporting development through Zrzutka.pl](https://zrzutka.pl/en/xur6yf). Contributions, technical feedback, and sharing the project are also greatly appreciated.
 
-![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white)
+[]![Support Whisky-NT on Zrzutka.pl](https://img.shields.io/badge/Support%20Whisky--NT%20%C2%B7%20Zrzutka.pl-C53680?style=for-the-badge&logo=githubsponsors&logoColor=white)](https://zrzutka.pl/en/xur6yf)
 
 ## Contributing
 
