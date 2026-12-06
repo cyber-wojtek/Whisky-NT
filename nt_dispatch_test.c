@@ -1203,12 +1203,16 @@ int main(void)
     void *ntunmap_view_stub;
     struct whisky_ntmm_pe_load driver_image = {};
     struct whisky_ntmm_pe_load registry_image = {};
+    struct whisky_ntmm_pe_load rtl_bitmap_image = {};
     struct whisky_ntmm_driver_start driver_start = {};
     struct whisky_ntmm_driver_start registry_start = {};
     struct whisky_ntmm_driver_stop registry_stop = {};
+    struct whisky_ntmm_driver_start rtl_bitmap_start = {};
+    struct whisky_ntmm_driver_stop rtl_bitmap_stop = {};
     struct whisky_ntmm_driver_stop driver_stop = {};
     struct whisky_ntmm_unicode_string driver_name = {};
     struct whisky_ntmm_unicode_string registry_driver_name = {};
+    struct whisky_ntmm_unicode_string rtl_bitmap_driver_name = {};
     struct whisky_ntmm_unicode_string registry_name = {};
     struct whisky_ntmm_pe_load hwpolicy_image = {};
     struct whisky_ntmm_pe_load etw_image = {};
@@ -1236,6 +1240,9 @@ int main(void)
     };
     uint16_t registry_driver_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'R', 'e', 'g', 'i', 's', 't', 'r', 'y', 'S', 'e', 'm', 'a', 'n', 't', 'i', 'c', 0
+    };
+    uint16_t rtl_bitmap_driver_name_buffer[] = {
+        '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'R', 't', 'l', 'B', 'i', 't', 'm', 'a', 'p', 'S', 'e', 'm', 'a', 'n', 't', 'i', 'c', 0
     };
     uint16_t registry_name_buffer[] = {
         '\\', 'R', 'e', 'g', 'i', 's', 't', 'r', 'y', '\\', 'M', 'a', 'c',
@@ -1279,10 +1286,13 @@ int main(void)
     int ntdll_fd;
     int null_fd;
     int registry_test_fd;
+    int rtl_bitmap_fd;
     struct stat null_stat;
     struct stat registry_test_stat;
+    struct stat rtl_bitmap_stat;
     void *null_bytes;
     void *registry_test_bytes;
+    void *rtl_bitmap_bytes;
     int hwpolicy_fd;
     struct stat hwpolicy_stat;
     void *hwpolicy_bytes;
@@ -1336,6 +1346,16 @@ int main(void)
              (size_t)registry_test_stat.st_size) != registry_test_stat.st_size)
         fail("read registry_semantic_test.sys");
     close(registry_test_fd);
+    rtl_bitmap_fd = open("rtl_bitmap_semantic_test.sys", O_RDONLY | O_CLOEXEC);
+    if (rtl_bitmap_fd < 0 || fstat(rtl_bitmap_fd, &rtl_bitmap_stat) != 0 ||
+        rtl_bitmap_stat.st_size <= 0)
+        fail("open rtl_bitmap_semantic_test.sys");
+    rtl_bitmap_bytes = malloc((size_t)rtl_bitmap_stat.st_size);
+    if (!rtl_bitmap_bytes ||
+        read(rtl_bitmap_fd, rtl_bitmap_bytes,
+             (size_t)rtl_bitmap_stat.st_size) != rtl_bitmap_stat.st_size)
+        fail("read rtl_bitmap_semantic_test.sys");
+    close(rtl_bitmap_fd);
     etw_fd = open("etw_semantic_test.sys", O_RDONLY | O_CLOEXEC);
     if (etw_fd < 0 || fstat(etw_fd, &etw_stat) != 0 || etw_stat.st_size <= 0)
         fail("open etw_semantic_test.sys");
@@ -1614,6 +1634,37 @@ int main(void)
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
                      (long)(uintptr_t)&registry_image.image_id, 0, 0, 0) != 0)
         fail("unload registry semantic test");
+    rtl_bitmap_image.image = (uintptr_t)rtl_bitmap_bytes;
+    rtl_bitmap_image.size = (size_t)rtl_bitmap_stat.st_size;
+    rtl_bitmap_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                             WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&rtl_bitmap_image, 0, 0, 0) != 0 ||
+        rtl_bitmap_image.unresolved_imports || !rtl_bitmap_image.executable)
+        fail("stage RTL bitmap semantic test");
+    rtl_bitmap_start.image_id = rtl_bitmap_image.image_id;
+    rtl_bitmap_driver_name.length =
+        sizeof(rtl_bitmap_driver_name_buffer) - sizeof(uint16_t);
+    rtl_bitmap_driver_name.maximum_length =
+        sizeof(rtl_bitmap_driver_name_buffer);
+    rtl_bitmap_driver_name.buffer = (uintptr_t)rtl_bitmap_driver_name_buffer;
+    rtl_bitmap_start.driver_name = (uintptr_t)&rtl_bitmap_driver_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&rtl_bitmap_start, 0, 0, 0) != 0 ||
+        rtl_bitmap_start.entry_status != 0) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "RTL bitmap semantic test failed status=0x%x\n",
+                rtl_bitmap_start.entry_status);
+        return EXIT_FAILURE;
+    }
+    trace_gateway(gateway, "RTL bitmap hint and failure semantics passed\n",
+                  sizeof("RTL bitmap hint and failure semantics passed\n") - 1);
+    rtl_bitmap_stop.driver_object = rtl_bitmap_start.driver_object;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                     (long)(uintptr_t)&rtl_bitmap_stop, 0, 0, 0) != 0 ||
+        call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&rtl_bitmap_image.image_id, 0, 0, 0) != 0)
+        fail("stop RTL bitmap semantic test");
     mutate_registry_extended_types(fd, gateway);
     memset(&registry_image, 0, sizeof(registry_image));
     registry_image.image = (uintptr_t)registry_test_bytes;

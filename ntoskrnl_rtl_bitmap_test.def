@@ -1,0 +1,15 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlInitializeBitMap
+    RtlClearAllBits
+    RtlSetBits
+    RtlFindSetBits
+    RtlInitializeRangeList
+    RtlAddRange
+    RtlFreeRangeList
+    RtlRunOnceInitialize
+    RtlRunOnceBeginInitialize
+    RtlRunOnceComplete
+    RtlRunOnceExecuteOnce
+    ZwQuerySystemInformationEx
+    NtQuerySystemInformationEx

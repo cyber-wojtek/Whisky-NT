@@ -18,7 +18,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all clean probe-test nt-dispatch-test pe-loader-test provider-graph-test module-import-semantic-test driver-graph-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test registry-semantic-test etw-semantic-test pnp-semantic-test seh-semantic-test
+.PHONY: all clean probe-test nt-dispatch-test pe-loader-test provider-graph-test module-import-semantic-test driver-graph-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test registry-semantic-test etw-semantic-test pnp-semantic-test seh-semantic-test rtl-bitmap-semantic-test
 
 probe-test:
 	$(CC) $(CFLAGS) -I. probe_test.c -o probe_test
@@ -98,3 +98,8 @@ seh-semantic-test:
 	$(CLANG) -target $(WINDOWS_TARGET) -c seh_collided_fixture.S -o seh_collided_fixture.obj
 	$(LLVM_LIB) /def:ntoskrnl_seh_test.def /machine:x64 /out:ntoskrnl_seh_test.lib
 	$(LLD_LINK) /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 seh_semantic_test.obj seh_compiler_scope.obj seh_restore_fixture.obj seh_raise_fixture.obj seh_hardware_fixture.obj seh_collided_fixture.obj ntoskrnl_seh_test.lib /out:seh_semantic_test.sys
+
+rtl-bitmap-semantic-test:
+	$(CLANG) -target $(WINDOWS_TARGET) -ffreestanding -fno-stack-protector -fcf-protection=branch -c rtl_bitmap_semantic_test.c -o rtl_bitmap_semantic_test.obj
+	$(LLVM_LIB) /def:ntoskrnl_rtl_bitmap_test.def /machine:x64 /out:ntoskrnl_rtl_bitmap_test.lib
+	$(LLD_LINK) /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 rtl_bitmap_semantic_test.obj ntoskrnl_rtl_bitmap_test.lib /out:rtl_bitmap_semantic_test.sys

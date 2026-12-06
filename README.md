@@ -310,7 +310,7 @@ python3 scripts/registry_hive_snapshot.py \
 
 The exporter copies `Select` and `ControlSet001` values. It does not select a different control set based on the `Current` value.
 
-The driver graph test loads the NT Executive Metrics catalog from the extracted `errata.inf` when `WHISKY_EM_DATABASE` points to it. For example, the `partmgr.sys` path accepts the registry snapshot as its final argument.
+The driver graph test loads the NT Executive Metrics catalog from the extracted `errata.inf` when `WHISKY_EM_DATABASE` points to it. Executive Metrics registration also checks the loaded `ntoskrnl.exe` CodeView GUID and age against the implementation's expected Windows 10 kernel identity, so a kernel from another build may be rejected. For example, the `partmgr.sys` path accepts the registry snapshot as its final argument.
 
 ```sh
 WHISKY_EM_DATABASE=windows/files/INF/errata.inf \
@@ -387,6 +387,7 @@ For example:
 
 ```sh
 make seh-semantic-test
+make rtl-bitmap-semantic-test
 ```
 
 Other `*-semantic-test` targets follow the same convention.
@@ -422,8 +423,11 @@ The included test programs cover several aspects of the implementation:
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `dispatcher_graph_test` | NT dispatcher integration |
 | `nt_dispatch_test` | NT dispatch and executive integration |
+| `rtl_bitmap_semantic_test.sys` | Rtl bitmap hint/wrap semantics, range lists, RunOnce, and extended system information queries; loaded by `nt_dispatch_test` |
 
 Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, and selected Windows drivers. The driver graph test's optional Registry input is a separate `WHRG` snapshot, not a raw hive.
+
+Build `rtl_bitmap_semantic_test.sys` with `make rtl-bitmap-semantic-test` before running `nt_dispatch_test`. The fixture covers selected bitmap hint and wraparound cases, range-list conflicts, RunOnce success/failure behavior, and extended system information queries. It does not establish full Windows conformance.
 
 These inputs must be supplied by the user or obtained through the documented preparation procedure.
 
