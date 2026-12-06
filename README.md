@@ -120,6 +120,14 @@ These subsystems are at different stages of implementation and validation.
 
 Whisky does not boot a Windows kernel as a guest operating system. Instead, it implements the NT environment required by Windows binaries while retaining Linux as the underlying kernel.
 
+### AMD64 structured exception handling
+
+`whisky_seh.c` implements selected AMD64 Windows exception and unwind behavior. It registers image and dynamic function tables, supports callback-based table lookup, and uses an unwind-history cache. The unwind decoder handles Windows unwind-info versions 1 and 2, chained records, epilogues, and these operations: nonvolatile register pushes and saves, stack allocation, frame-register setup, XMM saves, and machine frames.
+
+The implementation also captures and restores AMD64 contexts, including validated `CONTEXT_EX` XSTATE data, dispatches exceptions through language handlers, and processes `__C_specific_handler` scope filters and termination handlers. Target and collided unwind paths are implemented. The semantic fixture exercises dynamic table registration and rundown, malformed metadata, prologue and epilogue unwinding, chained records, scope filters and `__finally`, selected hardware exceptions, XMM state, and software raises.
+
+This is a tested subset, not complete Windows SEH compatibility. Unsupported unwind operations and malformed metadata are rejected. If an exception is unhandled or an unwind cannot reach its target, the current kernel path panics rather than providing Windows-equivalent process recovery. Treat SEH support as active development and validate changes in a disposable kernel environment.
+
 ### NT executive
 
 The NT executive is a central part of Whisky's architecture.
@@ -163,7 +171,7 @@ Genuine Windows AMD64 kernel driver execution and initialization have been demon
 | IRP dispatch and completion | Partial implementation |
 | Registry infrastructure | Partial implementation |
 | Kernel synchronization and execution semantics | Partial implementation |
-| Native AMD64 SEH and unwinding | Partial implementation under continuing validation |
+| AMD64 SEH and unwinding | Implemented subset with semantic fixture coverage; incomplete and under continuing validation |
 | HAL infrastructure | Partial implementation |
 | PnP and power management | In development |
 | General Windows userspace compatibility | Incomplete |
