@@ -247,6 +247,24 @@ SYM_FUNC_START(whisky_call_nt_run_once)
 SYM_FUNC_END(whisky_call_nt_run_once)
 STACK_FRAME_NON_STANDARD whisky_call_nt_run_once
 
+/* Invoke the three-argument ExCallback function using the Windows ABI. */
+SYM_FUNC_START(whisky_call_nt_callback)
+	movq %rdi, %r11
+	movq %rcx, %r9
+	movq %rdx, %r8
+	movq %rsi, %rdx
+	movq %r9, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_callback)
+STACK_FRAME_NON_STANDARD whisky_call_nt_callback
+
 SYM_FUNC_START(whisky_call_nt_dispatch)
 	movq %rdi, %r11
 	movq %rsi, %rcx

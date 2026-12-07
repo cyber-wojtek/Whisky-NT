@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 typedef unsigned char UCHAR;
 typedef unsigned short USHORT;
 typedef unsigned long ULONG;
@@ -115,6 +114,13 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         return (NTSTATUS)0xc0010006L;
     if (EtwUnregister(handle))
         return (NTSTATUS)0xc0010007L;
+    handle = 0;
+    if (EtwRegister(&provider_id, NULL, &callback_context_value, &handle) !=
+            STATUS_INVALID_PARAMETER || handle != 0)
+        return (NTSTATUS)0xc0010010L;
+    if (EtwRegister(&provider_id, NULL, NULL, &handle) || !handle ||
+        EtwUnregister(handle))
+        return (NTSTATUS)0xc0010011L;
     if (EtwSetInformation(handle, 3, &enabled, 1) !=
         STATUS_INVALID_PARAMETER)
         return (NTSTATUS)0xc0010008L;

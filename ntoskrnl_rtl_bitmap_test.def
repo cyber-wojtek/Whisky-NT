@@ -6,10 +6,37 @@ EXPORTS
     RtlFindSetBits
     RtlInitializeRangeList
     RtlAddRange
+    RtlDeleteRange
+    RtlDeleteOwnersRanges
+    RtlGetFirstRange
+    RtlGetNextRange
+    RtlCopyRangeList
+    RtlInvertRangeList
+    RtlInvertRangeListEx
+    RtlIsRangeAvailable
+    RtlFindRange
     RtlFreeRangeList
     RtlRunOnceInitialize
     RtlRunOnceBeginInitialize
     RtlRunOnceComplete
     RtlRunOnceExecuteOnce
+    ZwPowerInformation
+    KeQueryActiveProcessorCount
+    KeQueryActiveProcessorCountEx
+    KeQueryMaximumProcessorCount
+    KeQueryMaximumProcessorCountEx
+    ExInitializeNPagedLookasideList
+    ExDeleteNPagedLookasideList
+    ExCreateCallback
+    ExRegisterCallback
+    ExUnregisterCallback
+    ExNotifyCallback
+    HalGetInterruptTargetInformation
+    EmClientQueryRuleState
+    EmClientRuleEvaluate
+    EmProviderRegister
+    PsJobType DATA
+    HalDispatchTable DATA
     ZwQuerySystemInformationEx
     NtQuerySystemInformationEx
+    ZwQuerySystemInformation

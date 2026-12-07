@@ -7,7 +7,7 @@ import hivex
 import struct
 
 
-MAGIC = b"WHRG"
+MAGIC = b"WHR2"
 
 
 def find_child(hive, parent, name):
@@ -17,10 +17,12 @@ def find_child(hive, parent, name):
     return child
 
 
-def write_node_values(hive, node, path, output, count):
+def write_node_values(hive, node, path, output, count, metadata):
+    metadata.append((path, hive.node_timestamp(node)))
     for child in hive.node_children(node):
         child_path = path + "\\" + hive.node_name(child)
-        count = write_node_values(hive, child, child_path, output, count)
+        count = write_node_values(hive, child, child_path, output, count,
+                                  metadata)
 
     for value in hive.node_values(node):
         name = hive.value_key(value)
@@ -51,20 +53,27 @@ def main():
 
     with open(arguments.output, "wb") as output:
         output.write(MAGIC)
-        output.write(struct.pack("<I", 0))
+        output.write(struct.pack("<II", 0, 0))
+        metadata = []
         count = write_node_values(
             hive, select, "\\Registry\\Machine\\System\\Select",
-            output, 0)
+            output, 0, metadata)
         count = write_node_values(
             hive, control, "\\Registry\\Machine\\System\\ControlSet001\\Control",
-            output, count)
+            output, count, metadata)
         count = write_node_values(
             hive, services, "\\Registry\\Machine\\System\\ControlSet001\\Services",
-            output, count)
+            output, count, metadata)
+        for path, last_write_time_100ns in metadata:
+            encoded_path = path.encode("utf-16le")
+            output.write(struct.pack("<IQ", len(encoded_path),
+                                     last_write_time_100ns))
+            output.write(encoded_path)
         output.seek(4)
-        output.write(struct.pack("<I", count))
+        output.write(struct.pack("<II", count, len(metadata)))
 
-    print(f"wrote {count} active SYSTEM Registry values")
+    print(f"wrote {count} active SYSTEM Registry values and "
+          f"{len(metadata)} key timestamps")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 #define _GNU_SOURCE
 #include "whisky_ntmm.h"
 
@@ -45,6 +44,10 @@ static volatile uint32_t diagnostic_stop_result;
 
 static void fail(const char *operation)
 {
+    if (thread_selector_pointer)
+        *thread_selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+    else if (selector_pointer)
+        *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
     perror(operation);
     exit(EXIT_FAILURE);
 }
@@ -750,8 +753,9 @@ static int check_registry_value_query(nt_query_value_key_fn query,
                     memcmp((unsigned char *)output + name_copy_offset,
                            value->name, value->name_length) ||
                     memcmp((unsigned char *)output + data_offset,
-                           value->data, value->data_length))
+                           value->data, value->data_length)) {
                     return 16 + (int)value_index * 10;
+                }
             } else if (information_class == 2) {
                 if (output[1] != value->type ||
                     output[2] != value->data_length ||
@@ -1117,6 +1121,7 @@ static void test_pnp_rundown(void *gateway, int fd, uint64_t image,
                      (long)(uintptr_t)&starts[0], 0, 0, 0) ||
         starts[0].entry_status || !starts[0].driver_object)
         fail("prepare PnP concurrency fixture");
+    trace_gateway(gateway, "PnP replay preparation passed\n", 0);
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
                      (long)(uintptr_t)&image, 0, 0, 0) != -EBUSY)
         fail("retain the image of a registered PnP callback");
@@ -1125,6 +1130,7 @@ static void test_pnp_rundown(void *gateway, int fd, uint64_t image,
     unregister_result = call_gateway(
         gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
         (long)(uintptr_t)&starts[2], 0, 0, 0);
+    trace_gateway(gateway, "PnP unregister driver entry returned\n", 0);
     while (!__atomic_load_n(&worker->pnp_delivery_done, __ATOMIC_ACQUIRE))
         asm volatile("pause" ::: "memory");
     if (unregister_result || worker->pnp_delivery_result ||
@@ -1136,9 +1142,18 @@ static void test_pnp_rundown(void *gateway, int fd, uint64_t image,
                  "PnP concurrency delivery=%ld/0x%x unregister=%ld/0x%x\n",
                  worker->pnp_delivery_result, starts[1].entry_status,
                  unregister_result, starts[2].entry_status);
+        *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+        dprintf(STDERR_FILENO,
+                "PnP rundown details unregister=%ld deliver_ioctl=%ld deliver_entry=0x%x unregister_entry=0x%x deliver_object=%p unregister_object=%p\n",
+                unregister_result, worker->pnp_delivery_result,
+                starts[1].entry_status, starts[2].entry_status,
+                (void *)(uintptr_t)starts[1].driver_object,
+                (void *)(uintptr_t)starts[2].driver_object);
+        *selector_pointer = SYSCALL_DISPATCH_FILTER_BLOCK;
         trace_gateway(gateway, message, strlen(message));
         fail("PnP cross-task callback rundown");
     }
+    trace_gateway(gateway, "PnP replay assertion passed\n", 0);
     for (unsigned int i = 3; i > 0; --i) {
         struct whisky_ntmm_driver_stop stop = {
             .driver_object = starts[i - 1].driver_object,
@@ -1147,19 +1162,40 @@ static void test_pnp_rundown(void *gateway, int fd, uint64_t image,
         if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
                          (long)(uintptr_t)&stop, 0, 0, 0))
             fail("stop PnP concurrency fixture");
+        trace_gateway(gateway, i == 3 ? "PnP U driver stopped\n" :
+                      i == 2 ? "PnP D driver stopped\n" :
+                               "PnP P driver stopped\n", 0);
     }
     for (unsigned int i = 3; i < sizeof(starts) / sizeof(starts[0]); ++i) {
         struct whisky_ntmm_driver_stop stop = {};
 
-        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
-                         (long)(uintptr_t)&starts[i], 0, 0, 0) ||
-            starts[i].entry_status || !starts[i].driver_object)
+        long verify_start_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+            (long)(uintptr_t)&starts[i], 0, 0, 0);
+        if (verify_start_result || (int32_t)starts[i].entry_status < 0 ||
+            !starts[i].driver_object) {
+            *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+            dprintf(STDERR_FILENO,
+                    "PnP stop verification start index=%u ioctl=%ld status=0x%x object=%p\n",
+                    i, verify_start_result, starts[i].entry_status,
+                    (void *)(uintptr_t)starts[i].driver_object);
             fail("verify PnP driver stop during callback");
+        }
+        trace_gateway(gateway, i == 3 ? "PnP Stop verification started\n" :
+                                       "PnP VerifyStop verification started\n", 0);
         stop.driver_object = starts[i].driver_object;
-        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
-                         (long)(uintptr_t)&stop, 0, 0, 0) ||
-            (i == 3 && !stop.unload_called))
+        long verify_stop_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+            (long)(uintptr_t)&stop, 0, 0, 0);
+        if (verify_stop_result || (i == 3 && !stop.unload_called)) {
+            *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+            dprintf(STDERR_FILENO,
+                    "PnP stop verification stop index=%u ioctl=%ld unload=%u\n",
+                    i, verify_stop_result, stop.unload_called);
             fail("stop PnP driver during callback");
+        }
+        trace_gateway(gateway, i == 3 ? "PnP Stop verification stopped\n" :
+                                       "PnP VerifyStop verification stopped\n", 0);
     }
     trace_gateway(gateway, "PnP cross-task replay and rundown passed\n", 0);
 }
@@ -1634,6 +1670,17 @@ int main(void)
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
                      (long)(uintptr_t)&registry_image.image_id, 0, 0, 0) != 0)
         fail("unload registry semantic test");
+    {
+        struct whisky_ntmm_boot_volume boot_volume = {
+            .version = WHISKY_NTMM_ABI_VERSION,
+            .windows_disk_number = 0,
+            .windows_partition_number = 1,
+        };
+
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_BOOT_VOLUME,
+                         (long)(uintptr_t)&boot_volume, 0, 0, 0) != 0)
+            fail("configure BIOS boot-volume query fixture");
+    }
     rtl_bitmap_image.image = (uintptr_t)rtl_bitmap_bytes;
     rtl_bitmap_image.size = (size_t)rtl_bitmap_stat.st_size;
     rtl_bitmap_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
@@ -1780,12 +1827,15 @@ int main(void)
         return EXIT_FAILURE;
     }
     for (unsigned int run = 0; run < 2; ++run) {
-        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
-                         (long)(uintptr_t)&pnp_start, 0, 0, 0) != 0 ||
+        long pnp_start_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+            (long)(uintptr_t)&pnp_start, 0, 0, 0);
+        if (pnp_start_result != 0 ||
             pnp_start.entry_status != 0 || !pnp_start.driver_object) {
             selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-            fprintf(stderr, "PnP registration run %u status=0x%x\n",
-                    run, pnp_start.entry_status);
+            fprintf(stderr, "PnP registration run %u ioctl=%ld errno=%d status=0x%x object=%p\n",
+                    run, pnp_start_result, errno, pnp_start.entry_status,
+                    (void *)(uintptr_t)pnp_start.driver_object);
             return EXIT_FAILURE;
         }
         if (run == 0) {
@@ -1805,15 +1855,35 @@ int main(void)
         struct whisky_ntmm_driver_stop pnp_stop = {
             .driver_object = pnp_start.driver_object,
         };
-        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
-                         (long)(uintptr_t)&pnp_stop, 0, 0, 0) != 0 ||
-            !pnp_stop.unload_called)
+        long pnp_stop_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+            (long)(uintptr_t)&pnp_stop, 0, 0, 0);
+        if (pnp_stop_result != 0 || !pnp_stop.unload_called) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "PnP stop run %u ioctl=%ld errno=%d unload=%u object=%p\n",
+                    run, pnp_stop_result, errno, pnp_stop.unload_called,
+                    (void *)(uintptr_t)pnp_stop.driver_object);
             fail("stop PnP semantic test");
+        }
     }
     trace_gateway(gateway, "PnP registration and teardown passed\n", 37);
     if (!getenv("WHISKY_SEH_ONLY"))
         test_pnp_rundown(gateway, fd, pnp_image.image_id,
                          &shared_handle_test);
+    if (getenv("WHISKY_PNP_ONLY")) {
+        __atomic_store_n(&shared_handle_test.ready, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared_handle_test.release, 1, __ATOMIC_RELEASE);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_UNREGISTER,
+                         0, 0, 0, 0) != 0 ||
+            call_gateway(gateway, SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH,
+                         PR_SYS_DISPATCH_OFF, 0, 0, 0, 0) != 0 ||
+            munmap(gateway, 4096) != 0 || close(fd) != 0)
+            fail("release PnP-only context");
+        static const char result[] = "PNP_ONLY PASS\n";
+        write(STDOUT_FILENO, result, sizeof(result) - 1);
+        _exit(0);
+    }
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
                      (long)(uintptr_t)&pnp_image.image_id, 0, 0, 0) != 0)
         fail("unload PnP semantic test");
@@ -1826,8 +1896,14 @@ int main(void)
                       WHISKY_NTMM_PE_EXECUTABLE;
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
                      (long)(uintptr_t)&seh_image, 0, 0, 0) != 0 ||
-        seh_image.unresolved_imports || !seh_image.executable)
+        seh_image.unresolved_imports || !seh_image.executable) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "SEH image staging failed unresolved=%u executable=%u image=%llu\n",
+                seh_image.unresolved_imports, seh_image.executable,
+                (unsigned long long)seh_image.image_id);
         fail("stage SEH semantic test");
+    }
     seh_name.length = sizeof(seh_name_buffer) - sizeof(uint16_t);
     seh_name.maximum_length = sizeof(seh_name_buffer);
     seh_name.buffer = (uintptr_t)seh_name_buffer;

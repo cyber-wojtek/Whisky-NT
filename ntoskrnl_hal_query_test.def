@@ -1,0 +1,7 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    HalDispatchTable DATA
+    ObReferenceObjectByHandle
+    ObDereferenceObject
+    ZwClose
+    ZwPowerInformation

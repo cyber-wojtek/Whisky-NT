@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef WHISKY_NTMM_H
 #define WHISKY_NTMM_H
 
@@ -142,6 +141,13 @@ struct whisky_ntmm_registry_value {
     __u32 reserved1;
 };
 
+struct whisky_ntmm_registry_key_metadata {
+    __u64 key_path;
+    __u32 key_path_length;
+    __u32 reserved;
+    __u64 last_write_time_100ns;
+};
+
 struct whisky_ntmm_boot_volume {
     __u32 version;
     __u32 initialization_phase;
@@ -192,6 +198,7 @@ struct whisky_ntmm_em_database {
 #define WHISKY_NTMM_DRIVER_START _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x0c, struct whisky_ntmm_driver_start)
 #define WHISKY_NTMM_DRIVER_STOP _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x0d, struct whisky_ntmm_driver_stop)
 #define WHISKY_NTMM_REGISTRY_SET _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x0e, struct whisky_ntmm_registry_value)
+#define WHISKY_NTMM_REGISTRY_KEY_METADATA _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x1e, struct whisky_ntmm_registry_key_metadata)
 #define WHISKY_NTMM_BOOT_VOLUME _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x0f, struct whisky_ntmm_boot_volume)
 #define WHISKY_NTMM_BOOT_DRIVERS_COMPLETE _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x10)
 #define WHISKY_NTMM_BOOT_PHASE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x11, struct whisky_ntmm_boot_phase)

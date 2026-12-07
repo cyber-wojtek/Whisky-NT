@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 typedef unsigned char UCHAR;
 typedef unsigned short USHORT;
 typedef unsigned long ULONG;
@@ -53,6 +52,12 @@ typedef NTSTATUS (*notification_callback)(void *notification, void *context);
 static volatile unsigned long callback_count;
 static volatile unsigned long arrival_count;
 static volatile unsigned long removal_count;
+static volatile unsigned long target_change_count;
+static void *target_pdo;
+static void *target_fdo;
+static void *target_file_object;
+static void *target_notification_entry;
+static void *stop_pdo;
 static void *self_registration;
 static NTSTATUS self_unregister_status;
 static UCHAR unregister_from_callback;
@@ -95,6 +100,9 @@ __declspec(dllimport) NTSTATUS IoCreateDevice(
     void *driver, ULONG extension_size, struct unicode_string *name,
     ULONG device_type, ULONG characteristics, UCHAR exclusive,
     void **device);
+__declspec(dllimport) void *IoAttachDeviceToDeviceStack(
+    void *source, void *target);
+__declspec(dllimport) void IoDetachDevice(void *target);
 __declspec(dllimport) NTSTATUS IoReportDetectedDevice(
     void *driver, ULONG legacy_bus_type, ULONG bus_number, ULONG slot_number,
     void *resource_list, void *resource_requirements, UCHAR resource_assigned,
@@ -108,6 +116,17 @@ __declspec(dllimport) NTSTATUS IoSetDeviceInterfaceState(
 __declspec(dllimport) NTSTATUS IoGetDeviceInterfaces(
     const void *interface_class, void *pdo, ULONG flags,
     unsigned short **symbolic_links);
+__declspec(dllimport) NTSTATUS IoGetDeviceObjectPointer(
+    struct unicode_string *name, ULONG desired_access, void **file,
+    void **device);
+__declspec(dllimport) NTSTATUS IoReportTargetDeviceChange(
+    void *device, const void *notification);
+__declspec(dllimport) void *ExAllocatePoolWithTag(ULONG pool_type,
+                                                   unsigned long long size,
+                                                   ULONG tag);
+__declspec(dllimport) void ObDereferenceObject(void *object);
+__declspec(dllimport) void ObfReferenceObject(void *object);
+__declspec(dllimport) void IofCompleteRequest(void *irp, UCHAR boost);
 struct query_table {
     void *query_routine;
     ULONG flags;
@@ -180,7 +199,8 @@ static NTSTATUS callback(void *notification, void *context)
             struct unicode_string *name =
                 *(struct unicode_string **)(event + 0x28);
 
-            arrival_prefix_matches = name && name->length >= 4 * sizeof(USHORT) &&
+            arrival_prefix_matches = name && name->buffer &&
+                name->length >= 4 * sizeof(USHORT) &&
                 name->buffer[0] == '\\' && name->buffer[1] == '\\' &&
                 name->buffer[2] == '?' && name->buffer[3] == '\\';
         }
@@ -212,6 +232,45 @@ static NTSTATUS callback(void *notification, void *context)
         later_registration = NULL;
     }
     KeSetEvent(interface_delivery, 0, 0);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS target_callback(void *notification, void *context)
+{
+    (void)notification;
+    (void)context;
+    ++target_change_count;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS target_dispatch(void *device, void *irp)
+{
+    unsigned char *stack = *(unsigned char **)((unsigned char *)irp + 0xb8);
+    unsigned char major = stack[0];
+    unsigned char minor = stack[1];
+
+    (void)device;
+    if (major == 0x1b && minor == 0x07 && *(ULONG *)(stack + 0x08) == 4) {
+        struct {
+            ULONG count;
+            ULONG reserved;
+            void *objects[1];
+        } *relations = ExAllocatePoolWithTag(0x200, sizeof(*relations),
+                                              0x7254506e);
+        if (!relations)
+            return (NTSTATUS)0xc000009aL;
+        relations->count = 1;
+        relations->reserved = 0;
+        relations->objects[0] = target_pdo;
+        *(unsigned long long *)((unsigned char *)irp + 0x38) =
+            (unsigned long long)(ULONG_PTR)relations;
+        *(NTSTATUS *)((unsigned char *)irp + 0x30) = STATUS_SUCCESS;
+        IofCompleteRequest(irp, 0);
+        return STATUS_SUCCESS;
+    }
+    *(NTSTATUS *)((unsigned char *)irp + 0x30) =
+        major == 0 ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_REQUEST;
+    IofCompleteRequest(irp, 0);
     return STATUS_SUCCESS;
 }
 
@@ -292,6 +351,9 @@ static volatile long rundown_callback_status;
 static long replay_gate_status;
 static unsigned long replay_arrivals;
 static unsigned long replay_removals;
+static unsigned long replay_other_events;
+static unsigned long replay_last_event;
+static unsigned long replay_expected_arrivals;
 static void *rundown_audit_id;
 static void *stop_subscription;
 static unsigned char stop_entered[0x18] __attribute__((aligned(8)));
@@ -366,12 +428,14 @@ static NTSTATUS replay_observer(void *notification, void *context)
     unsigned char event = ((unsigned char *)notification)[4];
 
     (void)context;
+    __atomic_store_n(&replay_last_event, event, __ATOMIC_RELEASE);
     if (event == 0x04)
-        ++replay_arrivals;
+        __atomic_add_fetch(&replay_arrivals, 1, __ATOMIC_ACQ_REL);
     else if (event == 0x05) {
-        ++replay_removals;
+        __atomic_add_fetch(&replay_removals, 1, __ATOMIC_ACQ_REL);
         KeSetEvent(replay_removed, 0, 0);
-    }
+    } else
+        __atomic_add_fetch(&replay_other_events, 1, __ATOMIC_ACQ_REL);
     return STATUS_SUCCESS;
 }
 
@@ -391,6 +455,23 @@ static NTSTATUS stop_callback(void *notification, void *context)
 static void stop_driver_unload(void *driver)
 {
     (void)driver;
+    if (target_notification_entry) {
+        IoUnregisterPlugPlayNotification(target_notification_entry);
+        target_notification_entry = NULL;
+    }
+    if (target_file_object) {
+        ObDereferenceObject(target_file_object);
+        target_file_object = NULL;
+    }
+    if (target_fdo) {
+        IoDetachDevice(target_pdo);
+        IoDeleteDevice(target_fdo);
+        target_fdo = NULL;
+    }
+    if (stop_pdo) {
+        IoDeleteDevice(stop_pdo);
+        stop_pdo = NULL;
+    }
     if (__atomic_load_n(&stop_callback_status, __ATOMIC_ACQUIRE) != 0x102)
         return;
     stop_unload_status = IoUnregisterPlugPlayNotification(stop_subscription);
@@ -410,19 +491,27 @@ static NTSTATUS rundown_fixture(void *driver, USHORT role)
         KeInitializeEvent(stop_delay, 0, 0);
         stop_callback_status = stop_unload_status = STATUS_INVALID_PARAMETER;
         status = IoReportDetectedDevice(driver, 0, 0, 4, NULL, NULL, 0, &pdo);
-        if (!status)
+        stop_pdo = pdo;
+        if (status >= 0)
             status = IoRegisterDeviceInterface(pdo, rundown_class, NULL, &name);
-        if (!status)
+        if (status >= 0)
             status = IoRegisterPlugPlayNotification(
                 2, 0, rundown_class, driver, stop_callback, NULL,
                 &stop_subscription);
-        if (!status)
-            status = IoSetDeviceInterfaceState(&name, 1);
-        if (!status)
+        if (status >= 0) {
+            NTSTATUS enable_status = IoSetDeviceInterfaceState(&name, 1);
+
+            if (enable_status == (NTSTATUS)0x40000000L) {
+                IoSetDeviceInterfaceState(&name, 0);
+                enable_status = IoSetDeviceInterfaceState(&name, 1);
+            }
+            status = enable_status;
+        }
+        if (status >= 0)
             status = KeWaitForSingleObject(stop_entered, 0, 0, 0, &limit);
         if (name.buffer)
             RtlFreeUnicodeString(&name);
-        if (!status)
+        if (status >= 0)
             *(void (**)(void *))((unsigned char *)driver + 0x68) =
                 stop_driver_unload;
         return status;
@@ -440,6 +529,10 @@ static NTSTATUS rundown_fixture(void *driver, USHORT role)
         KeInitializeEvent(replay_registering, 0, 0);
         KeInitializeEvent(replay_registered, 0, 0);
         KeInitializeEvent(replay_removed, 0, 0);
+        __atomic_store_n(&replay_arrivals, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&replay_removals, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&replay_other_events, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&replay_last_event, 0, __ATOMIC_RELEASE);
         status = IoReportDetectedDevice(driver, 0, 0, 3, NULL, NULL, 0,
                                         &rundown_pdo);
         if (status)
@@ -474,6 +567,7 @@ static NTSTATUS rundown_fixture(void *driver, USHORT role)
         return status;
     case 'U': {
         void *observer = NULL;
+        unsigned short *existing_interfaces = NULL;
 
         status = KeWaitForSingleObject(rundown_entered, 0, 0, 0, &limit);
         if (status)
@@ -488,18 +582,57 @@ static NTSTATUS rundown_fixture(void *driver, USHORT role)
         if (status)
             return (NTSTATUS)0xc0010046L;
         KeSetEvent(replay_registering, 0, 0);
+        status = IoGetDeviceInterfaces(rundown_class, NULL, 0,
+                                       &existing_interfaces);
+        if (status || !existing_interfaces)
+            return (NTSTATUS)(0xc0010460L | (status & 0xff));
+        replay_expected_arrivals = 0;
+        for (unsigned long offset = 0; existing_interfaces[offset]; ) {
+            ++replay_expected_arrivals;
+            while (existing_interfaces[offset])
+                ++offset;
+            ++offset;
+        }
+        ExFreePool(existing_interfaces);
         status = IoRegisterPlugPlayNotification(
             2, 1, rundown_class, driver, replay_observer, NULL, &observer);
-        if (status || !observer || replay_arrivals != 1 || replay_removals) {
+        if (status)
+            return (NTSTATUS)(0xc0010470L | (status & 0xff));
+        if (!observer) {
             KeSetEvent(replay_registered, 0, 0);
-            return (NTSTATUS)0xc0010047L;
+            return (NTSTATUS)0xc0010471L;
+        }
+        if (!replay_expected_arrivals ||
+            __atomic_load_n(&replay_arrivals, __ATOMIC_ACQUIRE) !=
+                replay_expected_arrivals) {
+            KeSetEvent(replay_registered, 0, 0);
+            return (NTSTATUS)(0xc0012000L |
+                ((__atomic_load_n(&replay_arrivals, __ATOMIC_ACQUIRE) &
+                  0x3f) << 8) |
+                ((__atomic_load_n(&replay_other_events, __ATOMIC_ACQUIRE) &
+                  0xf) << 4) |
+                (__atomic_load_n(&replay_last_event, __ATOMIC_ACQUIRE) &
+                 0xf));
+        }
+        if (replay_removals) {
+            KeSetEvent(replay_registered, 0, 0);
+            return (NTSTATUS)0xc0010473L;
         }
         KeSetEvent(replay_registered, 0, 0);
-        status = KeWaitForSingleObject(replay_removed, 0, 0, 0, &limit);
-        if (IoUnregisterPlugPlayNotification(observer) || status ||
-            replay_arrivals != 1 || replay_removals != 1 ||
-            replay_gate_status != 0x102)
-            return (NTSTATUS)0xc0010048L;
+        NTSTATUS removal_wait_status = KeWaitForSingleObject(
+            replay_removed, 0, 0, 0, &limit);
+        status = IoUnregisterPlugPlayNotification(observer);
+        if (status)
+            return (NTSTATUS)(0xc0010480L | (status & 0xff));
+        if (removal_wait_status)
+            return (NTSTATUS)0xc0010481L;
+        if (__atomic_load_n(&replay_arrivals, __ATOMIC_ACQUIRE) !=
+            replay_expected_arrivals)
+            return (NTSTATUS)0xc0010482L;
+        if (__atomic_load_n(&replay_removals, __ATOMIC_ACQUIRE) != 1)
+            return (NTSTATUS)0xc0010483L;
+        if (replay_gate_status != 0x102)
+            return (NTSTATUS)0xc0010484L;
         return IoUnregisterPlugPlayNotification(replay_gate_subscription);
     }
     default:
@@ -1066,6 +1199,67 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
                                        NULL, &symbolic_name);
     if (status != STATUS_SUCCESS || !symbolic_name.buffer)
         return (NTSTATUS)0xc0010012L;
+
+    /* Target-device notifications resolve the FILE_OBJECT through an actual
+     * TargetDeviceRelation IRP over this named FDO-to-PDO stack. */
+    {
+        static const USHORT target_name_buffer[] =
+            L"\\Device\\WhiskyTargetRelation";
+        static const ULONG target_event[4] = {
+            0x85b03b7d, 0x7729c501, 0x619a4f22, 0x0e3176a4
+        };
+        struct unicode_string target_name = {
+            sizeof(target_name_buffer) - sizeof(USHORT),
+            sizeof(target_name_buffer), target_name_buffer
+        };
+        struct {
+            USHORT version;
+            USHORT size;
+            ULONG event[4];
+            void *file_object;
+            long name_buffer_offset;
+        } target_notification = {0};
+        void *target_device = NULL;
+
+        target_pdo = pdo;
+        *(void **)((UCHAR *)driver_object + 0x70) = target_dispatch;
+        *(void **)((UCHAR *)driver_object + 0x70 + 0x1b * sizeof(void *)) =
+            target_dispatch;
+        if (IoCreateDevice(driver_object, 0, &target_name, 0x22, 0, 0,
+                           &target_fdo) != STATUS_SUCCESS || !target_fdo ||
+            !IoAttachDeviceToDeviceStack(target_fdo, pdo))
+            return (NTSTATUS)0xc0010060L;
+        /* This driver has finished initializing this FDO before opening it. */
+        *(ULONG *)((UCHAR *)target_fdo + 0x30) &= ~0x80UL;
+        status = IoGetDeviceObjectPointer(&target_name, 0x80,
+                                          &target_file_object, &target_device);
+        if (status || !target_file_object || !target_device)
+            return (NTSTATUS)(0xc0016000L | (status & 0xfff));
+        status = IoRegisterPlugPlayNotification(
+            3, 0, target_file_object, driver_object, target_callback, NULL,
+            &target_notification_entry);
+        if (status || !target_notification_entry)
+            return (NTSTATUS)(0xc0016000UL | ((ULONG)status & 0xfff));
+        target_notification.version = 1;
+        target_notification.size = sizeof(target_notification);
+        memcpy(target_notification.event, target_event, sizeof(target_event));
+        target_notification.file_object = target_file_object;
+        target_notification.name_buffer_offset = -1;
+        target_change_count = 0;
+        status = IoReportTargetDeviceChange(
+            pdo, &target_notification);
+        if (status || target_change_count != 1)
+            return (NTSTATUS)0xc0010063L;
+        status = IoUnregisterPlugPlayNotification(target_notification_entry);
+        if (status)
+            return (NTSTATUS)0xc0010064L;
+        target_notification_entry = NULL;
+        status = IoReportTargetDeviceChange(pdo, &target_notification);
+        if (status || target_change_count != 1)
+            return (NTSTATUS)0xc0010065L;
+        ObDereferenceObject(target_file_object);
+        target_file_object = NULL;
+    }
     status = IoGetDeviceInterfaces(interface_class, pdo, 0, &interface_list);
     if (status || !interface_list || interface_list[0])
         return (NTSTATUS)0xc0010039L;

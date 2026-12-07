@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-2.0 */
 #define _GNU_SOURCE
 #include "whisky_ntmm.h"
 
@@ -100,17 +99,23 @@ static void stage_registry_snapshot(int fd, void *gateway, const char *path)
     char magic[4];
     FILE *file = fopen(path, "rb");
     uint32_t value_count;
+    uint32_t metadata_count = 0;
+    bool has_metadata;
 
     if (!file) {
         perror(path);
         exit(EXIT_FAILURE);
     }
     if (fread(magic, sizeof(magic), 1, file) != 1 ||
-        memcmp(magic, "WHRG", sizeof(magic))) {
+        (memcmp(magic, "WHRG", sizeof(magic)) &&
+         memcmp(magic, "WHR2", sizeof(magic)))) {
         fprintf(stderr, "%s is not a Whisky Registry snapshot\n", path);
         exit(EXIT_FAILURE);
     }
+    has_metadata = !memcmp(magic, "WHR2", sizeof(magic));
     value_count = read_u32(file);
+    if (has_metadata)
+        metadata_count = read_u32(file);
     trace_progress("staging active SYSTEM Registry branches\n");
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     for (uint32_t index = 0; index < value_count; ++index) {
@@ -160,6 +165,40 @@ static void stage_registry_snapshot(int fd, void *gateway, const char *path)
         free(key_path);
         free(value_name);
         free(data);
+    }
+    for (uint32_t index = 0; index < metadata_count; ++index) {
+        struct whisky_ntmm_registry_key_metadata request = {};
+        uint16_t *key_path;
+
+        request.key_path_length = read_u32(file);
+        if ((request.key_path_length & 1) ||
+            !request.key_path_length || request.key_path_length > 0xfffe) {
+            fprintf(stderr, "invalid Registry key metadata record %u\n",
+                    index);
+            exit(EXIT_FAILURE);
+        }
+        request.last_write_time_100ns = read_u32(file);
+        request.last_write_time_100ns |= (uint64_t)read_u32(file) << 32;
+        key_path = malloc(request.key_path_length);
+        if (!key_path) {
+            perror("allocate Registry key metadata record");
+            exit(EXIT_FAILURE);
+        }
+        if (fread(key_path, request.key_path_length, 1, file) != 1) {
+            fprintf(stderr, "truncated Registry key metadata record %u\n",
+                    index);
+            exit(EXIT_FAILURE);
+        }
+        request.key_path = (uintptr_t)key_path;
+        if (gateway_call(gateway, SYS_ioctl, fd,
+                         WHISKY_NTMM_REGISTRY_KEY_METADATA,
+                         (long)(uintptr_t)&request)) {
+            fprintf(stderr, "Registry key metadata record %u failed\n",
+                    index);
+            perror("registry key metadata");
+            exit(EXIT_FAILURE);
+        }
+        free(key_path);
     }
     if (fgetc(file) != EOF) {
         fprintf(stderr, "trailing data in SYSTEM Registry snapshot\n");
@@ -304,6 +343,7 @@ int main(int argc, char **argv)
     };
     struct whisky_ntmm_pe_load kernel = {}, hal = {}, wmilib = {}, wpp = {},
                                partmgr = {}, pshed = {}, pci_second = {};
+    struct whisky_ntmm_pe_load hal_query_fixture = {}, pnp_fixture = {};
     struct whisky_ntmm_unicode_string driver_name = {}, registry_path = {};
     struct whisky_ntmm_driver_start start = {};
     struct whisky_ntmm_driver_stop stop = {};
@@ -319,11 +359,16 @@ int main(int argc, char **argv)
     struct whisky_ntmm_pe_load *images[7];
     void *kernel_data = NULL, *hal_data = NULL, *wmilib_data = NULL,
          *wpp_data = NULL, *partmgr_data = NULL, *pshed_data = NULL,
-         *pci_data = NULL, *em_data = NULL;
+         *pci_data = NULL, *em_data = NULL, *hal_query_fixture_data = NULL,
+         *pnp_fixture_data = NULL;
     size_t kernel_size, hal_size, wmilib_size, wpp_size = 0, partmgr_size;
     size_t pshed_size = 0, pci_size = 0, em_size = 0;
+    size_t hal_query_fixture_size = 0, pnp_fixture_size = 0;
     struct whisky_ntmm_em_database em_database = {};
     const char *em_database_path = getenv("WHISKY_EM_DATABASE");
+    const char *hal_query_fixture_path = getenv("WHISKY_HAL_QUERY_FIXTURE");
+    const char *pnp_fixture_path = getenv("WHISKY_PNP_FIXTURE");
+    __u64 hal_query_fixture_image_id = 0;
     uint16_t driver_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'P', 'a', 'r', 't', 'm', 'g', 'r', 0
     };
@@ -400,6 +445,11 @@ int main(int argc, char **argv)
     read_image(argv[3], &wmilib_data, &wmilib_size);
     if (em_database_path)
         read_image(em_database_path, &em_data, &em_size);
+    if (hal_query_fixture_path)
+        read_image(hal_query_fixture_path, &hal_query_fixture_data,
+                   &hal_query_fixture_size);
+    if (pnp_fixture_path)
+        read_image(pnp_fixture_path, &pnp_fixture_data, &pnp_fixture_size);
     if (acpi_mode || pshed_mode) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         fprintf(stderr, "reading WppRecorder %s\n", argv[4]);
@@ -484,6 +534,143 @@ int main(int argc, char **argv)
           WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER, &hal,
           "\\SystemRoot\\System32\\hal.dll");
     run_boot_phase(fd, gateway, 7);
+    if (hal_query_fixture_data) {
+        static const char fixture_module_name[] = "hal_query_semantic_test.sys";
+        static const char fixture_image_path[] =
+            "\\SystemRoot\\System32\\drivers\\hal_query_semantic_test.sys";
+        static const uint16_t fixture_driver_name[] = {
+            '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'H', 'a', 'l',
+            'Q', 'u', 'e', 'r', 'y', 'T', 'e', 's', 't', 0
+        };
+        struct whisky_ntmm_unicode_string fixture_name = {
+            .length = sizeof(fixture_driver_name) - sizeof(uint16_t),
+            .maximum_length = sizeof(fixture_driver_name),
+            .buffer = (uintptr_t)fixture_driver_name,
+        };
+        struct whisky_ntmm_driver_start fixture_start = {};
+        struct whisky_ntmm_driver_stop fixture_stop = {};
+
+        stage(fd, gateway, fixture_module_name, hal_query_fixture_data,
+              hal_query_fixture_size,
+              WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE,
+              &hal_query_fixture, fixture_image_path);
+        hal_query_fixture_image_id = hal_query_fixture.image_id;
+        fixture_start.image_id = hal_query_fixture_image_id;
+        fixture_start.driver_name = (uintptr_t)&fixture_name;
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "starting %s HAL class fixture\n", fixture_module_name);
+        selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                         (long)(uintptr_t)&fixture_start) ||
+            (int32_t)fixture_start.entry_status < 0 ||
+            !fixture_start.driver_object) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "HAL class fixture failed status=0x%08x object=%p\n",
+                    fixture_start.entry_status,
+                    (void *)(uintptr_t)fixture_start.driver_object);
+            return 1;
+        }
+        if (getenv("WHISKY_PNP_FIXTURE_ONLY")) {
+            const struct timespec file_rundown_interval = {
+                .tv_sec = 0,
+                .tv_nsec = 25 * 1000 * 1000,
+            };
+
+            nanosleep(&file_rundown_interval, NULL);
+        }
+        fixture_stop.driver_object = fixture_start.driver_object;
+        long fixture_stop_result = gateway_call(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+            (long)(uintptr_t)&fixture_stop);
+        int fixture_unload_result = -1;
+
+        if (!fixture_stop_result) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fixture_unload_result = unload_image(
+                fd, &hal_query_fixture_image_id, fixture_module_name);
+            selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        }
+        if (fixture_stop_result || !fixture_stop.unload_called ||
+            fixture_unload_result) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr,
+                    "HAL class fixture teardown failed stop=%ld errno=%d unload_called=%u image_result=%d\n",
+                    fixture_stop_result, errno, fixture_stop.unload_called,
+                    fixture_unload_result);
+            return 1;
+        }
+        trace_progress("active HAL information class fixture passed\n");
+    }
+    if (pnp_fixture_data) {
+        static const char fixture_module_name[] = "pnp_semantic_test.sys";
+        static const char fixture_image_path[] =
+            "\\SystemRoot\\System32\\drivers\\pnp_semantic_test.sys";
+        static const uint16_t fixture_driver_name[] = {
+            '\\','D','r','i','v','e','r','\\','P','n','p',0
+        };
+        struct whisky_ntmm_unicode_string fixture_name = {
+            .length = sizeof(fixture_driver_name) - sizeof(uint16_t),
+            .maximum_length = sizeof(fixture_driver_name),
+            .buffer = (uintptr_t)fixture_driver_name,
+        };
+        struct whisky_ntmm_driver_start fixture_start = {};
+        struct whisky_ntmm_driver_stop fixture_stop = {};
+
+        stage(fd, gateway, fixture_module_name, pnp_fixture_data,
+              pnp_fixture_size,
+              WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE,
+              &pnp_fixture, fixture_image_path);
+        fixture_start.image_id = pnp_fixture.image_id;
+        fixture_start.driver_name = (uintptr_t)&fixture_name;
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "starting %s focused PnP fixture\n", fixture_module_name);
+        selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                         (long)(uintptr_t)&fixture_start) ||
+            (int32_t)fixture_start.entry_status < 0 ||
+            !fixture_start.driver_object) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "PnP relation fixture failed status=0x%08x object=%p\n",
+                    fixture_start.entry_status,
+                    (void *)(uintptr_t)fixture_start.driver_object);
+            return 1;
+        }
+        fixture_stop.driver_object = fixture_start.driver_object;
+        long fixture_stop_result = gateway_call(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+            (long)(uintptr_t)&fixture_stop);
+        int fixture_unload_result = fixture_stop_result ? -1 :
+            unload_image(fd, &pnp_fixture.image_id, fixture_module_name);
+        if (fixture_stop_result || !fixture_stop.unload_called ||
+            fixture_unload_result) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "PnP relation fixture teardown failed start=%08x stop=%ld unload_called=%u image_unload=%d errno=%d\n",
+                    fixture_start.entry_status, fixture_stop_result,
+                    fixture_stop.unload_called, fixture_unload_result, errno);
+            return 1;
+        }
+        trace_progress("target-device relation fixture passed\n");
+        if (getenv("WHISKY_PNP_FIXTURE_ONLY")) {
+            if (unload_image(fd, &hal.image_id, "hal.dll") ||
+                unload_image(fd, &kernel.image_id, "ntoskrnl.exe"))
+                return 1;
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            if (ioctl(fd, WHISKY_NTMM_UNREGISTER) ||
+                munmap(gateway, 4096) || close(fd)) {
+                perror("release focused PnP context");
+                return 1;
+            }
+            free(kernel_data);
+            free(hal_data);
+            free(wmilib_data);
+            free(partmgr_data);
+            free(em_data);
+            free(hal_query_fixture_data);
+            free(pnp_fixture_data);
+            fprintf(stderr, "focused PnP relation teardown passed\n");
+            return 0;
+        }
+    }
     stage(fd, gateway, "wmilib.sys", wmilib_data, wmilib_size,
           WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
               WHISKY_NTMM_PE_EXECUTABLE, &wmilib,
@@ -555,6 +742,17 @@ int main(int argc, char **argv)
                 acpi_start.entry_status,
                 (void *)(uintptr_t)acpi_start.driver_object);
         selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        /* ACPI starts a system thread whose first instruction publishes the
+         * thread object used by DriverUnload. Let the asynchronous NT start
+         * routine run before this harness immediately requests teardown. */
+        {
+            const struct timespec thread_start_interval = {
+                .tv_sec = 0,
+                .tv_nsec = 10 * 1000 * 1000,
+            };
+
+            nanosleep(&thread_start_interval, NULL);
+        }
     }
 
     memset(&driver_name, 0, sizeof(driver_name));
@@ -610,6 +808,16 @@ int main(int argc, char **argv)
                 consumer_name);
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         return 1;
+    }
+    if (acpi_mode && !combined_mode) {
+        const struct timespec thread_start_interval = {
+            .tv_sec = 0,
+            .tv_nsec = 10 * 1000 * 1000,
+        };
+
+        /* ACPI's unload path waits on a worker object published by its
+         * asynchronous system-thread start routine. */
+        nanosleep(&thread_start_interval, NULL);
     }
     stop.driver_object = start.driver_object;
     if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
@@ -675,6 +883,8 @@ int main(int argc, char **argv)
     free(pshed_data);
     free(pci_data);
     free(em_data);
+    free(hal_query_fixture_data);
+    free(pnp_fixture_data);
     (void)start;
     return 0;
 }

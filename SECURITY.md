@@ -41,7 +41,7 @@ Whisky is under continuous development and does not currently maintain stable pr
 
 Security findings should preferably be reproduced against a recent repository revision, where doing so is safe and practical.
 
-The current primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.6456`.
+The current primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.2965`, with the matching 19041.2965 kernel image.
 
 Linux kernel compatibility varies depending on the release, configuration, and availability of required kernel facilities.
 

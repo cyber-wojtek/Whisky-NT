@@ -23,7 +23,7 @@ New development should extend the current architecture rather than recreate the 
 
 Reverse engineering is a fundamental part of Whisky's development.
 
-The primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.6456`.
+The primary Windows compatibility target is Windows 10 22H2, AMD64, build `19045.2965`, with the matching 19041.2965 kernel image.
 
 Contributions implementing Windows-specific behaviour should establish the relevant NT contract through evidence obtained from the compatibility target.
 
@@ -36,6 +36,8 @@ Relevant evidence includes:
 - Observed Windows runtime behaviour.
 - Reproducible semantic tests.
 - Genuine Windows binary execution.
+
+The current executive regression covers Registry, RTL bitmap and range-list behavior, ETW lifecycle, PnP interface replay and rundown, target-device relation callbacks, SEH, IRP completion, pool, sections, Object Manager access, and syscall-dispatch restoration. Changes to these contracts should preserve that integrated baseline.
 
 Document relevant symbol names, structure layouts, parameter semantics, observable side effects, and build-specific dependencies where applicable.
 

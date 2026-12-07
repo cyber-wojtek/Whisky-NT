@@ -3,14 +3,24 @@ EXPORTS
     IoRegisterPlugPlayNotification
     IoUnregisterPlugPlayNotification
     IoCreateDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
     IoReportDetectedDevice
     IoDeleteDevice
     IoRegisterDeviceInterface
     IoSetDeviceInterfaceState
     IoGetDeviceInterfaces
+    IoGetDeviceObjectPointer
+    IoGetRelatedDeviceObject
+    IoReportTargetDeviceChange
     RtlQueryRegistryValuesEx
     RtlFreeUnicodeString
     ExFreePool
+    ExAllocatePoolWithTag
+    ObDereferenceObject
+    ObfReferenceObject
+    ObfDereferenceObject
+    IofCompleteRequest
     RtlMapGenericMask
     SeAccessCheck
     SeFreePrivileges

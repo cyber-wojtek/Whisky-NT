@@ -173,7 +173,7 @@ Genuine Windows AMD64 kernel driver execution and initialization have been demon
 | Kernel synchronization and execution semantics | Partial implementation |
 | AMD64 SEH and unwinding | Implemented subset with semantic fixture coverage; incomplete and under continuing validation |
 | HAL infrastructure | Partial implementation |
-| PnP and power management | In development |
+| PnP and power management | Core lifecycle contracts verified; ACPI and PCI progression continues |
 | General Windows userspace compatibility | Incomplete |
 | General Windows driver compatibility | Incomplete |
 
@@ -187,8 +187,10 @@ Development has involved genuine Windows system drivers, including:
 - `clfs.sys`
 - `afd.sys`
 - `acpi.sys`
+- `partmgr.sys`
+- `pci.sys` dependency graph staging
 
-Successful driver initialization and integration milestones have been demonstrated for selected drivers, including `null.sys`, `tm.sys`, and `clfs.sys`.
+Successful driver initialization and integration milestones have been demonstrated for selected drivers, including `null.sys`, `tm.sys`, `clfs.sys`, `partmgr.sys`, and the active HAL/TTM path used by `acpi.sys`.
 
 Other drivers remain under investigation or require additional NT executive functionality.
 
@@ -198,9 +200,13 @@ Successful initialization of a driver does not establish complete functional com
 
 Whisky includes dedicated Windows-target semantic fixtures and regression tests.
 
-These fixtures exercise individual NT contracts, including memory management, pool allocation, exception handling, object management, registry operations, synchronization, and I/O behaviour.
+These fixtures exercise individual NT contracts, including memory management, pool allocation, exception handling, object management, registry operations, synchronization, I/O, HAL, TTM, and PnP behaviour.
 
 Development aims to reproduce the behaviour of the selected Windows compatibility target rather than introduce arbitrary success paths to allow a particular driver to initialize.
+
+The current integrated regression passes Registry query and mutation semantics, RTL bitmap and range-list behavior, ETW lifecycle, PnP interface replay and rundown, target-device relation callbacks, SEH lookup and unwinding, IRP completion and cancellation, pool and section contracts, Object Manager access, shared-handle lifetime, and syscall-dispatch restoration. The focused PnP run reports `PNP_ONLY PASS`. The exact-media partmgr graph passes with the active HAL/TTM fixture and clean image and module teardown.
+
+The verified guest set uses Windows 10 19045.2965 media and the matching 19041.2965 kernel image. The current guest module fingerprint is `8e95a4c1c570548e250041ad7b13a6ab74c62ccc7ad1f0c3ab788945cf210ebc`. The target kernel fingerprint is `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b`.
 
 ## Windows compatibility target
 
@@ -238,6 +244,7 @@ Principal components include:
 | Windows-target fixtures | Semantic verification of selected NT interfaces |
 | Makefile and CMake configuration | Build infrastructure |
 | `scripts/` | Windows environment preparation and supporting utilities |
+| `logos/` | Project logo assets |
 
 The included `.def` files define import sets used by locally compiled Windows-target fixtures. They are not proprietary Windows binaries.
 
@@ -430,7 +437,9 @@ The included test programs cover several aspects of the implementation:
 | `provider_graph_test` | Image dependencies and import-provider relationships |
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `dispatcher_graph_test` | NT dispatcher integration |
-| `nt_dispatch_test` | NT dispatch and executive integration |
+| `nt_dispatch_test` | NT dispatch and executive integration, including Registry, ETW, PnP, SEH, IRP, pool, section, Object Manager, and syscall-dispatch regressions |
+| `hal_query_semantic_test.sys` | HAL information classes, power-memory storage, SleepStudy helper, and TTM terminal and queue contracts |
+| `pnp_target_relation_test.sys` | Target-device relation IRP dispatch, callback delivery, unregister, and teardown |
 | `rtl_bitmap_semantic_test.sys` | Rtl bitmap hint/wrap semantics, range lists, RunOnce, and extended system information queries; loaded by `nt_dispatch_test` |
 
 Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, and selected Windows drivers. The driver graph test's optional Registry input is a separate `WHRG` snapshot, not a raw hive.
