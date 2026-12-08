@@ -208,7 +208,7 @@ The current integrated regression passes Registry query and mutation semantics, 
 
 The class-0 `ZwQuerySystemInformation` fixture checks the exact 0x40-byte size, page size at offset 0x08, current processor-group affinity mask at 0x30, one-byte population count at 0x38, and untouched reserved padding. The current six-vCPU guest exercises processor group zero. Its post-correction full regression with `WHISKY_SEH_RAISE_TEST=1`, PnP-only run, and genuine partmgr lifecycle all pass.
 
-The verified guest set uses Windows 10 19045.2965 media and the matching 19041.2965 kernel image. The latest TTM verification used core source fingerprint `96a9e7a9de24cf15ddd72f4fda5ab00895fa16a3e5d93c4d828f83cde3829632` and guest module fingerprint `1984eb1309dc37ef57218e05bf3f544acd96b90a6636cc3bc1be2af2be093718`. The target kernel fingerprint is `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b`.
+The verified guest set uses Windows 10 19045.2965 media and the matching 19041.2965 kernel image. The latest TTM verification used core source fingerprint `5d78a11688764a8dd5e760f37b4155ef45a25c5927da3397e74003512d69996f` and guest module fingerprint `615239edd045e88fdd8369ddea5ac2a1884fb0458728156fcebcfe5e0210e1ba`. The target kernel fingerprint is `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b`.
 
 ## Windows compatibility target
 
@@ -247,7 +247,6 @@ Principal components include:
 | Makefile and CMake configuration | Build infrastructure |
 | `scripts/` | Windows environment preparation and supporting utilities |
 | `logos/` | Project logo assets |
-| `EXECUTIVE_AUDIT.md` | Target evidence, contract-level implementation status, open limitations, and revision-linked verification |
 
 The included `.def` files define import sets used by locally compiled Windows-target fixtures. They are not proprietary Windows binaries.
 

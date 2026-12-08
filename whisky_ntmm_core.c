@@ -15457,7 +15457,7 @@ static struct whisky_nt_timer2_state *whisky_nt_timer2_find_locked(void *timer)
 
 static u8 whisky_nt_timer2_scheduler_state(u32 flags)
 {
-    static const u8 accepted[] = { 0, 2, 4, 8, 0x10 };
+    static const u8 accepted[] = { 0, 2, 4, 6, 8, 0x10 };
     u8 state = flags & 0x0e;
 
     if (!state && !irqs_disabled() && !in_interrupt())
@@ -15471,9 +15471,9 @@ static u8 whisky_nt_timer2_scheduler_state(u32 flags)
 static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     void *timer, void *routine, void *context, u32 flags)
 {
-    static const u8 scheduler_table[5][3] = {
-        {0x00, 0x00, 0x00}, {0x02, 0x15, 0x03}, {0x04, 0x10, 0x15},
-        {0x08, 0x02, 0x04}, {0x10, 0x01, 0x23},
+    static const u8 scheduler_table[6][3] = {
+        {0x08, 0x20, 0x23}, {0x00, 0x15, 0x03}, {0x10, 0x15, 0x02},
+        {0x04, 0x01, 0x23}, {0x02, 0x20, 0x24}, {0x06, 0x01, 0x24},
     };
     struct whisky_nt_timer2_state *state, *old;
     struct whisky_nt_image *owner_image, *callback_image = NULL;
@@ -15481,7 +15481,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     u8 scheduler_state;
     unsigned int index;
 
-    if (!timer || !routine || (flags & ~0x0fU))
+    if (!timer || (flags & ~0x8000000eU) ||
+        ((flags & 0x8U) && (flags & 0x6U)))
         whisky_nt_bugcheck(0xA, (unsigned long)timer);
     scheduler_state = whisky_nt_timer2_scheduler_state(flags);
     for (index = 0; index < ARRAY_SIZE(scheduler_table); ++index)
@@ -15492,7 +15493,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     owner_image = whisky_find_image_containing_get((unsigned long)timer);
     if (!owner_image)
         whisky_nt_bugcheck(0xA, (unsigned long)timer);
-    if (!whisky_image_claim_callback(routine, &callback_image)) {
+    if (routine && !whisky_image_claim_callback(routine, &callback_image)) {
         whisky_image_put(owner_image);
         whisky_nt_bugcheck(0xA, (unsigned long)routine);
     }

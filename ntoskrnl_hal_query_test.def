@@ -9,3 +9,7 @@ EXPORTS
     ZwPowerInformation
     KeInitializeEvent
     KeWaitForSingleObject
+    KeInitializeTimer2
+    KeSetTimer2
+    KeCancelTimer2
+    KeGetCurrentIrql

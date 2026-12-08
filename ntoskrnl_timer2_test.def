@@ -1,0 +1,6 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeInitializeTimer2
+    KeSetTimer2
+    KeCancelTimer2
+    KeGetCurrentIrql
