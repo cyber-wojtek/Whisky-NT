@@ -5985,10 +5985,22 @@ static void whisky_nt_ttm_session_state_work(struct work_struct *work)
     mutex_lock(&whisky_nt_ttm_lock);
     if (!session->terminating) {
         list_for_each_entry(device, &session->devices, link) {
+            struct whisky_nt_ttm_queue *queue;
+
+            if (device->flags & 0x10U) {
+                device->flags &= ~0x10U;
+                if (session->flags & 0x800U) {
+                    device->terminal_id = 0;
+                    device->flags |= 0x40U;
+                }
+                list_for_each_entry(queue, &session->queues, session_link)
+                    whisky_nt_ttm_queue_device_event_locked(queue, device, 4);
+            }
             if (!(device->flags & 0x40))
                 continue;
 
             device->flags &= ~0x40U;
+            device->flags &= ~0x20U;
         }
     }
     mutex_unlock(&whisky_nt_ttm_lock);
@@ -24651,7 +24663,6 @@ static u32 whisky_nt_ttm_dispatch(u32 internal_type, const void *input_buffer,
         switch (selector) {
         case 2: {
             struct whisky_nt_ttm_device *device;
-            struct whisky_nt_ttm_queue *queue;
             s32 default_assignment = (session->flags & 0x800) ? 0 : -1;
 
             whisky_nt_ttm_sync_devices_locked(session);
@@ -24661,14 +24672,9 @@ static u32 whisky_nt_ttm_dispatch(u32 internal_type, const void *input_buffer,
                           terminal_object->native_body)->terminal_id)
                     continue;
                 device->terminal_id = default_assignment;
-                device->flags = (device->flags & ~0x10U) | 0x60U;
-                list_for_each_entry(queue, &session->queues, session_link)
-                    if (whisky_nt_ttm_queue_device_event_locked(queue,
-                                                                 device, 4)) {
-                        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
-                        goto ttm_dispatch_out;
-                    }
+                device->flags = (device->flags & ~0x10U) | 0x60U | 0x10U;
             }
+            schedule_work(&session->state_work);
             break;
         }
         case 5:

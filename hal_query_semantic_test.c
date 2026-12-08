@@ -438,6 +438,12 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     status = ZwPowerInformation(0x57, &ttm, 0x10, (void *)0, 0);
     if (status)
         TTM_TEST_FAILURE(0xc0020130);
+    for (ULONG retry = 0; retry < 100 &&
+         (ttm_device->flags & 0x10U); ++retry)
+        KeWaitForSingleObject(worker_wait_event, 0, 0, 0,
+                              &worker_wait_timeout);
+    if (ttm_device->flags & 0x10U)
+        TTM_TEST_FAILURE(0xc0020154);
     memset(&ttm, 0, sizeof(ttm));
     ttm.type = 0x1004;
     ttm.value = event_queue_handle;
