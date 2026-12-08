@@ -376,6 +376,43 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         if (boot_graphics[index] != 0)
             return (NTSTATUS)0xc0020017;
 
+    UCHAR basic_information[0x40] = {};
+    uint64_t group_zero_affinity = 0;
+    ULONG group_zero_processors = KeQueryActiveProcessorCount(
+        &group_zero_affinity);
+    returned_length = 0xfeedface;
+    status = ZwQuerySystemInformation(0, basic_information, 0x3f,
+                                      &returned_length);
+    if (status != (NTSTATUS)0xc0000004 || returned_length != 0x40)
+        return (NTSTATUS)0xc0020039;
+    memset(basic_information, 0xa5, sizeof(basic_information));
+    returned_length = 0;
+    status = ZwQuerySystemInformation(0, basic_information,
+                                      sizeof(basic_information),
+                                      &returned_length);
+    if (status || returned_length != 0x40 ||
+        *(ULONG *)(basic_information + 0x08) != 0x1000 ||
+        *(uint64_t *)(basic_information + 0x30) != group_zero_affinity ||
+        *(UCHAR *)(basic_information + 0x38) == 0 ||
+        *(UCHAR *)(basic_information + 0x38) != group_zero_processors ||
+        *(UCHAR *)(basic_information + 0x38) !=
+            (UCHAR)__builtin_popcountll(
+                *(uint64_t *)(basic_information + 0x30)) ||
+        basic_information[0x1c] != 0xa5 || basic_information[0x1d] != 0xa5 ||
+        basic_information[0x1e] != 0xa5 || basic_information[0x1f] != 0xa5 ||
+        basic_information[0x39] != 0xa5 || basic_information[0x3a] != 0xa5 ||
+        basic_information[0x3b] != 0xa5 || basic_information[0x3c] != 0xa5 ||
+        basic_information[0x3d] != 0xa5 || basic_information[0x3e] != 0xa5 ||
+        basic_information[0x3f] != 0xa5)
+        return (NTSTATUS)0xc002003a;
+    memset(basic_information, 0xa5, sizeof(basic_information));
+    returned_length = 0xfeedface;
+    status = ZwQuerySystemInformation(0, basic_information,
+                                      sizeof(basic_information) + 8,
+                                      &returned_length);
+    if (status != (NTSTATUS)0xc0000004 || returned_length != 0x40)
+        return (NTSTATUS)0xc002003b;
+
     struct {
         uint64_t boot_time;
         uint64_t current_time;
@@ -683,12 +720,10 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         ULONG extra;
     } sleep_study_query = { 63, 0xffffffff, 0x12345678 };
     uint64_t helper_block = 0x1122334455667788;
-    NTSTATUS sleep_study_status = ZwPowerInformation(
-        0x57, &sleep_study_query, sizeof(sleep_study_query), &helper_block,
-        sizeof(helper_block));
-    if (sleep_study_status != 0)
-        return sleep_study_status;
-    if (!helper_block)
+    if (ZwPowerInformation(0x57, &sleep_study_query,
+                           sizeof(sleep_study_query), &helper_block,
+                           sizeof(helper_block)) != (NTSTATUS)0xc00000bb ||
+        helper_block != 0x1122334455667788)
         return (NTSTATUS)0xc0020014;
     sleep_study_query.internal_type = 0xffffffff;
     if (ZwPowerInformation(0x57, &sleep_study_query,

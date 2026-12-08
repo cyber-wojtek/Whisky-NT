@@ -374,6 +374,7 @@ static struct whisky_nt_power_memory_slot whisky_nt_power_memory_slots[22];
 static DEFINE_MUTEX(whisky_nt_power_memory_lock);
 
 struct whisky_nt_ttm_session;
+struct whisky_nt_pnp_device_node;
 
 struct whisky_nt_ttm_terminal {
     u64 reserved0;
@@ -405,6 +406,15 @@ struct whisky_nt_ttm_power_request {
     u32 request_id;
 };
 
+struct whisky_nt_ttm_device {
+    struct list_head link;
+    struct whisky_nt_pnp_device_node *node;
+    u32 device_id;
+    u32 device_type;
+    s32 terminal_id;
+    u32 flags;
+};
+
 struct whisky_nt_ttm_queue {
     u64 reserved0;
     u64 reserved8;
@@ -427,10 +437,12 @@ struct whisky_nt_ttm_session {
     struct list_head queues;
     struct list_head queue_objects;
     struct list_head power_requests;
+    struct list_head devices;
     struct whisky_nt_object *default_terminal;
     unsigned long default_terminal_handle;
     bool terminating;
     atomic_t object_count;
+    u32 next_device_id;
     wait_queue_head_t object_rundown;
 };
 
@@ -459,6 +471,13 @@ static u32 whisky_nt_ttm_dispatch(u32 internal_type, const void *input_buffer,
                                  u32 input_buffer_length,
                                  void *output_buffer,
                                  u32 output_buffer_length);
+static void whisky_nt_ttm_sync_devices_locked(
+    struct whisky_nt_ttm_session *session);
+static void whisky_nt_ttm_add_node(struct whisky_nt_pnp_device_node *node);
+static void whisky_nt_ttm_remove_node(struct whisky_nt_pnp_device_node *node);
+static int whisky_nt_ttm_queue_device_event_locked(
+    struct whisky_nt_ttm_queue *queue, const struct whisky_nt_ttm_device *device,
+    u32 event_type);
 
 static void whisky_nt_power_memory_cleanup(void)
 {
@@ -5821,6 +5840,101 @@ static void whisky_nt_pnp_node_put(struct whisky_nt_pnp_device_node *node)
     kfree(node);
 }
 
+static void whisky_nt_ttm_sync_devices_locked(
+    struct whisky_nt_ttm_session *session)
+{
+    struct whisky_nt_pnp_device_node *node;
+    struct whisky_nt_ttm_device *device;
+
+    lockdep_assert_held(&whisky_nt_ttm_lock);
+    mutex_lock(&whisky_nt_pnp_lock);
+    list_for_each_entry(node, &whisky_nt_pnp_nodes, node) {
+        bool present = false;
+
+        if (node->removed || !node->is_pdo)
+            continue;
+        list_for_each_entry(device, &session->devices, link) {
+            if (device->node == node) {
+                present = true;
+                break;
+            }
+        }
+        if (present)
+            continue;
+        device = kzalloc(sizeof(*device), GFP_KERNEL);
+        if (!device)
+            continue;
+        device->node = whisky_nt_pnp_node_get(node);
+        device->device_id = session->next_device_id++;
+        device->device_type = 2;
+        device->terminal_id = -1;
+        INIT_LIST_HEAD(&device->link);
+        list_add_tail(&device->link, &session->devices);
+    }
+    mutex_unlock(&whisky_nt_pnp_lock);
+}
+
+static void whisky_nt_ttm_add_node(struct whisky_nt_pnp_device_node *node)
+{
+    struct whisky_nt_ttm_session *session = READ_ONCE(whisky_nt_ttm_system_session);
+    struct whisky_nt_ttm_device *device;
+
+    if (!session || !node || node->removed || !node->is_pdo)
+        return;
+    mutex_lock(&whisky_nt_ttm_lock);
+    list_for_each_entry(device, &session->devices, link)
+        if (device->node == node)
+            goto out;
+    device = kzalloc(sizeof(*device), GFP_KERNEL);
+    if (!device)
+        goto out;
+    device->node = whisky_nt_pnp_node_get(node);
+    device->device_id = session->next_device_id++;
+    device->device_type = 2;
+    device->terminal_id = -1;
+    INIT_LIST_HEAD(&device->link);
+    list_add_tail(&device->link, &session->devices);
+out:
+    mutex_unlock(&whisky_nt_ttm_lock);
+}
+
+static void whisky_nt_ttm_remove_node(struct whisky_nt_pnp_device_node *node)
+{
+    struct whisky_nt_ttm_session *session = READ_ONCE(whisky_nt_ttm_system_session);
+    struct whisky_nt_ttm_device *device, *next;
+
+    if (!session || !node)
+        return;
+    mutex_lock(&whisky_nt_ttm_lock);
+    list_for_each_entry_safe(device, next, &session->devices, link) {
+        if (device->node != node)
+            continue;
+        list_del(&device->link);
+        whisky_nt_pnp_node_put(device->node);
+        kfree(device);
+    }
+    mutex_unlock(&whisky_nt_ttm_lock);
+}
+
+static int whisky_nt_ttm_queue_device_event_locked(
+    struct whisky_nt_ttm_queue *queue, const struct whisky_nt_ttm_device *device,
+    u32 event_type)
+{
+    struct whisky_nt_ttm_event *event = kzalloc(sizeof(*event), GFP_KERNEL);
+
+    if (!event)
+        return -ENOMEM;
+    INIT_LIST_HEAD(&event->link);
+    memcpy(event->payload, &event_type, sizeof(event_type));
+    memcpy(event->payload + 4, &device->device_id, sizeof(device->device_id));
+    memcpy(event->payload + 8, &device->device_type, sizeof(device->device_type));
+    memcpy(event->payload + 12, &device->terminal_id, sizeof(device->terminal_id));
+    list_add_tail(&event->link, &queue->events);
+    whisky_nt_KeSetEvent(
+        (struct whisky_nt_dispatch_event *)((u8 *)queue + 0x80), 0, 0);
+    return 0;
+}
+
 static void whisky_nt_pnp_node_remove(struct whisky_nt_pnp_device_node *node)
 {
     LIST_HEAD(retired);
@@ -5828,6 +5942,7 @@ static void whisky_nt_pnp_node_remove(struct whisky_nt_pnp_device_node *node)
 
     if (!node)
         return;
+    whisky_nt_ttm_remove_node(node);
     mutex_lock(&whisky_nt_pnp_lock);
     if (node->removed) {
         mutex_unlock(&whisky_nt_pnp_lock);
@@ -14801,6 +14916,64 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformation(
     u32 status;
 
     whisky_nt_xstate_suspend();
+    /* Target SystemBasicInformation has a fixed 0x40-byte record. */
+    if (information_class == 0) {
+        const u32 required = 0x40;
+        u64 affinity = 0;
+        u32 maximum_increment = 156250;
+        u32 page_size = PAGE_SIZE;
+        u32 physical_pages = totalram_pages();
+        u32 lowest_page = 1;
+        u32 highest_page = totalram_pages();
+        u32 allocation_granularity = 0x10000;
+        u64 minimum_user = 0x10000;
+        u64 maximum_user = TASK_SIZE_MAX;
+        u8 processor_count;
+        unsigned int cpu, current_cpu, group;
+
+        if (buffer_length != required) {
+            status = return_length && whisky_copy_to_kernel_nofault(
+                return_length, &required, sizeof(required)) ?
+                WHISKY_NT_STATUS_ACCESS_VIOLATION : 0xc0000004U;
+            goto system_information_out;
+        }
+        current_cpu = get_cpu();
+        group = current_cpu / 64;
+        for_each_online_cpu(cpu)
+            if (cpu / 64 == group)
+                affinity |= BIT_ULL(cpu % 64);
+        put_cpu();
+        processor_count = hweight64(affinity);
+
+        /* Match FUN_14030bb10 stores. The reserved dword at +0x1c and tail
+         * bytes at +0x39..+0x3f are not written by Windows. */
+#define WHISKY_QSI0_WRITE(offset, value) do { \
+            if (whisky_copy_to_kernel_nofault((u8 *)buffer + (offset), \
+                                               &(value), sizeof(value))) { \
+                status = WHISKY_NT_STATUS_ACCESS_VIOLATION; \
+                goto system_information_out; \
+            } \
+        } while (0)
+        u32 reserved = 0;
+        WHISKY_QSI0_WRITE(0x00, reserved);
+        WHISKY_QSI0_WRITE(0x04, maximum_increment);
+        WHISKY_QSI0_WRITE(0x08, page_size);
+        WHISKY_QSI0_WRITE(0x0c, physical_pages);
+        WHISKY_QSI0_WRITE(0x10, lowest_page);
+        WHISKY_QSI0_WRITE(0x14, highest_page);
+        WHISKY_QSI0_WRITE(0x18, allocation_granularity);
+        WHISKY_QSI0_WRITE(0x20, minimum_user);
+        WHISKY_QSI0_WRITE(0x28, maximum_user);
+        WHISKY_QSI0_WRITE(0x30, affinity);
+        WHISKY_QSI0_WRITE(0x38, processor_count);
+#undef WHISKY_QSI0_WRITE
+        if (return_length && whisky_copy_to_kernel_nofault(
+                     return_length, &required, sizeof(required)))
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        else
+            status = WHISKY_NT_STATUS_SUCCESS;
+        goto system_information_out;
+    }
     if (information_class == 11)
         status = whisky_nt_query_system_module_information(
             buffer, buffer_length, return_length);
@@ -14949,7 +15122,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformation(
         }
     }
     else
-        status = 0xc0000003; /* STATUS_INVALID_INFO_CLASS */
+        status = 0xc0000003U; /* STATUS_INVALID_INFO_CLASS */
 system_information_out:
     whisky_nt_xstate_resume();
     return status;
@@ -22444,6 +22617,7 @@ static u32 whisky_nt_IoReportDetectedDevice_impl(
     refcount_inc(&node->refs);
     list_add_tail(&node->node, &whisky_nt_pnp_nodes);
     mutex_unlock(&whisky_nt_pnp_lock);
+    whisky_nt_ttm_add_node(node);
     *device_object = pdo;
     kfree(registry_path);
     whisky_object_put(pdo_object);
@@ -24168,7 +24342,9 @@ static int whisky_nt_ttm_initialize(void)
     INIT_LIST_HEAD(&session->queues);
     INIT_LIST_HEAD(&session->queue_objects);
     INIT_LIST_HEAD(&session->power_requests);
+    INIT_LIST_HEAD(&session->devices);
     atomic_set(&session->object_count, 0);
+    session->next_device_id = 1;
     init_waitqueue_head(&session->object_rundown);
     mutex_lock(&whisky_nt_ttm_lock);
     if (whisky_nt_ttm_system_session) {
@@ -24215,6 +24391,7 @@ static void whisky_nt_ttm_cleanup(void)
 {
     struct whisky_nt_ttm_session *session;
     struct whisky_nt_object *object, *next;
+    struct whisky_nt_ttm_device *device, *device_next;
     LIST_HEAD(retired);
 
     mutex_lock(&whisky_nt_ttm_lock);
@@ -24222,6 +24399,14 @@ static void whisky_nt_ttm_cleanup(void)
     mutex_unlock(&whisky_nt_ttm_lock);
     if (!session)
         return;
+
+    mutex_lock(&whisky_nt_ttm_lock);
+    list_for_each_entry_safe(device, device_next, &session->devices, link) {
+        list_del(&device->link);
+        whisky_nt_pnp_node_put(device->node);
+        kfree(device);
+    }
+    mutex_unlock(&whisky_nt_ttm_lock);
 
     for (;;) {
         struct whisky_nt_handle_entry *entry;
@@ -24392,16 +24577,64 @@ static u32 whisky_nt_ttm_dispatch(u32 internal_type, const void *input_buffer,
             break;
         }
         switch (selector) {
-        case 2:
-            /* No TTM device providers are registered in the cold-boot model. */
+        case 2: {
+            struct whisky_nt_ttm_device *device;
+            struct whisky_nt_ttm_queue *queue;
+
+            whisky_nt_ttm_sync_devices_locked(session);
+            list_for_each_entry(device, &session->devices, link) {
+                if (device->terminal_id !=
+                    (s32)((struct whisky_nt_ttm_terminal *)
+                          terminal_object->native_body)->terminal_id)
+                    continue;
+                device->terminal_id = -1;
+                device->flags |= 4;
+                list_for_each_entry(queue, &session->queues, session_link)
+                    if (whisky_nt_ttm_queue_device_event_locked(queue,
+                                                                 device, 5)) {
+                        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+                        goto ttm_dispatch_out;
+                    }
+            }
             break;
+        }
         case 5:
             session->flags = (session->flags & ~0x800U) |
                              ((*(u8 *)(request + 0x10) != 0) ? 0x800U : 0);
             break;
-        case 6:
+        case 6: {
+            struct whisky_nt_ttm_device *device;
+            u32 device_id = *(u32 *)(request + 0x10);
+            u32 terminal_id = ((struct whisky_nt_ttm_terminal *)
+                               terminal_object->native_body)->terminal_id;
+
+            whisky_nt_ttm_sync_devices_locked(session);
+            list_for_each_entry(device, &session->devices, link) {
+                if (device->device_id != device_id)
+                    continue;
+                if (device->terminal_id >= 0 &&
+                    device->terminal_id != (s32)terminal_id) {
+                    status = 0xc000022aU;
+                    goto ttm_dispatch_out;
+                }
+                device->terminal_id = terminal_id;
+                device->flags |= 0x60;
+                {
+                    struct whisky_nt_ttm_queue *queue;
+
+                    list_for_each_entry(queue, &session->queues, session_link)
+                        if (whisky_nt_ttm_queue_device_event_locked(queue,
+                                                                 device, 4)) {
+                            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+                            goto ttm_dispatch_out;
+                        }
+                }
+                status = WHISKY_NT_STATUS_SUCCESS;
+                goto ttm_dispatch_out;
+            }
             status = WHISKY_NT_STATUS_NOT_FOUND;
             break;
+        }
         case 7: {
             struct whisky_nt_ttm_terminal *terminal =
                 terminal_object->native_body;
@@ -24508,7 +24741,7 @@ power_request_complete:
     case 3: { /* CreateTerminalEventQueue inserts a real Object Manager object. */
         struct whisky_nt_ttm_terminal *terminal;
         struct whisky_nt_ttm_queue *queue;
-        struct whisky_nt_ttm_event *enumeration;
+        struct whisky_nt_ttm_device *device;
         unsigned long handle;
 
         input_handle = *(u64 *)(request + 8);
@@ -24528,18 +24761,17 @@ power_request_complete:
         if (!queue_object)
             break;
         queue = queue_object->native_body;
+        whisky_nt_ttm_sync_devices_locked(session);
         list_add_tail(&queue->session_link, &session->queues);
         list_add_tail(&queue_object->ttm_node, &session->queue_objects);
-        enumeration = kzalloc(sizeof(*enumeration), GFP_KERNEL);
-        if (!enumeration) {
-            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
-            break;
+        list_for_each_entry(device, &session->devices, link) {
+            if (whisky_nt_ttm_queue_device_event_locked(queue, device, 1)) {
+                status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+                break;
+            }
         }
-        INIT_LIST_HEAD(&enumeration->link);
-        *(u32 *)enumeration->payload = 1;
-        list_add_tail(&enumeration->link, &queue->events);
-        whisky_nt_KeSetEvent(
-            (struct whisky_nt_dispatch_event *)((u8 *)queue + 0x80), 0, 0);
+        if (status < 0)
+            break;
         handle = whisky_nt_ttm_insert_handle(process, queue_object, 0x1f0000,
                                              false, &status);
         if (handle && whisky_copy_to_kernel_nofault(

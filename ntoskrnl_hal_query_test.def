@@ -4,4 +4,6 @@ EXPORTS
     ObReferenceObjectByHandle
     ObDereferenceObject
     ZwClose
+    IoReportDetectedDevice
+    IoDeleteDevice
     ZwPowerInformation

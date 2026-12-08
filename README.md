@@ -204,7 +204,9 @@ These fixtures exercise individual NT contracts, including memory management, po
 
 Development aims to reproduce the behaviour of the selected Windows compatibility target rather than introduce arbitrary success paths to allow a particular driver to initialize.
 
-The current integrated regression passes Registry query and mutation semantics, RTL bitmap and range-list behavior, ETW lifecycle, PnP interface replay and rundown, target-device relation callbacks, SEH lookup and unwinding, IRP completion and cancellation, pool and section contracts, Object Manager access, shared-handle lifetime, and syscall-dispatch restoration. The focused PnP run reports `PNP_ONLY PASS`. The exact-media partmgr graph passes with the active HAL/TTM fixture and clean image and module teardown.
+The current integrated regression passes Registry query and mutation semantics, RTL bitmap and range-list behavior, ETW lifecycle, PnP interface replay and rundown, target-device relation callbacks, SEH lookup and unwinding, IRP completion and cancellation, pool and section contracts, Object Manager access, shared-handle lifetime, and syscall-dispatch restoration. The focused PnP run reports `PNP_ONLY PASS`. The active HAL/TTM fixture now creates a native PDO, enumerates it into a terminal queue, assigns and evacuates it, verifies event ordering, and removes it through PnP teardown. The exact-media partmgr graph passes with this fixture and clean image and module teardown.
+
+The class-0 `ZwQuerySystemInformation` fixture checks the exact 0x40-byte size, page size at offset 0x08, current processor-group affinity mask at 0x30, one-byte population count at 0x38, and untouched reserved padding. The current six-vCPU guest exercises processor group zero. Its post-correction full regression with `WHISKY_SEH_RAISE_TEST=1`, PnP-only run, and genuine partmgr lifecycle all pass.
 
 The verified guest set uses Windows 10 19045.2965 media and the matching 19041.2965 kernel image. The current guest module fingerprint is `8e95a4c1c570548e250041ad7b13a6ab74c62ccc7ad1f0c3ab788945cf210ebc`. The target kernel fingerprint is `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b`.
 
@@ -245,6 +247,7 @@ Principal components include:
 | Makefile and CMake configuration | Build infrastructure |
 | `scripts/` | Windows environment preparation and supporting utilities |
 | `logos/` | Project logo assets |
+| `EXECUTIVE_AUDIT.md` | Target evidence, contract-level implementation status, open limitations, and revision-linked verification |
 
 The included `.def` files define import sets used by locally compiled Windows-target fixtures. They are not proprietary Windows binaries.
 
