@@ -265,6 +265,21 @@ SYM_FUNC_START(whisky_call_nt_callback)
 SYM_FUNC_END(whisky_call_nt_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_callback
 
+/* Invoke a Windows BOOLEAN predicate with one context argument. */
+SYM_FUNC_START(whisky_call_nt_boolean_context)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	pushq %rax
+	pushq %r11
+	ANNOTATE_UNRET_SAFE
+	ret
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_boolean_context)
+STACK_FRAME_NON_STANDARD whisky_call_nt_boolean_context
+
 SYM_FUNC_START(whisky_call_nt_dispatch)
 	movq %rdi, %r11
 	movq %rsi, %rcx

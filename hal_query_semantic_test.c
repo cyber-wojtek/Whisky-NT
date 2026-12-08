@@ -34,10 +34,47 @@ __declspec(dllimport) NTSTATUS IoReportDetectedDevice(
     void *driver, ULONG bus_type, ULONG bus_number, ULONG slot,
     void *resources, void *requirements, UCHAR assigned, void **device);
 __declspec(dllimport) void IoDeleteDevice(void *device);
+__declspec(dllimport) void *KeInitializeEvent(void *event, UCHAR type,
+                                               UCHAR state);
+__declspec(dllimport) NTSTATUS KeWaitForSingleObject(
+    void *event, ULONG wait_reason, UCHAR wait_mode, UCHAR alertable,
+    const int64_t *timeout);
 
 typedef NTSTATUS (__attribute__((ms_abi)) *hal_query_fn)(
     ULONG information_class, ULONG buffer_size, void *buffer,
     ULONG *return_length);
+
+struct ttm_test_list_entry {
+    struct ttm_test_list_entry *flink;
+    struct ttm_test_list_entry *blink;
+};
+
+struct ttm_test_device {
+    struct ttm_test_list_entry link;
+    void *pnp_node;
+    ULONG device_id;
+    ULONG category;
+    int32_t terminal_id;
+    ULONG device_type;
+    ULONG flags;
+};
+
+static volatile struct ttm_test_device *find_ttm_device(void *terminal_body,
+                                                        ULONG device_id)
+{
+    UCHAR *session = *(void **)((UCHAR *)terminal_body + 0x10);
+    struct ttm_test_list_entry *head =
+        (struct ttm_test_list_entry *)(session + 0x58);
+
+    for (struct ttm_test_list_entry *entry = head->flink;
+         entry != head; entry = entry->flink) {
+        struct ttm_test_device *device =
+            (struct ttm_test_device *)entry;
+        if (device->device_id == device_id)
+            return device;
+    }
+    return (void *)0;
+}
 
 static void DriverUnload(void *driver_object)
 {
@@ -253,6 +290,14 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     memset(&ttm, 0, sizeof(ttm));
     ttm.type = 0x1003;
     ttm.value = terminal_handle;
+    status = ZwPowerInformation(0x57, &ttm, 0x10,
+                                (void *)(uintptr_t)0xdeadbeef, 8);
+    if (status != (NTSTATUS)0xc0000005)
+        TTM_TEST_FAILURE(0xc0020153);
+
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x1003;
+    ttm.value = terminal_handle;
     status = ZwPowerInformation(0x57, &ttm, 0x10, &event_queue_handle, 8);
     if (status || !event_queue_handle)
         TTM_TEST_FAILURE(0xc002011e);
@@ -262,10 +307,43 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     ttm.value = event_queue_handle;
     status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
                                 sizeof(ttm.payload));
-    if (status || *(ULONG *)ttm.payload != 1 ||
-        *(ULONG *)(ttm.payload + 4) == 0)
+    if (status || *(ULONG *)ttm.payload != 0 ||
+        *(ULONG *)(ttm.payload + 8) == 0 ||
+        *(int32_t *)(ttm.payload + 0x0c) != -1 ||
+        *(USHORT *)(ttm.payload + 0x18) == 0)
         TTM_TEST_FAILURE(0xc002011f);
-    ULONG device_id = *(ULONG *)(ttm.payload + 4);
+    ULONG device_id = *(ULONG *)(ttm.payload + 8);
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x1004;
+    ttm.value = event_queue_handle;
+    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                sizeof(ttm.payload));
+    if (status || *(ULONG *)ttm.payload != 1 ||
+        *(ULONG *)(ttm.payload + 8) != 0)
+        TTM_TEST_FAILURE(0xc0020140);
+
+    memset(ttm.payload, 0xa5, sizeof(ttm.payload));
+    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                sizeof(ttm.payload));
+    if (status != (NTSTATUS)0x8000001a)
+        TTM_TEST_FAILURE(0xc0020128);
+    for (ULONG index = 0; index < sizeof(ttm.payload); ++index)
+        if (ttm.payload[index] != 0xa5)
+            TTM_TEST_FAILURE(0xc0020127);
+
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x100a;
+    ttm.value = 0xdeadbeef;
+    ttm.state = device_id;
+    ttm.flags = 1;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0) !=
+        (NTSTATUS)0xc0000008)
+        TTM_TEST_FAILURE(0xc0020148);
+
+    ttm.value = terminal_handle;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0) !=
+        (NTSTATUS)0xc000000d)
+        TTM_TEST_FAILURE(0xc0020149);
 
     memset(&ttm, 0, sizeof(ttm));
     ttm.type = 0x1006;
@@ -280,9 +358,80 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
                                 sizeof(ttm.payload));
     if (status || *(ULONG *)ttm.payload != 4 ||
-        *(ULONG *)(ttm.payload + 4) != device_id)
+        *(ULONG *)(ttm.payload + 8) != device_id ||
+        *(int32_t *)(ttm.payload + 0x0c) != 0)
         TTM_TEST_FAILURE(0xc002012f);
 
+    volatile struct ttm_test_device *ttm_device =
+        find_ttm_device(terminal_body, device_id);
+    if (!ttm_device)
+        TTM_TEST_FAILURE(0xc002014c);
+    int32_t assigned_terminal_id = ttm_device->terminal_id;
+    ttm_device->terminal_id = assigned_terminal_id + 1;
+    UCHAR worker_wait_event[0x80] = {};
+    KeInitializeEvent(worker_wait_event, 0, 0);
+    const int64_t worker_wait_timeout = -100000;
+
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x100a;
+    ttm.value = terminal_handle;
+    ttm.state = device_id;
+    ttm.flags = 1;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0) !=
+        (NTSTATUS)0xc000000d)
+        TTM_TEST_FAILURE(0xc0020149);
+    ttm_device->terminal_id = assigned_terminal_id;
+
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x100a;
+    ttm.value = terminal_handle;
+    ttm.state = device_id;
+    ttm.flags = 0;
+    ttm_device->flags &= ~0x40U;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0))
+        TTM_TEST_FAILURE(0xc0020142);
+    for (ULONG retry = 0; retry < 100 &&
+         (ttm_device->flags & 0x40U); ++retry)
+        KeWaitForSingleObject(worker_wait_event, 0, 0, 0,
+                              &worker_wait_timeout);
+    if ((ttm_device->flags & 0x40U) || (ttm_device->flags & 0x80U))
+        TTM_TEST_FAILURE(0xc0020151);
+
+    ttm.flags = 1;
+    ttm_device->flags &= ~0x40U;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0))
+        TTM_TEST_FAILURE(0xc0020143);
+    for (ULONG retry = 0; retry < 100 &&
+         (ttm_device->flags & 0x40U); ++retry)
+        KeWaitForSingleObject(worker_wait_event, 0, 0, 0,
+                              &worker_wait_timeout);
+    if ((ttm_device->flags & 0x40U) || !(ttm_device->flags & 0x80U))
+        TTM_TEST_FAILURE(0xc002014d);
+
+    ttm.flags = 2;
+    ttm_device->flags &= ~0x40U;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0))
+        TTM_TEST_FAILURE(0xc0020144);
+    for (ULONG retry = 0; retry < 100 &&
+         (ttm_device->flags & 0x40U); ++retry)
+        KeWaitForSingleObject(worker_wait_event, 0, 0, 0,
+                              &worker_wait_timeout);
+    if ((ttm_device->flags & 0x40U) || (ttm_device->flags & 0x80U))
+        TTM_TEST_FAILURE(0xc002014e);
+
+    ttm.state = device_id + 0x10000;
+    if (ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0) !=
+        (NTSTATUS)0xc0000225)
+        TTM_TEST_FAILURE(0xc0020145);
+
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x100a;
+    ttm.value = terminal_handle;
+    ttm.state = device_id;
+    ttm.flags = 1;
+    status = ZwPowerInformation(0x57, &ttm, 0x18, (void *)0, 0);
+    if (status)
+        TTM_TEST_FAILURE(0xc0020146);
     memset(&ttm, 0, sizeof(ttm));
     ttm.type = 0x1002;
     ttm.value = terminal_handle;
@@ -294,9 +443,21 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     ttm.value = event_queue_handle;
     status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
                                 sizeof(ttm.payload));
-    if (status || *(ULONG *)ttm.payload != 5 ||
-        *(ULONG *)(ttm.payload + 4) != device_id)
+    if (status || *(ULONG *)ttm.payload != 4 ||
+        *(ULONG *)(ttm.payload + 8) != device_id ||
+        *(int32_t *)(ttm.payload + 0x0c) != -1)
         TTM_TEST_FAILURE(0xc0020131);
+
+    IoDeleteDevice(pnp_device);
+    pnp_device = (void *)0;
+    memset(&ttm, 0, sizeof(ttm));
+    ttm.type = 0x1004;
+    ttm.value = event_queue_handle;
+    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                sizeof(ttm.payload));
+    if (status || *(ULONG *)ttm.payload != 5 ||
+        *(ULONG *)(ttm.payload + 8) != device_id)
+        TTM_TEST_FAILURE(0xc0020141);
 
     memset(ttm.payload, 0xa5, sizeof(ttm.payload));
     status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
@@ -368,8 +529,6 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         TTM_TEST_FAILURE(0xc0020126);
     event_queue_handle = 0;
     terminal_handle = 0;
-    IoDeleteDevice(pnp_device);
-    pnp_device = (void *)0;
 #undef TTM_TEST_FAILURE
 
     *(void **)((UCHAR *)driver_object + 0x68) = driver_unload_callback;

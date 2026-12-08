@@ -7,7 +7,7 @@
  * bounded byte copy uses the host exception table and reports a fault to the
  * caller instead of taking an oops. */
 .text
-SYM_FUNC_START(whisky_copy_to_kernel_nofault)
+SYM_FUNC_START(whisky_copy_to_kernel_nofault_raw)
         testq   %rdx, %rdx
         jz      .Lsuccess
 .Lcopy:
@@ -25,4 +25,4 @@ SYM_FUNC_START(whisky_copy_to_kernel_nofault)
         RET
         _ASM_EXTABLE(1b, .Lfault)
         _ASM_EXTABLE(2b, .Lfault)
-SYM_FUNC_END(whisky_copy_to_kernel_nofault)
+SYM_FUNC_END(whisky_copy_to_kernel_nofault_raw)

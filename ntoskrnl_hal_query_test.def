@@ -7,3 +7,5 @@ EXPORTS
     IoReportDetectedDevice
     IoDeleteDevice
     ZwPowerInformation
+    KeInitializeEvent
+    KeWaitForSingleObject
