@@ -1,0 +1,4 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    HalGetBusDataByOffset
+    HalSetBusDataByOffset

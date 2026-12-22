@@ -7,6 +7,7 @@
 #define WHISKY_NTMM_IOCTL_MAGIC 0xd7
 #define WHISKY_NTMM_ABI_VERSION 3u
 #define WHISKY_NTMM_GATEWAY_PGOFF 4u
+#define WHISKY_NTMM_KUSER_PGOFF 8u
 #define WHISKY_NTMM_GATEWAY_SIGNAL_RESTORER_OFFSET 32u
 
 struct whisky_ntmm_registration {
@@ -92,7 +93,7 @@ struct whisky_ntmm_pe_load {
     __u64 guard_cf_table_rva;
     __u32 guard_cf_table_validated;
     __u32 guard_cf_targets_installed;
-    __u32 reserved2;
+    __u32 ibt_landing_count;
     /* Optional case-insensitive provider name, for example ntoskrnl.exe. */
     __u64 module_name;
     __u32 module_name_length;
@@ -166,10 +167,44 @@ struct whisky_ntmm_boot_phase {
     __u32 reserved;
 };
 
+struct whisky_ntmm_firmware_range {
+    __u64 address;
+    __u64 length;
+    __u32 type;
+    __u32 reserved;
+};
+
+struct whisky_ntmm_pnp_bind_firmware {
+    __u64 driver_object;
+    __u64 firmware_ranges;
+    __u32 firmware_range_count;
+    __u32 status;
+    __u32 flags;
+    __u32 start_status;
+    __u32 reserved;
+};
+
+#define WHISKY_NTMM_PNP_START_FIRMWARE 0x01u
+#define WHISKY_NTMM_FIRMWARE_MAX_RANGES 4096u
+
 struct whisky_ntmm_em_database {
     __u64 data;
     __u32 length;
+    __u32 format_version;
+};
+
+struct whisky_ntmm_pci_device {
+    __u32 segment;
+    __u32 bus;
+    __u32 slot;
     __u32 reserved;
+};
+
+struct whisky_ntmm_pci_claim {
+    __u32 segment;
+    __u32 bus;
+    __u32 slot;
+    __u32 flags;
 };
 
 #define WHISKY_NTMM_PE_ALLOW_UNRESOLVED 0x00000001u
@@ -203,5 +238,11 @@ struct whisky_ntmm_em_database {
 #define WHISKY_NTMM_BOOT_DRIVERS_COMPLETE _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x10)
 #define WHISKY_NTMM_BOOT_PHASE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x11, struct whisky_ntmm_boot_phase)
 #define WHISKY_NTMM_EM_DATABASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x12, struct whisky_ntmm_em_database)
+#define WHISKY_NTMM_PNP_BIND_FIRMWARE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x13, struct whisky_ntmm_pnp_bind_firmware)
+#define WHISKY_NTMM_PCI_CLAIM _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x14, struct whisky_ntmm_pci_device)
+#define WHISKY_NTMM_PCI_RELEASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x15, struct whisky_ntmm_pci_device)
+
+#define WHISKY_NTMM_EM_WIRE_MAGIC 0x314d4557u /* WEM1 */
+#define WHISKY_NTMM_EM_WIRE_VERSION 1u
 
 #endif

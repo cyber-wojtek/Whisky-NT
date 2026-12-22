@@ -75,6 +75,7 @@ __declspec(dllimport) LONG KeSetEvent(void *event, LONG increment, UCHAR wait);
 __declspec(dllimport) NTSTATUS KeWaitForSingleObject(
     void *object, UCHAR reason, UCHAR mode, UCHAR alertable,
     const long long *timeout);
+__declspec(dllimport) ULONG KeGetCurrentProcessorNumber(void);
 __declspec(dllimport) void RtlCaptureContext(void *context);
 __declspec(dllimport) void RtlRestoreContext(void *context, void *record);
 __declspec(dllimport) __declspec(noreturn) void RtlUnwindEx(
@@ -138,6 +139,19 @@ extern ULONG seh_compiler_generated_scope_run(void);
 extern ULONG seh_compiler_malformed_unwind_run(
     ULONG64 image_base, ULONG64 control_pc, struct runtime_function *entry);
 extern ULONG seh_compiler_exraise_exception_run(void);
+extern ULONG seh_gs_context_fixture(void);
+extern ULONG seh_import_abi_fixture(void);
+extern ULONG seh_switch_copy_fixture(ULONG selector);
+extern ULONG seh_switch_spilled_fixture(ULONG selector);
+extern const ULONG seh_switch_divergent_table[4];
+extern void seh_switch_divergent_case(void);
+extern ULONG seh_gs_leaf_fixture(void);
+extern ULONG seh_gs_leaf_dispatch_fixture(void);
+extern ULONG seh_gs_relocated_leaf_fixture(void);
+extern ULONG seh_gs_nmi_window_fixture(void);
+typedef ULONG (*seh_gs_leaf_routine)(void);
+static seh_gs_leaf_routine volatile seh_gs_relocated_leaf_target =
+    seh_gs_relocated_leaf_fixture;
 extern ULONG seh_call_unwind_null_record_target(void *context,
                                                  ULONG64 *unused_stack);
 extern unsigned char seh_call_unwind_null_start;
@@ -633,14 +647,13 @@ static struct runtime_function __attribute__((ms_abi)) *seh_table_callback(
 {
     (void)context;
     if (__atomic_load_n(&callback_rundown_mode, __ATOMIC_ACQUIRE)) {
+        const long long timeout =
+            __atomic_load_n(&callback_rundown_mode, __ATOMIC_RELAXED) > 1
+                ? -50000000 : -1000000;
+
         __atomic_store_n(&callback_rundown_state, 1, __ATOMIC_RELEASE);
         KeSetEvent(callback_entered_event, 0, 0);
-        {
-            const long long timeout = -1000000;
-
-            KeWaitForSingleObject(callback_release_event, 0, 0, 0,
-                                  &timeout);
-        }
+        KeWaitForSingleObject(callback_release_event, 0, 0, 0, &timeout);
         __atomic_fetch_or(&callback_rundown_state, 4, __ATOMIC_RELEASE);
     }
     return control_pc >= (ULONG64)(void *)&callback_runtime_function &&
@@ -967,6 +980,82 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     static unsigned short callback_install_marker[] = { 'I' };
     static unsigned short callback_delete_marker[] = { 'D' };
     if (registry_path && registry_path->length == sizeof(unsigned short) &&
+        registry_path->buffer &&
+        (registry_path->buffer[0] == 'G' ||
+         registry_path->buffer[0] == 'H')) {
+        static __declspec(align(16)) unsigned char migration_event[0x100];
+        const long long timeout = -50000000;
+        ULONG initial_expected = registry_path->buffer[0] == 'H' ? 1 : 0;
+        ULONG resumed_expected = initial_expected + 1;
+        ULONG initial_processor;
+        ULONG resumed_processor;
+        ULONG initial_gs_status;
+        ULONG resumed_gs_status;
+        NTSTATUS wait_status;
+
+        KeInitializeEvent(migration_event, 0, 0);
+        initial_gs_status = seh_gs_context_fixture();
+        initial_processor = KeGetCurrentProcessorNumber();
+        wait_status = KeWaitForSingleObject(migration_event, 0, 0, 0,
+                                             &timeout);
+        resumed_processor = KeGetCurrentProcessorNumber();
+        resumed_gs_status = seh_gs_context_fixture();
+        return wait_status == 0x102 &&
+                       initial_processor == initial_expected &&
+                       resumed_processor == resumed_expected &&
+                       !initial_gs_status && !resumed_gs_status
+                   ? 0 : (NTSTATUS)0xc00200b0;
+    }
+    if (registry_path && registry_path->length == sizeof(unsigned short) &&
+        registry_path->buffer && registry_path->buffer[0] == 'T')
+        return seh_gs_context_fixture() == 0
+                   ? 0 : (NTSTATUS)0xc00200b5;
+    if (registry_path && registry_path->length == sizeof(unsigned short) &&
+        registry_path->buffer && registry_path->buffer[0] == 'N')
+        return seh_gs_nmi_window_fixture() == 0
+                   ? 0 : (NTSTATUS)0xc00200c3;
+    if (seh_gs_relocated_leaf_target != seh_gs_relocated_leaf_fixture)
+        return (NTSTATUS)0xc00200c4;
+    if (seh_gs_leaf_fixture() != 0)
+        return (NTSTATUS)0xc00200c0;
+    if (seh_gs_relocated_leaf_target != seh_gs_relocated_leaf_fixture)
+        return (NTSTATUS)0xc00200c5;
+    if (seh_gs_leaf_dispatch_fixture() != 0)
+        return (NTSTATUS)0xc00200c1;
+    if (seh_gs_relocated_leaf_target != seh_gs_relocated_leaf_fixture)
+        return (NTSTATUS)0xc00200c6;
+    if (seh_gs_relocated_leaf_target() != 0)
+        return (NTSTATUS)0xc00200c2;
+    if (registry_path && registry_path->length == sizeof(unsigned short) &&
+        registry_path->buffer && registry_path->buffer[0] == 'C') {
+        ULONG64 callback_base = (ULONG64)(void *)&callback_runtime_function;
+        ULONG64 image_base = 0;
+        ULONG initial_processor;
+        ULONG resumed_processor;
+        struct runtime_function *entry;
+
+        callback_rundown_state = 0;
+        callback_rundown_mode = 2;
+        KeInitializeEvent(callback_entered_event, 0, 0);
+        KeInitializeEvent(callback_release_event, 0, 0);
+        if (!RtlInstallFunctionTableCallback(
+                0x1003, callback_base, 0x10, seh_table_callback, 0, 0))
+            return (NTSTATUS)0xc00200b1;
+        initial_processor = KeGetCurrentProcessorNumber();
+        if (initial_processor != 0 || seh_gs_context_fixture())
+            return (NTSTATUS)0xc00200b2;
+        entry = RtlLookupFunctionEntry(callback_base + 4, &image_base, 0);
+        resumed_processor = KeGetCurrentProcessorNumber();
+        if (!RtlDeleteFunctionTable((struct runtime_function *)0x1003))
+            return (NTSTATUS)0xc00200b3;
+        callback_rundown_mode = 0;
+        return entry == &callback_runtime_function &&
+                       image_base == callback_base &&
+                       resumed_processor == 1 && callback_rundown_state == 5 &&
+                       !seh_gs_context_fixture()
+                   ? 0 : (NTSTATUS)0xc00200b4;
+    }
+    if (registry_path && registry_path->length == sizeof(unsigned short) &&
         registry_path->buffer && registry_path->buffer[0] == 'M')
         return seh_run_malformed_unwind_fixture();
     {
@@ -1041,6 +1130,33 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         registry_path->buffer &&
         registry_path->buffer[0] == raise_registry_marker[0])
         return seh_run_pool_raise_fixture();
+    {
+        for (ULONG selector = 0; selector < 256; ++selector)
+            if (seh_switch_copy_fixture(selector))
+                return (NTSTATUS)0xc0020210;
+        for (ULONG selector = 0; selector < 256; ++selector)
+            if (seh_switch_spilled_fixture(selector))
+                return (NTSTATUS)0xc0020213;
+        {
+            ULONG64 fixture_base = 0;
+
+            if (!RtlLookupFunctionEntry((ULONG64)seh_switch_divergent_case,
+                                        &fixture_base, 0))
+                return (NTSTATUS)0xc0020211;
+            for (ULONG index = 0; index < 4; ++index)
+                if (seh_switch_divergent_table[index] !=
+                    (ULONG)((ULONG64)seh_switch_divergent_case - fixture_base))
+                    return (NTSTATUS)0xc0020212;
+        }
+        ULONG import_abi_result = seh_import_abi_fixture();
+
+        if (import_abi_result)
+            return (NTSTATUS)(0xc0020200 | import_abi_result);
+        ULONG gs_context_result = seh_gs_context_fixture();
+
+        if (gs_context_result)
+            return (NTSTATUS)(0xc00200a0 | gs_context_result);
+    }
     if (!force_base_relocation)
         return (NTSTATUS)0xc0020001;
     if (!seh_frame_fixture(1))

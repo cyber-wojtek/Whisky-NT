@@ -1,7 +1,14 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
+    __C_specific_handler
     ExAllocatePoolWithTag
+    ExAllocatePoolWithTagPriority
+    ExDeletePagedLookasideList
     ExFreePoolWithTag
+    ExInitializePagedLookasideList
+    ExQueryDepthSList
+    ExpInterlockedPopEntrySList
+    ExpInterlockedPushEntrySList
     KeRaiseIrql
     KeRaiseIrqlToDpcLevel
     KeLowerIrql

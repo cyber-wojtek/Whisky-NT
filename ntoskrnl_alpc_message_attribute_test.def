@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    AlpcGetHeaderSize
+    AlpcGetMessageAttribute
+    AlpcInitializeMessageAttribute
+    ZwAlpcCreatePort
+    ZwAlpcSendWaitReceivePort
+    ZwClose

@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeInitializeTimer
+    KeSetCoalescableTimer
+    KeCancelTimer
+    KeReadStateTimer
+    KeQueryInterruptTimePrecise
+    KeQueryTimeIncrement
+    KeWaitForSingleObject

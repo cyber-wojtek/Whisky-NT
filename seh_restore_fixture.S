@@ -85,9 +85,15 @@ seh_call_unwind_null_start:
 	.byte 0xf3, 0x0f, 0x1e, 0xfa
 	subq $0x38, %rsp
 	movq %rsp, seh_unwind_null_expected_rsp(%rip)
-	movq %rcx, 0x10(%rsp)
+	movq %rcx, 0x30(%rsp)
+	movq %rcx, %rax
+	movq %rax, %rcx
+	callq *__imp_RtlCaptureContext(%rip)
+	movq 0x30(%rsp), %rax
+	leaq seh_unwind_null_continuation(%rip), %rdx
+	movq %rdx, 0xf8(%rax)
 	movq %rsp, %rcx
-	movq 0x10(%rsp), %rax
+	movq 0x30(%rsp), %rax
 	movq %rax, 0x20(%rsp)
 	movq $0, 0x28(%rsp)
 	.seh_stackalloc 0x38

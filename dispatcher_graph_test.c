@@ -138,9 +138,13 @@ static int start_driver_with_object(const char *name, uint16_t role,
     }
     if (role)
         start.registry_path = (uintptr_t)&registry_path;
-    if (gateway_call(SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
-                     (long)(uintptr_t)&start))
+    long result = gateway_call(SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                               (long)(uintptr_t)&start);
+    if (result) {
+        fprintf(stderr, "DriverStart failed name=%s role=%u result=%ld\n",
+                name, role, result);
         return -1;
+    }
     if (driver_object)
         *driver_object = start.driver_object;
     return (int)start.entry_status;
@@ -193,10 +197,13 @@ static void *dispatcher_thread(void *role)
         worker_status = start_driver("\\Driver\\DispatchIrpRequestor", driver_role);
     else if (driver_role == 'T')
         worker_status = start_driver("\\Driver\\DispatchIrpTimeout", driver_role);
-    else if (driver_role == 'D')
+    else if (driver_role == 'j')
         worker_status = start_driver("\\Driver\\DispatchInFlight", driver_role);
     else if (role)
         worker_status = start_driver("\\Driver\\DispatchApcWaiter", 'W');
+    else if (getenv("WHISKY_OWNER_DPC_ONLY"))
+        worker_status = start_driver_with_object("\\Driver\\DispatchOwner",
+                                                 'D', &owner_driver);
     else
         worker_status = start_driver_with_object("\\Driver\\DispatchOwner", 0,
                                                  &owner_driver);
@@ -244,7 +251,7 @@ static void test_dispatch_stop(void)
     }
     worker_fd = open("/dev/whisky_ntmm", O_RDWR | O_CLOEXEC);
     if (worker_fd < 0 || pthread_create(&dispatch_thread, NULL, dispatcher_thread,
-                                       (void *)(uintptr_t)'D'))
+                                       (void *)(uintptr_t)'j'))
         fail("start held dispatch");
     status = start_driver("\\Driver\\DispatchUnloadReady", 'G');
     if (status) {
@@ -611,6 +618,52 @@ int main(int argc, char **argv)
         fprintf(stderr, "invalid pool free returned status=0x%x\n", status);
         return 1;
     }
+    {
+        int status = start_driver("\\Driver\\DispatchDpc", 'D');
+
+        if (status) {
+            fprintf(stderr, "DPC semantic fixture status=0x%x\n", status);
+            return 1;
+        }
+        puts("DPC queue lifecycle passed");
+        if (getenv("WHISKY_DPC_ONLY")) {
+            struct whisky_ntmm_driver_stop stop = {
+                .driver_object = started_drivers[0],
+            };
+            long stop_result = gateway_call(
+                SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                (long)(uintptr_t)&stop);
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            if (stop_result || !stop.unload_called) {
+                fprintf(stderr,
+                        "DPC-only stop failed result=%ld unload_called=%u\n",
+                        stop_result, stop.unload_called);
+                return 1;
+            }
+            long unload_result = gateway_call(
+                SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                (long)(uintptr_t)&image_id);
+            if (unload_result) {
+                fprintf(stderr, "DPC-only image unload failed result=%ld\n",
+                        unload_result);
+                return 1;
+            }
+            if (ioctl(fd, WHISKY_NTMM_UNREGISTER))
+                fail("DPC-only unregister");
+            if (gateway_call(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH,
+                             PR_SYS_DISPATCH_OFF, 0))
+                fail("DPC-only disable SUD");
+            if (close(worker_fd))
+                fail("DPC-only close worker");
+            if (munmap(gateway, 4096))
+                fail("DPC-only unmap gateway");
+            if (close(fd))
+                fail("DPC-only close module");
+            free(data);
+            puts("DPC_ONLY PASS");
+            return 0;
+        }
+    }
     if (pthread_create(&thread, NULL, dispatcher_thread, NULL) != 0)
         fail("create owner thread");
     while (!atomic_load_explicit(&owner_ready, memory_order_acquire))
@@ -620,6 +673,54 @@ int main(int argc, char **argv)
         atomic_store_explicit(&owner_may_exit, 1, memory_order_release);
         pthread_join(thread, NULL);
         return 1;
+    }
+    if (getenv("WHISKY_OWNER_DPC_ONLY")) {
+        struct whisky_ntmm_driver_stop stop = {
+            .driver_object = owner_driver,
+        };
+        long stop_result = gateway_call(SYS_ioctl, fd,
+                                        WHISKY_NTMM_DRIVER_STOP,
+                                        (long)(uintptr_t)&stop);
+        atomic_store_explicit(&owner_may_exit, 1, memory_order_release);
+        if (pthread_join(thread, NULL))
+            fail("join owner DPC thread");
+        if (stop_result || !stop.unload_called) {
+            fprintf(stderr,
+                    "owner DPC stop failed result=%ld unload_called=%u\n",
+                    stop_result, stop.unload_called);
+            return 1;
+        }
+        struct whisky_ntmm_driver_stop direct_stop = {
+            .driver_object = started_drivers[0],
+        };
+        long direct_stop_result = gateway_call(
+            SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+            (long)(uintptr_t)&direct_stop);
+        if (direct_stop_result || !direct_stop.unload_called) {
+            fprintf(stderr,
+                    "direct DPC stop failed result=%ld unload_called=%u\n",
+                    direct_stop_result, direct_stop.unload_called);
+            return 1;
+        }
+        long unload_result = gateway_call(
+            SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+            (long)(uintptr_t)&image_id);
+        if (unload_result) {
+            fprintf(stderr, "owner DPC image unload failed result=%ld\n",
+                    unload_result);
+            return 1;
+        }
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (ioctl(fd, WHISKY_NTMM_UNREGISTER))
+            fail("owner DPC unregister");
+        if (gateway_call(SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH,
+                         PR_SYS_DISPATCH_OFF, 0))
+            fail("owner DPC disable SUD");
+        if (munmap(gateway, 4096) || close(fd))
+            fail("owner DPC close");
+        free(data);
+        puts("OWNER_DPC_ONLY PASS");
+        return 0;
     }
     if (munmap(worker_gateway, 4096) || close(worker_fd))
         fail("detach sibling gateway with a queued APC");

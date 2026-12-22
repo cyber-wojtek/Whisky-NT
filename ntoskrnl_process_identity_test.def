@@ -1,0 +1,24 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeGetCurrentThread
+    IoGetCurrentProcess
+    PsGetCurrentProcess
+    PsGetProcessId
+    PsIsSystemProcess
+    PsGetCurrentProcessId
+    PsGetCurrentThreadProcessId
+    PsGetCurrentThreadId
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ZwClose
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    IoCreateDevice
+    IoDeleteDevice
+    IoAllocateWorkItem
+    IoQueueWorkItem
+    IoFreeWorkItem
+    memset

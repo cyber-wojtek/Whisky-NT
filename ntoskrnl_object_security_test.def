@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoCreateDevice
+    IoDeleteDevice
+    ObSetSecurityObjectByPointer
+    ObGetObjectSecurity
+    ObReleaseObjectSecurity
+    SeConvertStringSecurityDescriptorToSecurityDescriptor
+    ExFreePool
+    ZwCreateDirectoryObject
+    ZwClose
+    ObReferenceObjectByHandle
+    ObDereferenceObject
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    memset

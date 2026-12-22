@@ -1,0 +1,5 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    SeConvertStringSidToSid
+    RtlLengthSid
+    ExFreePoolWithTag

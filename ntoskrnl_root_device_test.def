@@ -1,0 +1,24 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    memset
+    IoReportRootDevice
+    IoCreateDevice
+    PoSetPowerState
+    KeGetCurrentIrql
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IoDeleteDevice
+    IofCallDriver
+    IoRegisterDriverReinitialization
+    IoAllocateWorkItem
+    IoQueueWorkItem
+    IoFreeWorkItem
+    ZwOpenKey
+    ZwQueryValueKey
+    ZwSetValueKey
+    ZwClose
+    KeInitializeEvent
+    KeWaitForSingleObject
+    IoGetDevicePropertyData
+    KeBugCheckEx
+    DbgPrintEx

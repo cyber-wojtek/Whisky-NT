@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    IoFreeIrp
+    IofCallDriver
+    HalGetBusDataByOffset
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
+    ExFreePoolWithTag
+    RtlCmDecodeMemIoResource
+    IoCreateDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IoDeleteDevice
+    ExAllocatePoolWithTag
+    DbgPrintEx
+    IofCompleteRequest

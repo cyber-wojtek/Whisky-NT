@@ -13,7 +13,22 @@ EXPORTS
     KeInsertQueueApc
     KeRemoveQueueApc
     KeGetCurrentIrql
+    KeInitializeDpc
+    KeInsertQueueDpc
+    KeRemoveQueueDpc
+    KeInitializeTimer
+    KeInitializeTimerEx
+    KeSetTimer
+    KeSetTimerEx
+    KeCancelTimer
+    KeReadStateTimer
+    KeClearTimer
+    KeRegisterProcessorChangeCallback
+    KeDeregisterProcessorChangeCallback
+    KeGetProcessorIndexFromNumber
+    KeQueryMaximumGroupCount
     KeRaiseIrql
+    KfRaiseIrql
     KeLowerIrql
     KeQueryPerformanceCounter
     KeEnterCriticalRegion

@@ -48,16 +48,120 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 
 /* Linux kernel callers can enter with only eight-byte stack alignment. */
 .macro WHISKY_NT_CALL_FRAME size
+	pushq %rbx
+	pushq %r12
+	pushq %r13
+	pushq %r14
+	pushq %r15
 	pushq %rbp
 	movq %rsp, %rbp
 	andq $-16, %rsp
-	subq $\size, %rsp
+	subq $0xa0, %rsp
+	/* RAX carries the wrapper continuation until the common frame starts. */
+	movq %rax, 0x90(%rsp)
+	movq %r10, 0x98(%rsp)
+	movq %r11, 0x70(%rsp)
+	movq %rcx, 0x50(%rsp)
+	movq %rdx, 0x58(%rsp)
+	movq %r8, 0x60(%rsp)
+	movq %r9, 0x68(%rsp)
+	movq %rdi, 0x80(%rsp)
+	movq %rsi, 0x88(%rsp)
+	movq %rax, 0x78(%rsp)
+	movdqu %xmm0, 0x00(%rsp)
+	movdqu %xmm1, 0x10(%rsp)
+	movdqu %xmm2, 0x20(%rsp)
+	movdqu %xmm3, 0x30(%rsp)
+	leaq 0x40(%rsp), %rdi
+	call whisky_nt_native_fs_prepare
+	movq %rax, 0x48(%rsp)
+	movq 0x70(%rsp), %rdi
+	call whisky_nt_prepare_callback_target
+	movq %rax, 0x70(%rsp)
+	movq 0x40(%rsp), %r11
+	testq %r11, %r11
+	jz 991f
+	movl $0xc0000100, %ecx
+	movq %r11, %rax
+	movq %r11, %rdx
+	shrq $32, %rdx
+	wrmsr
+991:
+	/* The helper may return an image thunk.  Restore that callback target
+	 * after using r11 for the KPCR FSBASE transition. */
+	movq 0x70(%rsp), %r11
+	movq 0x50(%rsp), %rcx
+	movq 0x58(%rsp), %rdx
+	movq 0x60(%rsp), %r8
+	movq 0x68(%rsp), %r9
+	movq 0x80(%rsp), %rdi
+	movq 0x88(%rsp), %rsi
+	movq 0x78(%rsp), %rax
+	movdqu 0x00(%rsp), %xmm0
+	movdqu 0x10(%rsp), %xmm1
+	movdqu 0x20(%rsp), %xmm2
+	movdqu 0x30(%rsp), %xmm3
+	movq 0x70(%rsp), %r11
+	movq 0x98(%rsp), %r10
 .endm
 
 .macro WHISKY_NT_RETURN_FRAME
+	movq %rax, 0x78(%rsp)
+	movq %rdx, 0x58(%rsp)
+	movdqu %xmm0, 0x00(%rsp)
+	movdqu %xmm1, 0x10(%rsp)
+	cmpq $0, 0x40(%rsp)
+	je 992f
+	movl $0xc0000100, %ecx
+	movq 0x48(%rsp), %rax
+	movq %rax, %rdx
+	shrq $32, %rdx
+	wrmsr
+992:
+	movq 0x78(%rsp), %rax
+	movq 0x58(%rsp), %rdx
+	movdqu 0x00(%rsp), %xmm0
+	movdqu 0x10(%rsp), %xmm1
 	movq %rbp, %rsp
 	popq %rbp
+	popq %r15
+	popq %r14
+	popq %r13
+	popq %r12
+	popq %rbx
 	RET
+.endm
+
+/* Re-establish the current task's KPCR FS view at a PE thunk boundary.
+ * The caller saves all Microsoft-ABI volatile argument registers first. */
+SYM_FUNC_START(whisky_nt_fs_ensure)
+	ENDBR
+	pushq %r12
+	movq %rdi, %r12
+	call whisky_nt_native_fs_prepare
+	movq (%r12), %r11
+	testq %r11, %r11
+	jz 997f
+	movl $0xc0000100, %ecx
+	movq %r11, %rax
+	movq %r11, %rdx
+	shrq $32, %rdx
+	wrmsr
+	popq %r12
+	RET
+997:
+	ud2
+SYM_FUNC_END(whisky_nt_fs_ensure)
+STACK_FRAME_NON_STANDARD whisky_nt_fs_ensure
+
+/* Transfer to a validated Windows target without requiring an ENDBR64 at
+ * the unmodified PE entry point.  Leave the wrapper continuation as the
+ * target's return address, exactly as the historical push/ret sequence did. */
+.macro WHISKY_NT_TRANSFER
+	movq %rax, 0x90(%rsp)
+	pushq 0x90(%rsp)
+	.byte 0x3e
+	jmp *%r11
 .endm
 
 /* Enter a foreign Microsoft-ABI target without an IBT-checked indirect call. */
@@ -66,10 +170,7 @@ SYM_FUNC_START(whisky_call_nt_driver_entry)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_driver_entry)
@@ -80,10 +181,7 @@ SYM_FUNC_START(whisky_call_nt_system_thread_start)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_system_thread_start)
@@ -98,10 +196,7 @@ SYM_FUNC_START(whisky_call_nt_dpc)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_dpc)
@@ -114,10 +209,7 @@ SYM_FUNC_START(whisky_call_nt_lookaside_allocate)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_lookaside_allocate)
@@ -129,10 +221,7 @@ SYM_FUNC_START(whisky_call_nt_driver_reinitialization)
     movq %rsi, %rcx
     WHISKY_NT_CALL_FRAME 0x20
     leaq 1f(%rip), %rax
-    pushq %rax
-    pushq %r11
-    ANNOTATE_UNRET_SAFE
-    ret
+    WHISKY_NT_TRANSFER
 1:
     WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_driver_reinitialization)
@@ -147,10 +236,7 @@ SYM_FUNC_START(whisky_call_nt_apc_kernel)
 	WHISKY_NT_CALL_FRAME 0x30
 	movq %r10, 0x20(%rsp)
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_kernel)
@@ -163,10 +249,7 @@ SYM_FUNC_START(whisky_call_nt_apc_normal)
 	movq %rax, %r8
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_normal)
@@ -177,14 +260,32 @@ SYM_FUNC_START(whisky_call_nt_apc_rundown)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_rundown)
 STACK_FRAME_NON_STANDARD whisky_call_nt_apc_rundown
+
+/* Invoke an Executive Metrics provider callback using the Windows x64 ABI. */
+SYM_FUNC_START(whisky_call_nt_em_callback)
+	movq %rdi, %r11
+	movq %r9, %rax
+	movq %r8, %r9
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x40
+	movq 0x90(%rsp), %r10
+	movq %r10, 0x20(%rsp)
+	movq 56(%rbp), %r10
+	movq %r10, 0x28(%rsp)
+	movq 64(%rbp), %r10
+	movq %r10, 0x30(%rsp)
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_em_callback)
+STACK_FRAME_NON_STANDARD whisky_call_nt_em_callback
 
 SYM_FUNC_START(whisky_call_nt_completion)
 	movq %rdi, %r11
@@ -192,10 +293,7 @@ SYM_FUNC_START(whisky_call_nt_completion)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_completion)
@@ -207,10 +305,7 @@ SYM_FUNC_START(whisky_call_nt_notification)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_notification)
@@ -222,10 +317,7 @@ SYM_FUNC_START(whisky_call_nt_registry_callback)
 	movl %esi, %edx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_registry_callback)
@@ -238,10 +330,7 @@ SYM_FUNC_START(whisky_call_nt_run_once)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_run_once)
@@ -256,14 +345,104 @@ SYM_FUNC_START(whisky_call_nt_callback)
 	movq %r9, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_callback
+
+/* Invoke POWER_SETTING_CALLBACK with its four Windows arguments. */
+SYM_FUNC_START(whisky_call_nt_power_setting_callback)
+	movq %rdi, %r11
+	movq %r8, %r9
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_power_setting_callback)
+STACK_FRAME_NON_STANDARD whisky_call_nt_power_setting_callback
+
+/* Invoke the four-argument IO_PRIORITY_CALLBACK routine. */
+SYM_FUNC_START(whisky_call_nt_priority_callback)
+	movq %rdi, %r11
+	movq %r8, %r9
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_priority_callback)
+STACK_FRAME_NON_STANDARD whisky_call_nt_priority_callback
+
+/* Complete OB_SECURITY_METHOD argument vector. Use an ordinary CALL into
+ * the prepared ENDBR landing point so host CET tracking remains active. */
+SYM_FUNC_START(whisky_call_nt_security_method)
+	movq %rdi, %r11
+	movq %rsi, %r10
+	WHISKY_NT_CALL_FRAME 0x50
+	subq $0x50, %rsp
+	movq 0x00(%r10), %rcx
+	movq 0x08(%r10), %rdx
+	movq 0x10(%r10), %r8
+	movq 0x18(%r10), %r9
+	movq 0x20(%r10), %rax
+	movq %rax, 0x20(%rsp)
+	movq 0x28(%r10), %rax
+	movq %rax, 0x28(%rsp)
+	movq 0x30(%r10), %rax
+	movq %rax, 0x30(%rsp)
+	movq 0x38(%r10), %rax
+	movq %rax, 0x38(%rsp)
+	movq 0x40(%r10), %rax
+	movq %rax, 0x40(%rsp)
+	call *%r11
+	addq $0x50, %rsp
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_security_method)
+STACK_FRAME_NON_STANDARD whisky_call_nt_security_method
+
+/* Invoke a two-argument EX_TIMER callback as (Timer, Context). */
+SYM_FUNC_START(whisky_call_nt_timer)
+	movq %rdi, %r11
+	movq %rdx, %r10
+	movq %rsi, %rcx
+	movq %r10, %rdx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_timer)
+STACK_FRAME_NON_STANDARD whisky_call_nt_timer
+
+/* Invoke an Io work-item routine as (DeviceObject, Context). */
+SYM_FUNC_START(whisky_call_nt_work_item)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_work_item)
+STACK_FRAME_NON_STANDARD whisky_call_nt_work_item
+
+/* Invoke an Executive work-item routine as (Context). */
+SYM_FUNC_START(whisky_call_nt_ex_work_item)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_ex_work_item)
+STACK_FRAME_NON_STANDARD whisky_call_nt_ex_work_item
 
 /* Invoke a Windows BOOLEAN predicate with one context argument. */
 SYM_FUNC_START(whisky_call_nt_boolean_context)
@@ -271,14 +450,23 @@ SYM_FUNC_START(whisky_call_nt_boolean_context)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_boolean_context)
 STACK_FRAME_NON_STANDARD whisky_call_nt_boolean_context
+
+/* Invoke an RTL range predicate as (Context, Range). */
+SYM_FUNC_START(whisky_call_nt_range_boolean)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_range_boolean)
+STACK_FRAME_NON_STANDARD whisky_call_nt_range_boolean
 
 SYM_FUNC_START(whisky_call_nt_dispatch)
 	movq %rdi, %r11
@@ -287,10 +475,7 @@ SYM_FUNC_START(whisky_call_nt_dispatch)
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_dispatch)
@@ -302,10 +487,7 @@ SYM_FUNC_START(whisky_call_nt_cancel)
 	movq %rdx, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_cancel)
@@ -328,17 +510,29 @@ SYM_FUNC_START(whisky_call_nt_registry_query)
 	/* After the two RET-stack pushes the callback sees rsp+0x28 and
 	 * rsp+0x30 as its fifth and sixth Microsoft ABI arguments. */
 	movq %rsi, 0x20(%rsp)
-	movq 0x10(%rbp), %rax
+	movq 0x38(%rbp), %rax
 	movq %rax, 0x28(%rsp)
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_registry_query)
 STACK_FRAME_NON_STANDARD whisky_call_nt_registry_query
+
+SYM_FUNC_START(whisky_call_nt_extension)
+	movq %rdi, %r11
+	movq %rcx, %r10
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x30
+	movq %r9, 0x20(%rsp)
+	movq %r8, %r9
+	movq %r10, %r8
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_extension)
+STACK_FRAME_NON_STANDARD whisky_call_nt_extension
 
 /* Invoke Windows driver callbacks without a host-IBT checked indirect call. */
 SYM_FUNC_START(whisky_call_nt_avl_compare)
@@ -349,10 +543,7 @@ SYM_FUNC_START(whisky_call_nt_avl_compare)
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_avl_compare)
@@ -363,10 +554,7 @@ SYM_FUNC_START(whisky_call_nt_avl_allocate)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_avl_allocate)
@@ -377,11 +565,109 @@ SYM_FUNC_START(whisky_call_nt_avl_free)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	leaq 1f(%rip), %rax
-	pushq %rax
-	pushq %r11
-	ANNOTATE_UNRET_SAFE
-	ret
+	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_avl_free)
 STACK_FRAME_NON_STANDARD whisky_call_nt_avl_free
+
+/* HAL dispatch entries are invoked directly by native Windows code. */
+.macro WHISKY_HAL_HOST_ENTER stack_arg=0
+	pushq %r12
+	movq %fs:0x18, %r12
+	subq $0x30, %rsp
+	movq %rcx, 0x00(%rsp)
+	movq %rdx, 0x08(%rsp)
+	movq %r8, 0x10(%rsp)
+	movq %r9, 0x18(%rsp)
+	movl $0xc0000100, %ecx
+	movq %fs:0xb090, %rax
+	movq %rax, %rdx
+	shrq $32, %rdx
+	wrmsr
+	movq 0x00(%rsp), %rcx
+	movq 0x08(%rsp), %rdx
+	movq 0x10(%rsp), %r8
+	movq 0x18(%rsp), %r9
+.if \stack_arg
+	movq 0x60(%rsp), %rax
+	movq %rax, 0x20(%rsp)
+.endif
+.endm
+
+.macro WHISKY_HAL_HOST_RETURN
+	addq $0x30, %rsp
+	pushq %rax
+	movl $0xc0000100, %ecx
+	movq %r12, %rax
+	movq %r12, %rdx
+	shrq $32, %rdx
+	wrmsr
+	popq %rax
+	popq %r12
+	RET
+.endm
+
+SYM_FUNC_START(whisky_hal_init_pnp_driver)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalInitPnpDriver
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_init_pnp_driver)
+STACK_FRAME_NON_STANDARD whisky_hal_init_pnp_driver
+
+SYM_FUNC_START(whisky_hal_get_facs_mapping)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalGetFacsMapping
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_get_facs_mapping)
+STACK_FRAME_NON_STANDARD whisky_hal_get_facs_mapping
+
+SYM_FUNC_START(whisky_hal_enumerate_acpi_tables)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalEnumerateAcpiTables
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_enumerate_acpi_tables)
+STACK_FRAME_NON_STANDARD whisky_hal_enumerate_acpi_tables
+
+SYM_FUNC_START(whisky_hal_query_acpi_register)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalQueryAcpiRegister
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_query_acpi_register)
+STACK_FRAME_NON_STANDARD whisky_hal_query_acpi_register
+
+SYM_FUNC_START(whisky_hal_read_acpi_register)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER 1
+	call whisky_nt_HalReadAcpiRegister
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_read_acpi_register)
+STACK_FRAME_NON_STANDARD whisky_hal_read_acpi_register
+
+SYM_FUNC_START(whisky_hal_write_acpi_register)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER 1
+	call whisky_nt_HalWriteAcpiRegister
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_write_acpi_register)
+STACK_FRAME_NON_STANDARD whisky_hal_write_acpi_register
+
+SYM_FUNC_START(whisky_hal_query_system_information)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalQuerySystemInformation
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_query_system_information)
+STACK_FRAME_NON_STANDARD whisky_hal_query_system_information
+
+SYM_FUNC_START(whisky_hal_get_acpi_table)
+	ENDBR
+	WHISKY_HAL_HOST_ENTER
+	call whisky_nt_HalGetAcpiTable
+	WHISKY_HAL_HOST_RETURN
+SYM_FUNC_END(whisky_hal_get_acpi_table)
+STACK_FRAME_NON_STANDARD whisky_hal_get_acpi_table

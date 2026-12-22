@@ -1,9 +1,15 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
+    RtlCompareMemory
+    _vsnwprintf
     RtlInitializeBitMap
     RtlClearAllBits
     RtlSetBits
     RtlFindSetBits
+    RtlFindFirstRunClear
+    RtlFindNextForwardRunClear
+    RtlFindLastBackwardRunClear
+    RtlFindLongestRunClear
     RtlInitializeRangeList
     RtlAddRange
     RtlDeleteRange
@@ -20,11 +26,26 @@ EXPORTS
     RtlRunOnceBeginInitialize
     RtlRunOnceComplete
     RtlRunOnceExecuteOnce
+    RtlCreateHashTable
+    RtlCreateHashTableEx
+    RtlDeleteHashTable
+    RtlInsertEntryHashTable
+    RtlRemoveEntryHashTable
+    RtlLookupEntryHashTable
+    RtlGetNextEntryHashTable
+    RtlInitEnumerationHashTable
+    RtlEnumerateEntryHashTable
+    RtlEndEnumerationHashTable
+    RtlExpandHashTable
+    RtlContractHashTable
+    vDbgPrintEx
     ZwPowerInformation
     KeQueryActiveProcessorCount
     KeQueryActiveProcessorCountEx
     KeQueryMaximumProcessorCount
     KeQueryMaximumProcessorCountEx
+    KeQueryMaximumGroupCount
+    KeQueryGroupAffinity
     ExInitializeNPagedLookasideList
     ExDeleteNPagedLookasideList
     ExCreateCallback
@@ -40,3 +61,5 @@ EXPORTS
     ZwQuerySystemInformationEx
     NtQuerySystemInformationEx
     ZwQuerySystemInformation
+    NtQuerySystemInformation
+    KeGetCurrentThread

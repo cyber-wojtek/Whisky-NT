@@ -120,6 +120,7 @@ SYM_FUNC_START(whisky_seh_RtlVirtualUnwind)
 	movq %r12, %rdx
 	subq $0x20, %rsp
 	call whisky_seh_raise_status_context
+	call whisky_nt_seh_exception_resume
 	movq %r12, %rcx
 	xorl %edx, %edx
 	xorl %r8d, %r8d
@@ -152,6 +153,17 @@ SYM_FUNC_START(whisky_seh_RtlUnwindEx)
 	movabsq $0x5753485953454831, %rax
 	cmpq %rax, %r13
 	je 2f
+	testq %r12, %r12
+	jz 4f
+	/* A supplied ContextRecord is the unwind starting state. */
+	movq 0x60(%rbp), %rax
+	andq $-16, %rsp
+	subq $0x30, %rsp
+	movq %r12, 0x20(%rsp)
+	movq %rax, 0x28(%rsp)
+	call whisky_seh_RtlUnwindExImpl
+	ud2
+4:
 	testq %r12, %r12
 	jnz 1f
 	leaq -0x538(%rbp), %r12
@@ -204,7 +216,7 @@ SYM_FUNC_START(whisky_seh_RtlUnwindEx)
 	movq %r12, 0x20(%rsp)
 	movq 0x60(%rbp), %rax
 	movq %rax, 0x28(%rsp)
-	call whisky_seh_RtlUnwindExImpl
+	call whisky_seh_RtlUnwindExCapturedImpl
 	ud2
 2:
 	andq $-16, %rsp

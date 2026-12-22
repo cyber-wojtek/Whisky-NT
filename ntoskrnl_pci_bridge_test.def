@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    memset
+    IoGetDeviceObjectPointer
+    IoCreateSymbolicLink
+    IoDeleteSymbolicLink
+    IoAllocateIrp
+    IoFreeIrp
+    IofCallDriver
+    ExFreePoolWithTag
+    ObfReferenceObject
+    ObfDereferenceObject
+    HalGetBusDataByOffset
+    IoInvalidateDeviceRelations
+    KeInitializeEvent
+    KeWaitForSingleObject
+    DbgPrintEx

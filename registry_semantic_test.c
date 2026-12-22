@@ -64,6 +64,11 @@ __declspec(dllimport) void RtlFreeUnicodeString(struct unicode_string *string);
 __declspec(dllimport) NTSTATUS ZwOpenKey(void **handle, ULONG access,
                                        struct object_attributes *attributes);
 __declspec(dllimport) NTSTATUS ZwClose(void *handle);
+__declspec(dllimport) NTSTATUS ZwCreateKey(
+    void **handle, ULONG access, struct object_attributes *attributes,
+    ULONG title_index, struct unicode_string *class_name,
+    ULONG create_options, ULONG *disposition);
+__declspec(dllimport) NTSTATUS ZwDeleteKey(void *handle);
 __declspec(dllimport) NTSTATUS ZwQueryValueKey(
     void *handle, struct unicode_string *name, ULONG information_class,
     void *buffer, ULONG length, ULONG *required);
@@ -98,8 +103,12 @@ __declspec(dllimport) void *IoFileObjectType;
 #define OBJ_CASE_INSENSITIVE 0x00000040UL
 #define OBJ_INHERIT 0x00000002UL
 #define OBJ_KERNEL_HANDLE 0x00000200UL
+#define OBJ_OPENIF 0x00000080UL
 #define KEY_QUERY_VALUE 1UL
 #define KEY_SET_VALUE 2UL
+#define KEY_CREATE_SUB_KEY 4UL
+#define DELETE_ACCESS 0x00010000UL
+#define REG_OPTION_VOLATILE 1UL
 #define RTL_REGISTRY_HANDLE 0x40000000UL
 #define KERNEL_HANDLE_MASK 0xffffffff80000000ULL
 #define RTL_QUERY_REGISTRY_SUBKEY 0x00000001UL
@@ -147,6 +156,8 @@ static unsigned long callback_count;
 static unsigned long novalue_count;
 static unsigned long multi_count;
 static unsigned long registry_callback_calls;
+static unsigned long registry_key_delete_pre_calls;
+static unsigned long registry_key_delete_post_calls;
 static unsigned long long registry_callback_cookies[3];
 static unsigned short registry_callback_altitude_a[] = {'1', 0};
 static unsigned short registry_callback_altitude_b[] = {'2', 0};
@@ -208,10 +219,51 @@ static NTSTATUS reject_enumerated_value(unsigned short *name, ULONG type,
     return STATUS_INVALID_PARAMETER;
 }
 
+static NTSTATUS registry_key_delete_notification(ULONG notify_class,
+                                                 void *argument)
+{
+    struct delete_key_information {
+        void *object;
+        void *call_context;
+        void *object_context;
+        void *reserved;
+    };
+    struct post_operation_information {
+        void *object;
+        NTSTATUS status;
+        void *pre_information;
+        NTSTATUS return_status;
+        void *call_context;
+        void *object_context;
+        void *reserved;
+    };
+
+    if (notify_class == 0) {
+        struct delete_key_information *information = argument;
+
+        if (!information || !information->object)
+            return STATUS_INVALID_PARAMETER;
+        ++registry_key_delete_pre_calls;
+        return STATUS_SUCCESS;
+    }
+    if (notify_class == 15) {
+        struct post_operation_information *information = argument;
+
+        if (!information || !information->object ||
+            !information->pre_information || information->status ||
+            information->return_status)
+            return STATUS_INVALID_PARAMETER;
+        ++registry_key_delete_post_calls;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
 static NTSTATUS registry_observe_callback(void *context, ULONG notify_class,
                                           void *argument)
 {
-    (void)argument;
+    if (notify_class == 0 || notify_class == 15)
+        return registry_key_delete_notification(notify_class, argument);
     if (((unsigned long long)context != 1 &&
          (unsigned long long)context != 3) ||
         (notify_class != 1 && notify_class != 2 &&
@@ -240,6 +292,11 @@ static NTSTATUS registry_veto_callback(void *context, ULONG notify_class,
     } *delete_information = argument;
     int veto = 0;
 
+    if (notify_class == 0 || notify_class == 15) {
+        if ((unsigned long long)context != 2)
+            return STATUS_INVALID_PARAMETER;
+        return registry_key_delete_notification(notify_class, argument);
+    }
     if ((unsigned long long)context != 2 ||
         (notify_class != 1 && notify_class != 2 &&
          notify_class != 16 && notify_class != 17))
@@ -401,12 +458,17 @@ static NTSTATUS check_key_handles(void)
 {
     static unsigned short relative_child[] = L"cHiLd";
     static unsigned short absent[] = L"MissingChild";
+    static unsigned short volatile_child[] = L"VolatileCreateOption";
     struct unicode_string absolute_name = {
         sizeof(key_path) - sizeof(USHORT), sizeof(key_path), 0, key_path
     };
     struct unicode_string child_name = {
         sizeof(relative_child) - sizeof(USHORT), sizeof(relative_child), 0,
         relative_child
+    };
+    struct unicode_string volatile_name = {
+        sizeof(volatile_child) - sizeof(USHORT), sizeof(volatile_child), 0,
+        volatile_child
     };
     struct object_attributes attributes = {
         sizeof(attributes), NULL, &absolute_name,
@@ -417,13 +479,23 @@ static NTSTATUS check_key_handles(void)
     void *tagged_child = NULL;
     void *child_handle = NULL;
     void *unused_handle = NULL;
+    void *existing_key_handle = NULL;
+    void *create_parent_handle = NULL;
+    void *volatile_key_handle = NULL;
+    struct object_attributes volatile_attributes = {
+        sizeof(volatile_attributes), NULL, &volatile_name,
+        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL
+    };
     struct query_table table[2] = {};
     struct unicode_string value_name = {
         sizeof(dword_name) - sizeof(USHORT), sizeof(dword_name), 0, dword_name
     };
     ULONG value_information[4] = {};
+    UCHAR full_value_information[40] = {};
     ULONG required = 0;
+    ULONG disposition = 0;
     ULONG result = 0;
+    NTSTATUS delete_status;
     unsigned long long handle_info[1] = {};
     void *referenced = NULL;
     void *key_type = NULL;
@@ -433,6 +505,103 @@ static NTSTATUS check_key_handles(void)
         ((unsigned long long)kernel_handle & KERNEL_HANDLE_MASK) !=
             KERNEL_HANDLE_MASK)
         goto done;
+    status = (NTSTATUS)0xc0010043L;
+    if (ZwCreateKey(&existing_key_handle, KEY_QUERY_VALUE, &attributes, 0,
+                    NULL, 0, &disposition) != (NTSTATUS)0x40000000L ||
+        !existing_key_handle || disposition != 2)
+        goto done;
+    if (ZwClose(existing_key_handle))
+        goto done;
+    existing_key_handle = NULL;
+    status = (NTSTATUS)0xc0010044L;
+    if (ZwCreateKey(&existing_key_handle, KEY_QUERY_VALUE, &attributes, 0,
+                    NULL, 0, NULL) != (NTSTATUS)0x40000000L ||
+        !existing_key_handle)
+        goto done;
+    if (ZwClose(existing_key_handle))
+        goto done;
+    existing_key_handle = NULL;
+    status = (NTSTATUS)0xc0010045L;
+    if (ZwOpenKey(&create_parent_handle, KEY_CREATE_SUB_KEY, &attributes))
+        goto done;
+    volatile_attributes.root_directory = create_parent_handle;
+
+    /* A prior invocation may have left this fixture-owned volatile key in
+     * the live hive. Retire that exact child before checking first-create
+     * disposition, then verify deletion and recreation below. */
+    if (ZwCreateKey(&volatile_key_handle,
+                    KEY_QUERY_VALUE | DELETE_ACCESS,
+                    &volatile_attributes, 0, NULL, REG_OPTION_VOLATILE,
+                    &disposition) < 0 || !volatile_key_handle)
+        goto done;
+    delete_status = ZwDeleteKey(volatile_key_handle);
+    if (delete_status) {
+        status = (NTSTATUS)(0xc0020000UL |
+                            ((ULONG)delete_status & 0x0000ffffUL));
+        goto done;
+    }
+    if (ZwClose(volatile_key_handle))
+        goto done;
+    volatile_key_handle = NULL;
+
+    disposition = 0;
+    if (ZwCreateKey(&volatile_key_handle,
+                    KEY_QUERY_VALUE | DELETE_ACCESS,
+                    &volatile_attributes, 0, NULL, REG_OPTION_VOLATILE,
+                    &disposition) || !volatile_key_handle || disposition != 1)
+        goto done;
+    disposition = 0;
+    if (ZwCreateKey(&existing_key_handle, KEY_QUERY_VALUE,
+                    &volatile_attributes, 0, NULL, 0, &disposition) !=
+            (NTSTATUS)0x40000000L ||
+        !existing_key_handle || disposition != 2)
+        goto done;
+    if (ZwClose(existing_key_handle))
+        goto done;
+    existing_key_handle = NULL;
+    if (ZwCreateKey(&volatile_key_handle, KEY_QUERY_VALUE,
+                    &volatile_attributes, 0, NULL, 0x80, NULL) !=
+        STATUS_INVALID_PARAMETER)
+        goto done;
+    delete_status = ZwDeleteKey(volatile_key_handle);
+    if (delete_status) {
+        status = (NTSTATUS)(0xc0020000UL |
+                            ((ULONG)delete_status & 0x0000ffffUL));
+        goto done;
+    }
+    if (ZwClose(volatile_key_handle))
+        goto done;
+    volatile_key_handle = NULL;
+    if (ZwCreateKey(&volatile_key_handle,
+                    KEY_QUERY_VALUE | DELETE_ACCESS,
+                    &volatile_attributes, 0, NULL, REG_OPTION_VOLATILE,
+                    &disposition) || !volatile_key_handle || disposition != 1)
+        goto done;
+    delete_status = ZwDeleteKey(volatile_key_handle);
+    if (delete_status) {
+        status = (NTSTATUS)(0xc0020000UL |
+                            ((ULONG)delete_status & 0x0000ffffUL));
+        goto done;
+    }
+    if (ZwClose(volatile_key_handle))
+        goto done;
+    volatile_key_handle = NULL;
+    if (registry_key_delete_pre_calls != 9 ||
+        registry_key_delete_post_calls != 9)
+        goto done;
+    if (ZwClose(create_parent_handle))
+        goto done;
+    create_parent_handle = NULL;
+    attributes.attributes |= OBJ_OPENIF;
+    disposition = 0;
+    if (ZwCreateKey(&existing_key_handle, KEY_QUERY_VALUE, &attributes, 0,
+                    NULL, 0, &disposition) != (NTSTATUS)0x40000000L ||
+        !existing_key_handle || disposition != 2)
+        goto done;
+    if (ZwClose(existing_key_handle))
+        goto done;
+    existing_key_handle = NULL;
+    attributes.attributes &= ~OBJ_OPENIF;
     attributes.attributes = OBJ_CASE_INSENSITIVE | OBJ_INHERIT;
     status = (NTSTATUS)0xc0010031L;
     if (ZwOpenKey(&process_handle, KEY_QUERY_VALUE, &attributes) ||
@@ -505,6 +674,25 @@ static NTSTATUS check_key_handles(void)
         value_information[1] != 4 || value_information[2] != sizeof(ULONG) ||
         value_information[3] != 0x2468ace0UL)
         goto done;
+    if (ZwQueryValueKey(kernel_handle, &value_name, 3,
+                        full_value_information, sizeof(full_value_information),
+                        &required) ||
+        required != 36 || *(ULONG *)&full_value_information[0] != 0 ||
+        *(ULONG *)&full_value_information[4] != 4 ||
+        *(ULONG *)&full_value_information[8] != 32 ||
+        *(ULONG *)&full_value_information[12] != sizeof(ULONG) ||
+        *(ULONG *)&full_value_information[16] !=
+            sizeof(dword_name) - sizeof(USHORT) ||
+        *(USHORT *)&full_value_information[20] != 'D' ||
+        *(ULONG *)&full_value_information[32] != 0x2468ace0UL)
+        goto done;
+    memset(full_value_information, 0, sizeof(full_value_information));
+    if (ZwQueryValueKey(kernel_handle, &value_name, 3,
+                        full_value_information, 34, &required) !=
+            (NTSTATUS)0x80000005L ||
+        required != 36 || *(ULONG *)&full_value_information[8] != 32 ||
+        *(USHORT *)&full_value_information[32] != 0xace0)
+        goto done;
     result = 0;
     if (RtlQueryRegistryValuesEx(RTL_REGISTRY_HANDLE, process_handle,
                                  table, NULL) || result != 0x2468ace0UL)
@@ -519,6 +707,14 @@ static NTSTATUS check_key_handles(void)
         goto done;
     status = STATUS_SUCCESS;
 done:
+    if (volatile_key_handle)
+        ZwDeleteKey(volatile_key_handle);
+    if (existing_key_handle)
+        ZwClose(existing_key_handle);
+    if (volatile_key_handle)
+        ZwClose(volatile_key_handle);
+    if (create_parent_handle)
+        ZwClose(create_parent_handle);
     if (referenced)
         ObfDereferenceObjectWithTag(referenced, 0x7465534b);
     if (unused_handle)
@@ -644,8 +840,8 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         ZwClose(callback_key);
         return (NTSTATUS)(0xc1000000UL | ((ULONG)status & 0x00ffffffUL));
     }
-    if (registry_callback_calls != 16 ||
-        registry_callback_order != 1212123123123123ULL) {
+    if (registry_callback_calls != 18 ||
+        registry_callback_order != 323323321123321123ULL) {
         ZwClose(callback_key);
         return (NTSTATUS)0xc0010241L + registry_callback_calls;
     }

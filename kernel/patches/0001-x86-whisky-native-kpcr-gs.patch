@@ -1,0 +1,154 @@
+--- a/arch/x86/entry/entry_64.S
++++ b/arch/x86/entry/entry_64.S
+@@ -914,6 +914,27 @@
+ 	/* EBX = 1 -> kernel GSBASE active, no restore required */
+ 	movl	$1, %ebx
+ 
++	/* Whisky native callbacks use a KPCR GSBASE while executing at CPL0.
++	 * Detect its self pointer before applying Linux's negative-base rule.
++	 */
++	movl	$MSR_GS_BASE, %ecx
++	rdmsr
++	shlq	$32, %rdx
++	orq	%rdx, %rax
++	testq	%rax, %rax
++	jz	.Lparanoid_entry_checkgs_linux
++	cmpq	%rax, 0x18(%rax)
++	jne	.Lparanoid_entry_checkgs_linux
++	movq	%rax, %r12
++	movl	$0x5748534b, %r13d
++	GET_PERCPU_BASE %rax
++	movq	%rax, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++	jmp	.Lparanoid_gsbase_done
++
++.Lparanoid_entry_checkgs_linux:
+ 	/*
+ 	 * The kernel-enforced convention is a negative GSBASE indicates
+ 	 * a kernel value. No SWAPGS needed on entry and exit.
+@@ -983,6 +1004,16 @@
+ 	 */
+ 	PARANOID_RESTORE_CR3 scratch_reg=%rax save_reg=%r14
+ 
++	cmpl	$0x5748534b, %r13d
++	jne	.Lparanoid_exit_regular_gs
++	movq	%r12, %rax
++	movq	%r12, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++	jmp	restore_regs_and_return_to_kernel
++
++.Lparanoid_exit_regular_gs:
+ 	/* Handle the three GSBASE cases */
+ 	ALTERNATIVE "jmp .Lparanoid_exit_checkgs", "", X86_FEATURE_FSGSBASE
+ 
+@@ -1044,8 +1075,37 @@
+ 
+ 	VALIDATE_UNRET_END
+ 
++	/* GS_BASE can be a KPCR during a native callback.  Ensure kernel page
++	 * tables are active before inspecting the GS self pointer.
++	 */
++	xorl	%r13d, %r13d
++	SAVE_AND_SWITCH_TO_KERNEL_CR3 scratch_reg=%rax save_reg=%r14
++
+ 	HANDLE_INTR_SAFERET 8(%rsp)
+ 
++	/* Native callbacks expose a real KPCR through GS.  Switch to Linux's
++	 * per-CPU base before entering C, and retain the interrupted KPCR in
++	 * callee-saved registers until error_return restores it.
++	 */
++	movl	$MSR_GS_BASE, %ecx
++	rdmsr
++	shlq	$32, %rdx
++	orq	%rdx, %rax
++	testq	%rax, %rax
++	jz	.Lerror_entry_linux_gs
++	cmpq	%rax, 0x18(%rax)
++	jne	.Lerror_entry_linux_gs
++	movq	%rax, %r12
++	movl	$0x5748534b, %r13d
++	GET_PERCPU_BASE %rax
++	movq	%rax, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++	jmp	.Lerror_entry_done_lfence
++
++.Lerror_entry_linux_gs:
++
+ 	cmpq	$.Lgs_change, RIP+8(%rsp)
+ 	jne	.Lerror_entry_done_lfence
+ 
+@@ -1095,6 +1155,15 @@
+ SYM_CODE_START_LOCAL(error_return)
+ 	UNWIND_HINT_REGS
+ 	DEBUG_ENTRY_ASSERT_IRQS_OFF
++	PARANOID_RESTORE_CR3 scratch_reg=%rax save_reg=%r14
++	cmpl	$0x5748534b, %r13d
++	jne	.Lerror_return_regular_gs
++	movq	%r12, %rax
++	movq	%r12, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++	.Lerror_return_regular_gs:
+ 	testb	$3, CS(%rsp)
+ 	jz	restore_regs_and_return_to_kernel
+ 	jmp	swapgs_restore_regs_and_return_to_usermode
+@@ -1416,6 +1485,17 @@
+ 
+ 	PARANOID_RESTORE_CR3 scratch_reg=%r15 save_reg=%r14
+ 
++	cmpl	$0x5748534b, %r13d
++	jne	.Lnmi_restore_linux_gs
++	movq	%r12, %rax
++	movq	%r12, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++	jmp	nmi_restore
++
++.Lnmi_restore_linux_gs:
++
+ 	/*
+ 	 * The above invocation of paranoid_entry stored the GSBASE
+ 	 * related information in R/EBX depending on the availability
+--- a/arch/x86/entry/entry_64_fred.S
++++ b/arch/x86/entry/entry_64_fred.S
+@@ -53,7 +53,32 @@
+ 	.org asm_fred_entrypoint_user + 256, 0xcc
+ SYM_CODE_START_NOALIGN(asm_fred_entrypoint_kernel)
+ 	FRED_ENTER
++	xorl	%r13d, %r13d
++	movl	$MSR_GS_BASE, %ecx
++	rdmsr
++	shlq	$32, %rdx
++	orq	%rdx, %rax
++	testq	%rax, %rax
++	jz	.Lfred_kernel_entry_linux_gs
++	cmpq	%rax, 0x18(%rax)
++	jne	.Lfred_kernel_entry_linux_gs
++	movq	%rax, %r12
++	movl	$0x5748534b, %r13d
++	GET_PERCPU_BASE %rax
++	movq	%rax, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++.Lfred_kernel_entry_linux_gs:
+ 	call	fred_entry_from_kernel
++	cmpl	$0x5748534b, %r13d
++	jne	.Lfred_kernel_return_linux_gs
++	movq	%r12, %rax
++	movq	%r12, %rdx
++	shrq	$32, %rdx
++	movl	$MSR_GS_BASE, %ecx
++	wrmsr
++.Lfred_kernel_return_linux_gs:
+ 	FRED_EXIT
+ 	ERETS
+ SYM_CODE_END(asm_fred_entrypoint_kernel)

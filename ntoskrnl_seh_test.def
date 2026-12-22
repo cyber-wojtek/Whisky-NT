@@ -2,8 +2,14 @@ LIBRARY ntoskrnl.exe
 EXPORTS
     __C_specific_handler
     KeInitializeEvent
+    KeInitializeDpc
+    KeInitializeTimer
+    KeSetTimerEx
+    KeCancelTimer
     KeSetEvent
     KeWaitForSingleObject
+    KeGetCurrentProcessorNumberEx
+    KeGetCurrentProcessorNumber
     RtlAddFunctionTable
     RtlDeleteFunctionTable
     RtlVirtualUnwind

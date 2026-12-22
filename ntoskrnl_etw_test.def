@@ -3,3 +3,5 @@ EXPORTS
     EtwRegister
     EtwSetInformation
     EtwUnregister
+    EtwEventEnabled
+    EtwWrite

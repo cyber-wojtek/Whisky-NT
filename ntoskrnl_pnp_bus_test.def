@@ -1,0 +1,22 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    memset
+    IoOpenDeviceRegistryKey
+    ZwQueryValueKey
+    ZwSetValueKey
+    ZwClose
+    IoReportDetectedDevice
+    IoCreateDevice
+    IoDeleteDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IoInvalidateDeviceRelations
+    ExAllocatePoolWithTag
+    ObfReferenceObject
+    ObfDereferenceObject
+    IofCompleteRequest
+    KeInitializeEvent
+    KeWaitForSingleObject
+    PoDirectedDripsSetDeviceFlags
+    PoDirectedDripsClearDeviceFlags
+    ZwPowerInformation

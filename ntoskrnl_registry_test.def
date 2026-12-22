@@ -3,7 +3,16 @@ EXPORTS
     RtlQueryRegistryValuesEx
     RtlCheckRegistryKey
     RtlFreeUnicodeString
+    RtlCopyUnicodeString
+    RtlUnicodeStringToAnsiString
+    RtlInitAnsiString
+    RtlxAnsiStringToUnicodeSize
+    RtlAnsiStringToUnicodeSize
+    RtlAnsiCharToUnicodeChar
+    RtlCompareUnicodeString
     ZwOpenKey
+    ZwCreateKey
+    ZwDeleteKey
     ZwClose
     ZwQueryValueKey
     ZwSetValueKey

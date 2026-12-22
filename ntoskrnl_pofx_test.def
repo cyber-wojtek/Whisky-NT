@@ -1,0 +1,19 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoReportDetectedDevice
+    IoDeleteDevice
+    PoFxRegisterDevice
+    PoFxUnregisterDevice
+    PoFxStartDevicePowerManagement
+    PoFxActivateComponent
+    PoFxIdleComponent
+    PoFxCompleteIdleCondition
+    PoFxCompleteIdleState
+    PoFxCompleteDevicePowerNotRequired
+    PoFxReportDevicePoweredOn
+    PoFxSetComponentResidency
+    PoFxSetComponentLatency
+    PoFxSetDeviceIdleTimeout
+    KeInitializeEvent
+    KeWaitForSingleObject
+    memset

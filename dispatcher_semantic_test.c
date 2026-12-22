@@ -5,6 +5,9 @@ typedef unsigned long ULONG;
 typedef long LONG;
 typedef long NTSTATUS;
 
+#define NULL ((void *)0)
+#define STATUS_SUCCESS ((NTSTATUS)0)
+
 struct unicode_string {
     USHORT length;
     USHORT maximum_length;
@@ -35,7 +38,34 @@ __declspec(dllimport) UCHAR KeInsertQueueApc(void *apc, void *arg1,
                                               void *arg2, LONG increment);
 __declspec(dllimport) UCHAR KeRemoveQueueApc(void *apc);
 __declspec(dllimport) UCHAR KeGetCurrentIrql(void);
+__declspec(dllimport) void KeInitializeTimer(void *timer);
+__declspec(dllimport) void KeInitializeTimerEx(void *timer, ULONG type);
+__declspec(dllimport) UCHAR KeSetTimer(void *timer, long long due_time,
+                                        void *dpc);
+__declspec(dllimport) UCHAR KeSetTimerEx(void *timer,
+                                           long long due_time,
+                                           LONG period, void *dpc);
+__declspec(dllimport) UCHAR KeCancelTimer(void *timer);
+__declspec(dllimport) LONG KeReadStateTimer(void *timer);
+__declspec(dllimport) UCHAR KeClearTimer(void *timer);
+__declspec(dllimport) void *KeRegisterProcessorChangeCallback(
+    void *routine, void *context, ULONG flags);
+__declspec(dllimport) void KeDeregisterProcessorChangeCallback(void *handle);
+__declspec(dllimport) USHORT KeQueryMaximumGroupCount(void);
+struct processor_number {
+    USHORT group;
+    UCHAR number;
+    UCHAR reserved;
+};
+__declspec(dllimport) ULONG KeGetProcessorIndexFromNumber(
+    const struct processor_number *processor_number);
+__declspec(dllimport) void KeInitializeDpc(void *dpc, void *routine,
+                                            void *context);
+__declspec(dllimport) UCHAR KeInsertQueueDpc(void *dpc, void *argument1,
+                                              void *argument2);
+__declspec(dllimport) UCHAR KeRemoveQueueDpc(void *dpc);
 __declspec(dllimport) void KeRaiseIrql(UCHAR irql, UCHAR *previous);
+__declspec(dllimport) UCHAR KfRaiseIrql(UCHAR irql);
 __declspec(dllimport) void KeLowerIrql(UCHAR irql);
 __declspec(dllimport) void KeEnterCriticalRegion(void);
 __declspec(dllimport) void KeLeaveCriticalRegion(void);
@@ -94,6 +124,141 @@ __declspec(dllimport) NTSTATUS IoCallDriver(void *device, void *irp);
 
 static unsigned char mutant[0x38] __attribute__((aligned(16)));
 static unsigned char notification_event[0x38] __attribute__((aligned(16)));
+static unsigned char dpc_event[0x38] __attribute__((aligned(16)));
+static unsigned char semantic_dpc[0x40] __attribute__((aligned(16)));
+static unsigned char removed_dpc[0x40] __attribute__((aligned(16)));
+static volatile ULONG semantic_dpc_calls;
+static volatile ULONG semantic_dpc_error;
+static volatile ULONG semantic_dpc_unload_calls;
+static ULONG semantic_dpc_context = 0x6d2b91a5;
+static unsigned char legacy_timer[0x40] __attribute__((aligned(16)));
+struct processor_change_record {
+    ULONG state;
+    ULONG nt_number;
+    ULONG reserved;
+    USHORT group;
+    UCHAR number;
+    UCHAR reserved2;
+};
+static ULONG processor_change_calls;
+static ULONG processor_change_error;
+struct processor_change_test_context {
+    ULONG last_number;
+};
+
+static LONG ProcessorChangeCallback(void *context,
+                                    struct processor_change_record *change,
+                                    LONG *callback_status)
+{
+    struct processor_change_test_context *test_context = context;
+
+    if (!change || !callback_status || change->state > 1 ||
+        change->nt_number != (ULONG)change->group * 64 + change->number ||
+        change->state != (processor_change_calls & 1) ||
+        (change->state == 0 && processor_change_calls &&
+         change->nt_number <= test_context->last_number) ||
+        (change->state == 1 &&
+         change->nt_number != test_context->last_number))
+        processor_change_error = 1;
+    if (change && change->state == 0)
+        test_context->last_number = change->nt_number;
+    *callback_status = 0;
+    ++processor_change_calls;
+    return 0;
+}
+
+static NTSTATUS test_processor_change_callback(void)
+{
+    struct processor_change_test_context context;
+    struct processor_number processor_number;
+    void *registration;
+
+    if (!KeQueryMaximumGroupCount())
+        return (NTSTATUS)0xc001020fL;
+    processor_number.group = 0;
+    processor_number.number = 1;
+    processor_number.reserved = 0;
+    if (KeGetProcessorIndexFromNumber(&processor_number) != 1)
+        return (NTSTATUS)0xc001020eL;
+    processor_number.group = 0xffff;
+    if (KeGetProcessorIndexFromNumber(&processor_number) != 0xffffffffUL)
+        return (NTSTATUS)0xc001020dL;
+    context.last_number = 0;
+    processor_change_calls = 0;
+    processor_change_error = 0;
+    registration = KeRegisterProcessorChangeCallback(
+        ProcessorChangeCallback, &context, 1);
+    if (!registration || processor_change_error ||
+        processor_change_calls < 2 || (processor_change_calls & 1))
+        return (NTSTATUS)0xc0010210L;
+    KeDeregisterProcessorChangeCallback(registration);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS test_legacy_timer_lifecycle(void)
+{
+    const long long short_due = -1000000;
+    const long long timeout = -20000000;
+
+    for (unsigned int index = 0; index < sizeof(legacy_timer); ++index)
+        legacy_timer[index] = 0;
+    KeInitializeTimer(legacy_timer);
+    if (*(ULONG *)legacy_timer != 8 ||
+        KeReadStateTimer(legacy_timer) != 0 ||
+        KeCancelTimer(legacy_timer))
+        return (NTSTATUS)0xc0010200L;
+    if (KeSetTimer(legacy_timer, short_due, 0))
+        return (NTSTATUS)0xc0010201L;
+    if (!(*(unsigned char *)legacy_timer & 0x80))
+        return (NTSTATUS)0xc0010204L;
+    if (KeWaitForSingleObject(legacy_timer, 0x22, 0, 0, &timeout))
+        return (NTSTATUS)0xc0010205L;
+    if (KeReadStateTimer(legacy_timer) != 1)
+        return (NTSTATUS)0xc0010206L;
+    if (KeCancelTimer(legacy_timer))
+        return (NTSTATUS)0xc0010207L;
+    if (!KeClearTimer(legacy_timer) || KeReadStateTimer(legacy_timer))
+        return (NTSTATUS)0xc0010208L;
+
+    KeInitializeTimerEx(legacy_timer, 1);
+    if (*(ULONG *)legacy_timer != 9)
+        return (NTSTATUS)0xc0010202L;
+    if (KeSetTimerEx(legacy_timer, short_due, 10, 0))
+        return (NTSTATUS)0xc0010209L;
+    if (KeWaitForSingleObject(legacy_timer, 0x22, 0, 0, &timeout))
+        return (NTSTATUS)0xc001020aL;
+    if (KeReadStateTimer(legacy_timer) != 0)
+        return (NTSTATUS)0xc001020bL;
+    if (KeWaitForSingleObject(legacy_timer, 0x22, 0, 0, &timeout))
+        return (NTSTATUS)0xc001020cL;
+    if (KeReadStateTimer(legacy_timer) != 0)
+        return (NTSTATUS)0xc001020dL;
+    if (!KeCancelTimer(legacy_timer))
+        return (NTSTATUS)0xc001020eL;
+
+    KeInitializeTimer(legacy_timer);
+    if (KeSetTimer(legacy_timer, timeout, 0) != 0 ||
+        KeCancelTimer(legacy_timer) != 1 ||
+        (*(unsigned char *)legacy_timer & 0x80))
+        return (NTSTATUS)0xc0010203L;
+    return STATUS_SUCCESS;
+}
+
+static void SemanticDpcUnload(void *driver)
+{
+    (void)driver;
+    ++semantic_dpc_unload_calls;
+}
+
+static void RemovedDpc(void *dpc, void *context, void *argument1,
+                       void *argument2)
+{
+    (void)dpc;
+    (void)context;
+    (void)argument1;
+    (void)argument2;
+    semantic_dpc_error = 5;
+}
 static unsigned char alert_event[0x38] __attribute__((aligned(16)));
 static unsigned char apc_event[0x38] __attribute__((aligned(16)));
 static unsigned char kernel_apc[0x58] __attribute__((aligned(16)));
@@ -112,6 +277,8 @@ static unsigned long long wait_apc_finished_at;
 static ULONG entry_count;
 static volatile ULONG apc_kernel_called;
 static volatile ULONG apc_normal_called;
+static volatile ULONG special_apc_invoked;
+static volatile ULONG special_apc_error;
 static volatile ULONG apc_arguments_valid;
 static volatile ULONG apc_rundown_called;
 static void *apc_rundown_thread;
@@ -191,12 +358,88 @@ static void NormalApc(void *context, void *arg1, void *arg2)
                                               &timeout) == 0x102;
 }
 
+static void SemanticDpc(void *dpc, void *context, void *argument1,
+                        void *argument2)
+{
+    ULONG call = ++semantic_dpc_calls;
+
+    if (dpc != semantic_dpc || context != &semantic_dpc_context ||
+        KeGetCurrentIrql() != 2)
+        semantic_dpc_error = 1;
+    if (call == 1) {
+        if (argument1 != (void *)1 || argument2 != (void *)2 ||
+            !KeInsertQueueDpc(removed_dpc, (void *)7, (void *)8) ||
+            KeInsertQueueDpc(removed_dpc, (void *)9, (void *)10) ||
+            !KeRemoveQueueDpc(removed_dpc) ||
+            KeRemoveQueueDpc(removed_dpc) ||
+            !KeInsertQueueDpc(dpc, (void *)3, (void *)4) ||
+            KeInsertQueueDpc(dpc, (void *)5, (void *)6))
+            semantic_dpc_error = 2;
+        if (!*(void **)((unsigned char *)dpc + 0x38) ||
+            *(void **)((unsigned char *)dpc + 0x38) == dpc ||
+            !*(ULONG *)((unsigned char *)*(void **)
+                        ((unsigned char *)dpc + 0x38) + 0x18))
+            semantic_dpc_error = 6;
+    } else if (call == 2) {
+        if (argument1 != (void *)3 || argument2 != (void *)4)
+            semantic_dpc_error = 3;
+        KeSetEvent(dpc_event, 0, 0);
+    } else {
+        semantic_dpc_error = 4;
+        KeSetEvent(dpc_event, 0, 0);
+    }
+}
+
+static NTSTATUS test_dpc_lifecycle(void)
+{
+    const long long timeout = -50000000;
+
+    for (unsigned int index = 0; index < sizeof(semantic_dpc); ++index)
+        semantic_dpc[index] = 0;
+    semantic_dpc_calls = 0;
+    semantic_dpc_error = 0;
+    for (unsigned int index = 0; index < sizeof(removed_dpc); ++index)
+        removed_dpc[index] = 0;
+    KeInitializeEvent(dpc_event, 0, 0);
+    KeInitializeDpc(semantic_dpc, SemanticDpc, &semantic_dpc_context);
+    KeInitializeDpc(removed_dpc, RemovedDpc, &semantic_dpc_context);
+    if (*(ULONG *)semantic_dpc != 0x113 ||
+        *(void **)(semantic_dpc + 0x18) != SemanticDpc ||
+        *(void **)(semantic_dpc + 0x20) != &semantic_dpc_context ||
+        *(void **)(semantic_dpc + 0x38) != NULL)
+        return (NTSTATUS)0xc0010100L;
+    if (!KeInsertQueueDpc(semantic_dpc, (void *)1, (void *)2))
+        return (NTSTATUS)0xc0010101L;
+    if (KeWaitForSingleObject(dpc_event, 0x22, 0, 0, &timeout))
+        return (NTSTATUS)0xc0010102L;
+    if (semantic_dpc_calls != 2)
+        return (NTSTATUS)0xc0010103L;
+    if (semantic_dpc_error)
+        return (NTSTATUS)0xc0010104L;
+    if (*(void **)(semantic_dpc + 0x38) != NULL)
+        return (NTSTATUS)0xc0010105L;
+    if (*(void **)(removed_dpc + 0x38) != NULL)
+        return (NTSTATUS)0xc0010106L;
+    return STATUS_SUCCESS;
+}
+
 static void SpecialApc(void *apc, void **normal_routine,
                        void **normal_context, void **arg1, void **arg2)
 {
-    if (apc == special_apc && !*normal_routine && !*normal_context &&
-        *arg1 == (void *)5 && *arg2 == (void *)6 &&
-        KeGetCurrentIrql() == 1)
+    ++special_apc_invoked;
+    if (apc != special_apc)
+        special_apc_error |= 1;
+    if (*normal_routine)
+        special_apc_error |= 2;
+    if (*normal_context)
+        special_apc_error |= 4;
+    if (*arg1 != (void *)5)
+        special_apc_error |= 8;
+    if (*arg2 != (void *)6)
+        special_apc_error |= 16;
+    if (KeGetCurrentIrql() != 1)
+        special_apc_error |= 32;
+    if (!special_apc_error)
         ++special_apc_called;
 }
 
@@ -957,6 +1200,8 @@ static NTSTATUS test_unload_dispatch(void *driver, USHORT role)
             unload_test_dispatch;
         return 0;
     }
+    if (role == 'j')
+        return issue_unload_test_irp(IRP_MJ_READ);
     if (role == 'D')
         return issue_unload_test_irp(IRP_MJ_READ);
     if (role == 'G') {
@@ -1101,8 +1346,22 @@ static NTSTATUS test_apc_during_wait(USHORT role)
 NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
 {
     NTSTATUS status;
+    UCHAR initial_irql = KeGetCurrentIrql();
 
-    (void)driver_object;
+    for (unsigned level = initial_irql; level <= 15; ++level) {
+        unsigned long long hardware_irql;
+        UCHAR previous = KfRaiseIrql((UCHAR)level);
+        UCHAR repeated = KfRaiseIrql((UCHAR)level);
+
+        __asm__ volatile("mov %%cr8, %0" : "=r"(hardware_irql));
+        UCHAR observed = KeGetCurrentIrql();
+        KeLowerIrql(previous);
+        if (previous != initial_irql || repeated != level ||
+            observed != level || hardware_irql != level ||
+            KeGetCurrentIrql() != initial_irql)
+            return (NTSTATUS)0xc0010090L;
+    }
+
     if (registry_path && registry_path->length == 5 * sizeof(USHORT) &&
         registry_path->buffer[0] == 'I') {
         unsigned long long output = 0;
@@ -1128,6 +1387,19 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             ExFreePoolWithTag(block, tag);
             return (NTSTATUS)0xc0010068L;
         }
+        if (role == 'D') {
+            semantic_dpc_unload_calls = 0;
+            *(void (**)(void *))((unsigned char *)driver_object + 0x68) =
+                SemanticDpcUnload;
+            NTSTATUS dpc_status = test_dpc_lifecycle();
+            NTSTATUS processor_status;
+
+            if (dpc_status)
+                return dpc_status;
+            processor_status = test_processor_change_callback();
+            return processor_status ? processor_status :
+                                      test_legacy_timer_lifecycle();
+        }
         if (role == 'C')
             return test_cross_thread_completion(role, 0);
         if (role == 'T' || role == 'L')
@@ -1144,7 +1416,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             return test_paging_completion(driver_object, role);
         if (role >= 'f' && role <= 'i')
             return test_async_paging_completion(driver_object, role);
-        if (role == 'B' || role == 'D' || role == 'G' || role == 'R' ||
+        if (role == 'B' || role == 'D' || role == 'j' || role == 'G' || role == 'R' ||
             role == 'V' || role == 'P' || role == 'K' || role == 'F' || role == 'H')
             return test_unload_dispatch(driver_object, role);
         return test_apc_during_wait(role);
@@ -1152,6 +1424,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (force_base_relocation != &mutant)
         return (NTSTATUS)0xc0000010;
     if (entry_count++ == 0) {
+        status = test_dpc_lifecycle();
+        if (status)
+            return status;
+        status = test_legacy_timer_lifecycle();
+        if (status)
+            return status;
         KeInitializeEvent(notification_event, 0, 0);
         if (KeSetEvent(notification_event, 0, 1) != 0 ||
             KeWaitForSingleObject(notification_event, 0x22, 0, 0, 0) != 0 ||
@@ -1167,11 +1445,14 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         rundown_device[0x4c] = 1;
         rundown_irp = IoBuildSynchronousFsdRequest(
             9, rundown_device, 0, 0, 0, 0, rundown_iosb);
-        if (!rundown_irp ||
-            *(void **)((unsigned char *)rundown_irp + 0x98) != apc_rundown_thread ||
-            *(void **)((unsigned char *)rundown_irp + 0x20) ==
-                (unsigned char *)rundown_irp + 0x20)
+        if (!rundown_irp)
             return (NTSTATUS)0xc0010010L;
+        if (*(void **)((unsigned char *)rundown_irp + 0x98) !=
+            apc_rundown_thread)
+            return (NTSTATUS)0xc0010020L;
+        if (*(void **)((unsigned char *)rundown_irp + 0x20) ==
+            (unsigned char *)rundown_irp + 0x20)
+            return (NTSTATUS)0xc0010021L;
         *((unsigned char *)rundown_irp + 0x43) = 1;
         *(void **)((unsigned char *)rundown_irp + 0xb8) =
             (unsigned char *)rundown_irp + 0xd0;
@@ -1193,6 +1474,9 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     KeInitializeEvent(wait_timeout_ready, 0, 0);
     KeInitializeEvent(alert_event, 0, 0);
     KeInitializeEvent(apc_event, 0, 1);
+    special_apc_called = 0;
+    special_apc_invoked = 0;
+    special_apc_error = 0;
     KeEnterGuardedRegion();
     if (!KeAreApcsDisabled() || !KeAreAllApcsDisabled())
         return (NTSTATUS)0xc0010003L;
@@ -1212,8 +1496,11 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         special_apc_called)
         return (NTSTATUS)0xc0010001L;
     KeLeaveGuardedRegion();
-    if (KeAreAllApcsDisabled() || !special_apc_called)
-        return (NTSTATUS)0xc000001a;
+    if (KeAreAllApcsDisabled())
+        return (NTSTATUS)0xc0010023L;
+    if (!special_apc_called)
+        return (NTSTATUS)(0xc0010100L | (special_apc_invoked << 8) |
+                          special_apc_error);
     KeInitializeApc(kernel_apc, KeGetCurrentThread(), 0, KernelApc, 0,
                     NormalApc, 0, (void *)0x1234);
     apc_expected_context = (void *)0x1234;

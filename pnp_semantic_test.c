@@ -262,6 +262,8 @@ static NTSTATUS target_dispatch(void *device, void *irp)
         relations->count = 1;
         relations->reserved = 0;
         relations->objects[0] = target_pdo;
+        /* DEVICE_RELATIONS transfers one object reference to the caller. */
+        ObfReferenceObject(target_pdo);
         *(unsigned long long *)((unsigned char *)irp + 0x38) =
             (unsigned long long)(ULONG_PTR)relations;
         *(NTSTATUS *)((unsigned char *)irp + 0x30) = STATUS_SUCCESS;
@@ -666,6 +668,7 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
 {
     struct driver_object_layout *driver = driver_object;
     struct driver_extension_layout *extension = driver->driver_extension;
+    struct unicode_string *service_path = registry_path;
     void *entry = (void *)(unsigned long long)0xfeedface;
     struct unicode_string link = {
         sizeof(link_buffer), sizeof(link_buffer), link_buffer
@@ -725,17 +728,21 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         if (path->length == sizeof(USHORT))
             return rundown_fixture(driver_object, path->buffer[0]);
     }
-    if (!extension || !extension->service_key_name.buffer ||
-        extension->service_key_name.length != driver->driver_name.length ||
+    USHORT service_offset = service_path ? service_path->length / sizeof(USHORT) : 0;
+    while (service_offset && service_path->buffer[service_offset - 1] != '\\')
+        --service_offset;
+    USHORT service_length = service_path ? service_path->length - service_offset * sizeof(USHORT) : 0;
+    if (!extension || !extension->service_key_name.buffer || !service_path ||
+        extension->service_key_name.length != service_length ||
         extension->service_key_name.maximum_length !=
-            driver->driver_name.maximum_length ||
+            service_length + sizeof(USHORT) ||
         extension->service_key_name.buffer[
             extension->service_key_name.length / sizeof(USHORT)] != 0)
         return (NTSTATUS)0xc001000fL;
     for (USHORT index = 0;
-         index < driver->driver_name.length / sizeof(USHORT); ++index)
+         index < service_length / sizeof(USHORT); ++index)
         if (extension->service_key_name.buffer[index] !=
-            driver->driver_name.buffer[index])
+            service_path->buffer[service_offset + index])
             return (NTSTATUS)0xc0010010L;
     if (!force_base_relocation)
         return STATUS_INVALID_PARAMETER;

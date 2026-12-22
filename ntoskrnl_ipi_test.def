@@ -1,0 +1,20 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeIpiGenericCall
+    KeGetCurrentProcessorNumberEx
+    KeQueryActiveProcessorCountEx
+    KeGetCurrentIrql
+    KfRaiseIrql
+    KeLowerIrql
+    KeGetCurrentThread
+    PsGetCurrentThreadId
+    KeQueryPerformanceCounter
+    DbgPrintEx
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ZwClose
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject

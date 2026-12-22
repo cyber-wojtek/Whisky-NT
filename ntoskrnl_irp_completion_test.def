@@ -1,11 +1,14 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
+    IoSynchronousCallDriver
     IoInitializeIrp
     IoAllocateIrp
     IoMakeAssociatedIrp
     IoFreeIrp
     IoReuseIrp
     IoBuildSynchronousFsdRequest
+    IoBuildDeviceIoControlRequest
+    KeGetCurrentThread
     IofCompleteRequest
     IoSetCompletionRoutineEx
     IoAllocateMdl

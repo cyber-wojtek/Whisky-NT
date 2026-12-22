@@ -12,6 +12,17 @@
 #include <linux/wait.h>
 #include "whisky_seh.h"
 
+extern void whisky_nt_seh_use_import_caller(
+    struct whisky_seh_context *context);
+extern void whisky_nt_seh_exception_exit(void);
+extern void whisky_nt_seh_exception_resume(void);
+
+__noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCapturedImpl(
+    u64 target_frame, u64 target_ip,
+    struct whisky_seh_exception_record *record, u64 return_value,
+    struct whisky_seh_context *context,
+    struct whisky_seh_unwind_history_table *history);
+
 struct whisky_seh_image {
     struct list_head node;
     struct rcu_head rcu;
@@ -306,6 +317,7 @@ static struct whisky_seh_runtime_function *whisky_seh_dynamic_lookup(
     void *callback = NULL;
     void *callback_context = NULL;
     u64 callback_base = 0;
+    u64 matched_base = 0;
 
     rcu_read_lock();
     list_for_each_entry_rcu(record, &whisky_seh_tables, node) {
@@ -318,8 +330,6 @@ static struct whisky_seh_runtime_function *whisky_seh_dynamic_lookup(
             whisky_seh_table_put(record);
             continue;
         }
-        if (!record->callback_table && image_base)
-            *image_base = record->base;
         if (record->callback_table) {
             atomic_inc(&record->active);
             callback = record->callback;
@@ -345,8 +355,11 @@ static struct whisky_seh_runtime_function *whisky_seh_dynamic_lookup(
                 }
             }
         }
+        if (result)
+            matched_base = record->base;
         whisky_seh_table_put(record);
-        break;
+        if (result)
+            break;
     }
     rcu_read_unlock();
     if (callback) {
@@ -358,6 +371,8 @@ static struct whisky_seh_runtime_function *whisky_seh_dynamic_lookup(
             wake_up_all(&record->rundown);
         whisky_seh_table_put(record);
     }
+    if (result && !callback && image_base)
+        *image_base = matched_base;
     return result;
 }
 
@@ -1225,7 +1240,11 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlRestoreContext(
             kfree(allocation);
             panic("Whisky RtlRestoreContext requests unsupported XSTATE mask");
         }
+    } else {
+        memcpy(context->floating_save + 24, &context->mxcsr,
+               sizeof(context->mxcsr));
     }
+    whisky_nt_seh_exception_resume();
     whisky_seh_restore_context_asm(context, xsave_area, xstate_mask,
                                    allocation);
     panic("Whisky RtlRestoreContext returned");
@@ -1757,13 +1776,25 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExImpl(
 {
     if (!whisky_seh_RtlUnwindExCore(target_frame, target_ip, record,
                                     return_value, context, history))
-        panic("Whisky RtlUnwindEx could not reach target=%px rip=%px rsp=%px code=%#x flags=%#x",
+        panic("Whisky RtlUnwindEx could not reach target=%px context=%px rip=%px rsp=%px code=%#x flags=%#x",
               (void *)(unsigned long)target_frame,
+              context,
               (void *)(unsigned long)(context ? context->rip : 0),
               (void *)(unsigned long)(context ? context->rsp : 0),
               record ? record->code : 0, record ? record->flags : 0);
     whisky_seh_RtlRestoreContext(context, record);
     __builtin_trap();
+}
+
+__noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCapturedImpl(
+    u64 target_frame, u64 target_ip,
+    struct whisky_seh_exception_record *record, u64 return_value,
+    struct whisky_seh_context *context,
+    struct whisky_seh_unwind_history_table *history)
+{
+    whisky_nt_seh_use_import_caller(context);
+    whisky_seh_RtlUnwindExImpl(target_frame, target_ip, record, return_value,
+                               context, history);
 }
 
 bool WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCallbackImpl(
@@ -1786,6 +1817,8 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCallbackImpl(
 bool WHISKY_SEH_MS_ABI whisky_seh_raise_status_context(
     u32 status, struct whisky_seh_context *context)
 {
+    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_exception_exit();
     struct whisky_seh_exception_record record = {
         .code = status,
         .flags = WHISKY_SEH_EXCEPTION_NONCONTINUABLE,
@@ -1806,6 +1839,8 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_ExRaiseExceptionImpl(
         whisky_seh_ExRaiseStatus(0xc000000dU);
     if (!context)
         panic("Whisky ExRaiseException received no caller context");
+    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_exception_exit();
     record->address = (void *)(unsigned long)context->rip;
     if (!whisky_seh_RtlDispatchException(record, context)) {
         pr_info("whisky_ntmm: ExRaiseException search miss code=%#x flags=%#x address=%px rip=%px rsp=%px\n",

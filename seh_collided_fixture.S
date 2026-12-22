@@ -47,6 +47,11 @@ seh_collided_unwind_inner:
 	movq %rax, 0x50(%rsp)
 	movq 0x98(%rsp), %rax
 	movq %rax, 0x58(%rsp)
+	movq 0x50(%rsp), %rcx
+	callq *__imp_RtlCaptureContext(%rip)
+	movq 0x50(%rsp), %rax
+	leaq seh_collided_unwind_continue(%rip), %rdx
+	movq %rdx, 0xf8(%rax)
 	movq 0x30(%rsp), %rcx
 	movq 0x38(%rsp), %rdx
 	movq 0x40(%rsp), %r8
@@ -56,6 +61,8 @@ seh_collided_unwind_inner:
 	movq 0x58(%rsp), %rax
 	movq %rax, 0x28(%rsp)
 	callq *__imp_RtlUnwindEx(%rip)
+	.globl seh_collided_unwind_continue
+seh_collided_unwind_continue:
 	ud2
 	.seh_handler seh_collided_unwind_handler, @unwind
 .seh_endproc

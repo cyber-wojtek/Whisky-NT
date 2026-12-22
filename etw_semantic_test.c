@@ -26,6 +26,22 @@ typedef void (*enable_callback)(const struct guid *source_id,
                                 const void *filter_data,
                                 void *callback_context);
 
+struct event_descriptor {
+    USHORT id;
+    UCHAR version;
+    UCHAR channel;
+    UCHAR level;
+    UCHAR opcode;
+    USHORT task;
+    ULONGLONG keyword;
+};
+
+struct event_data_descriptor {
+    ULONGLONG pointer;
+    ULONG size;
+    ULONG reserved;
+};
+
 __declspec(dllimport) NTSTATUS EtwRegister(const struct guid *provider_id,
                                             enable_callback callback,
                                             void *context,
@@ -35,6 +51,12 @@ __declspec(dllimport) NTSTATUS EtwSetInformation(REGHANDLE registration_handle,
                                                   const void *information,
                                                   ULONG information_length);
 __declspec(dllimport) NTSTATUS EtwUnregister(REGHANDLE registration_handle);
+__declspec(dllimport) UCHAR EtwEventEnabled(
+    REGHANDLE registration_handle,
+    const struct event_descriptor *descriptor);
+__declspec(dllimport) NTSTATUS EtwWrite(
+    REGHANDLE registration_handle, const struct event_descriptor *descriptor,
+    ULONG data_count, const struct event_data_descriptor *data);
 
 static const struct guid provider_id = {
     0x12345678, 0x9abc, 0x4def,
@@ -75,6 +97,11 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     UCHAR invalid = 2;
     UCHAR traits[3] = { 3, 0, 0 };
     UCHAR malformed_traits[3] = { 4, 0, 0 };
+    static const char event_payload[] = "Whisky ETW payload";
+    struct event_descriptor event = { 0x1234, 1, 0, 4, 0, 7, 0x20 };
+    struct event_data_descriptor event_data = {
+        (ULONGLONG)(void *)event_payload, sizeof(event_payload) - 1, 0
+    };
     NTSTATUS status;
 
     (void)registry_path;
@@ -84,6 +111,10 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
                          &handle);
     if (status || !handle)
         return status ? status : (NTSTATUS)0xc0010001L;
+    if (EtwEventEnabled(handle, &event) ||
+        EtwEventEnabled(0xdead, &event) ||
+        EtwEventEnabled(handle, NULL))
+        return (NTSTATUS)0xc0010013L;
     if (EtwSetInformation(0, 3, &enabled, 1) != STATUS_INVALID_HANDLE ||
         EtwSetInformation(handle, 4, &enabled, 1) !=
             STATUS_INVALID_DEVICE_REQUEST ||
@@ -107,6 +138,9 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (EtwSetInformation(handle, 3, &enabled, 1) || callback_count != 0 ||
         callback_error)
         return (NTSTATUS)0xc0010004L;
+    if (EtwWrite(handle, &event, 1, &event_data) != STATUS_SUCCESS ||
+        EtwWrite(0xdead, &event, 1, &event_data) != STATUS_INVALID_HANDLE)
+        return (NTSTATUS)0xc0010012L;
     if (EtwSetInformation(handle, 3, &enabled, 1) || callback_count != 0)
         return (NTSTATUS)0xc0010005L;
     if (EtwSetInformation(handle, 3, &disabled, 1) || callback_count != 0 ||

@@ -1,15 +1,22 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     HalDispatchTable DATA
+    HalPrivateDispatchTable DATA
+    HalConvertDeviceIdtToIrql
     ObReferenceObjectByHandle
     ObDereferenceObject
     ZwClose
     IoReportDetectedDevice
     IoDeleteDevice
     ZwPowerInformation
+    IoInitializeRemoveLockEx
+    IoReleaseRemoveLockAndWaitEx
     KeInitializeEvent
     KeWaitForSingleObject
     KeInitializeTimer2
     KeSetTimer2
     KeCancelTimer2
     KeGetCurrentIrql
+    WheaConfigureErrorSource
+    WheaUnconfigureErrorSource
+    EmClientQueryRuleState

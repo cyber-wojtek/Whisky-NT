@@ -19,6 +19,11 @@ __declspec(dllimport) void *IoMakeAssociatedIrp(void *master,
                                                  UCHAR stack_size);
 __declspec(dllimport) void IoFreeIrp(void *irp);
 __declspec(dllimport) void IoReuseIrp(void *irp, NTSTATUS status);
+__declspec(dllimport) NTSTATUS IoSynchronousCallDriver(void *device, void *irp);
+__declspec(dllimport) void *IoBuildDeviceIoControlRequest(
+    ULONG code, void *device, void *input, ULONG input_length,
+    void *output, ULONG output_length, UCHAR internal, void *event, void *iosb);
+__declspec(dllimport) void *KeGetCurrentThread(void);
 __declspec(dllimport) void *IoBuildSynchronousFsdRequest(
     ULONG major, void *device, void *buffer, ULONG length,
     long long *offset, void *event, void *iosb);
@@ -462,6 +467,191 @@ static NTSTATUS test_share_access(void)
     return 0;
 }
 
+static NTSTATUS synchronous_dispatch(void *device, void *packet)
+{
+    unsigned char *irp = packet;
+    unsigned char *stack = *(void **)(irp + 0xb8);
+    UCHAR pending = stack[1];
+
+    (void)device;
+    *(ULONG *)(irp + 0x30) = 0xc0000022;
+    *(unsigned long long *)(irp + 0x38) = 0x12345678;
+    if (pending)
+        IoMarkIrpPending(packet);
+    IofCompleteRequest(packet, 0);
+    return pending ? 0x103 : (NTSTATUS)0xc0000001;
+}
+
+static NTSTATUS test_synchronous_dispatch(void *driver, void *device)
+{
+    void **major = (void **)((unsigned char *)driver + 0x70);
+    void *previous = *major;
+    NTSTATUS result = 0;
+
+    *major = synchronous_dispatch;
+    for (UCHAR pending = 0; pending <= 1; ++pending) {
+        unsigned char *irp = IoAllocateIrp(1, 0);
+        NTSTATUS status;
+
+        if (!irp) {
+            result = (NTSTATUS)0xc000009a;
+            break;
+        }
+        irp[0xd1] = pending;
+        status = IoSynchronousCallDriver(device, irp);
+        if (status != (NTSTATUS)(pending ? 0xc0000022 : 0xc0000001) ||
+            *(ULONG *)(irp + 0x30) != 0xc0000022 ||
+            *(unsigned long long *)(irp + 0x38) != 0x12345678)
+            result = (NTSTATUS)0xc0010070;
+        IoFreeIrp(irp);
+        if (result)
+            break;
+    }
+    *major = previous;
+    return result;
+}
+
+static NTSTATUS test_device_control_builder(void)
+{
+    static UCHAR device[0x150] __attribute__((aligned(8)));
+    static UCHAR input[8] = {0x12, 0x34, 0x56, 0x78};
+    static UCHAR output[16];
+    static const struct {
+        UCHAR input_present;
+        UCHAR output_present;
+        ULONG input_length;
+        ULONG output_length;
+    } cases[] = {
+        {1, 1, 4, 16}, {1, 1, 8, 2}, {0, 1, 0, 16},
+        {1, 0, 4, 0}, {0, 0, 0, 0}, {0, 0, 4, 8},
+        {1, 1, 0, 0}, {1, 1, 0, 16}, {0, 1, 4, 0},
+    };
+    UCHAR *thread = KeGetCurrentThread();
+    ULONG saved_flags = *(ULONG *)(thread + 0x510);
+    ULONG saved_boost = *(ULONG *)(thread + 0x550);
+    NTSTATUS result = 0;
+
+    *(UCHAR *)(device + 0x4c) = 2;
+    /* Both DO_* bits are set deliberately. The IOCTL method still governs. */
+    *(ULONG *)(device + 0x30) = 0x14;
+    for (ULONG method = 0; method < 4 && !result; ++method) {
+        for (ULONG index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+            UCHAR event[0x18] __attribute__((aligned(8)));
+            unsigned long long iosb[2] = {0x103, 0};
+            void *in = cases[index].input_present ? input : 0;
+            void *out = cases[index].output_present ? output : 0;
+            ULONG in_length = cases[index].input_length;
+            ULONG out_length = cases[index].output_length;
+            ULONG allocation = in_length > out_length ? in_length : out_length;
+            ULONG expected_flags = 0;
+            ULONG priority = index % 3;
+            ULONG expected_priority = priority;
+            UCHAR *irp;
+            UCHAR *stack;
+            UCHAR *system;
+            UCHAR *mdl;
+            long long no_wait = 0;
+
+            *(ULONG *)(thread + 0x510) =
+                (saved_flags & ~0xe00UL) | (priority << 9);
+            *(ULONG *)(thread + 0x550) = index == 1;
+            if (index == 1 && expected_priority < 2)
+                expected_priority = 2;
+            KeInitializeEvent(event, 0, 0);
+            for (ULONG byte = 0; byte < sizeof(output); ++byte)
+                output[byte] = 0;
+            irp = IoBuildDeviceIoControlRequest(
+                0x222000 | method, device, in, in_length, out, out_length,
+                index & 1 ? 2 : 0, event, iosb);
+            if (!irp) {
+                result = (NTSTATUS)0xc00100a0L;
+                break;
+            }
+            stack = *(UCHAR **)(irp + 0xb8) - 0x48;
+            system = *(UCHAR **)(irp + 0x18);
+            mdl = *(UCHAR **)(irp + 8);
+            if (method == 0 && allocation)
+                expected_flags = out ? 0x70 : 0x30;
+            else if ((method == 1 || method == 2) && in)
+                expected_flags = 0x30;
+            expected_flags |= (expected_priority + 1) << 17;
+            if (*(USHORT *)irp != 6 || irp[0x40] || irp[0x42] != 2 ||
+                irp[0x43] != 3 || stack[0] != (index & 1 ? 15 : 14) ||
+                *(ULONG *)(stack + 8) != out_length ||
+                *(ULONG *)(stack + 0x10) != in_length ||
+                *(ULONG *)(stack + 0x18) != (0x222000 | method) ||
+                *(void **)(irp + 0x48) != iosb ||
+                *(void **)(irp + 0x50) != event ||
+                *(void **)(irp + 0x98) != thread ||
+                *(void **)(irp + 0x28) != thread + 0x4b0 ||
+                *(void **)(thread + 0x4b0) != irp + 0x20 ||
+                *(ULONG *)(irp + 0x10) != expected_flags ||
+                !!system != !!(expected_flags & 0x10) ||
+                *(void **)(stack + 0x20) != (method == 3 ? in : 0) ||
+                *(void **)(irp + 0x70) !=
+                    (method == 3 || (method == 0 && allocation) ? out : 0) ||
+                !!mdl != !!((method == 1 || method == 2) && out)) {
+                result = (NTSTATUS)0xc00100a1L;
+            }
+            if (system && in && in_length && system[0] != input[0])
+                result = (NTSTATUS)0xc00100a2L;
+            if (mdl && ((*(USHORT *)(mdl + 0xa) & 0x82) !=
+                         (method == 2 ? 0x82 : 2) ||
+                        *(ULONG *)(mdl + 0x28) != out_length))
+                result = (NTSTATUS)0xc00100a3L;
+            if (result) {
+                if (mdl) {
+                    MmUnlockPages(mdl);
+                    IoFreeMdl(mdl);
+                    *(void **)(irp + 8) = 0;
+                }
+                IoFreeIrp(irp);
+                break;
+            }
+            if (out && out_length) {
+                if (method == 0)
+                    system[0] = 0xa5;
+                else
+                    output[0] = 0xa5;
+            }
+            *(ULONG *)(irp + 0x30) = 0;
+            *(unsigned long long *)(irp + 0x38) = out && out_length ? 1 : 0;
+            irp[0x43] = 1;
+            *(void **)(irp + 0xb8) = irp + 0xd0;
+            IofCompleteRequest(irp, 0);
+            if (KeWaitForSingleObject(event, 0, 0, 0, &no_wait) ||
+                (ULONG)iosb[0] || iosb[1] != (out && out_length ? 1 : 0) ||
+                (out && out_length && output[0] != 0xa5)) {
+                result = (NTSTATUS)0xc00100a4L;
+                break;
+            }
+        }
+    }
+    *(ULONG *)(thread + 0x510) = saved_flags;
+    *(ULONG *)(thread + 0x550) = saved_boost;
+    if (result)
+        return result;
+
+    /* Neither-method pointers stay opaque, including invalid addresses. */
+    {
+        UCHAR *irp = IoBuildDeviceIoControlRequest(
+            0x222003, device, (void *)1, 16, (void *)2, 32, 0, 0, 0);
+
+        if (!irp || *(void **)(irp + 0x70) != (void *)2)
+            return (NTSTATUS)0xc00100a5L;
+        IoFreeIrp(irp);
+    }
+    /* Copy faults, MDL allocation failure and lock failure all unwind. */
+    if (IoBuildDeviceIoControlRequest(
+            0x222000, device, (void *)1, 16, output, 16, 0, 0, 0) ||
+        IoBuildDeviceIoControlRequest(
+            0x222001, device, input, 4, output, 0xffffffff, 0, 0, 0) ||
+        IoBuildDeviceIoControlRequest(
+            0x222002, device, input, 4, (void *)1, 16, 0, 0, 0))
+        return (NTSTATUS)0xc00100a6L;
+    return 0;
+}
+
 NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
 {
     void *mdl;
@@ -496,6 +686,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         return (NTSTATUS)0xc0010015L;
     {
         NTSTATUS status = test_share_access();
+
+        if (status)
+            return status;
+    }
+    {
+        NTSTATUS status = test_device_control_builder();
 
         if (status)
             return status;
@@ -540,6 +736,14 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (IoCreateDevice(driver_object, 0, &device_name, 0x15, 0, 0,
                        &named_device) != 0)
         return (NTSTATUS)0xc0010010L;
+    {
+        NTSTATUS status = test_synchronous_dispatch(driver_object, named_device);
+
+        if (status) {
+            IoDeleteDevice(named_device);
+            return status;
+        }
+    }
     unsigned char *invalid_irp = IoAllocateIrp(1, 0);
     if (!invalid_irp)
         return (NTSTATUS)0xc0010016L;

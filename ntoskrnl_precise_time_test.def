@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeQueryPerformanceCounter
+    KeQueryInterruptTimePrecise
+    KeQueryUnbiasedInterruptTimePrecise
+    KeQueryUnbiasedInterruptTime
+    KeQuerySystemTimePrecise
+    KfRaiseIrql
+    KeLowerIrql
+    KeInitializeEvent
+    KeWaitForSingleObject

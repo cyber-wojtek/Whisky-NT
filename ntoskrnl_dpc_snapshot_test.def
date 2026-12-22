@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeInitializeDpc
+    KeInsertQueueDpc
+    KeRemoveQueueDpc
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    KeRaiseIrql
+    KeLowerIrql
+    KeGetCurrentProcessorNumber

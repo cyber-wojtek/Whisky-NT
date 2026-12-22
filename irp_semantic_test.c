@@ -33,6 +33,9 @@ __declspec(dllimport) NTSTATUS IoCreateDevice(
     DRIVER_OBJECT *driver, ULONG extension_size, UNICODE_STRING *name,
     ULONG type, ULONG characteristics, UCHAR exclusive, void **device);
 __declspec(dllimport) void IoDeleteDevice(void *device);
+__declspec(dllimport) NTSTATUS IoCreateSymbolicLink(
+    UNICODE_STRING *name, UNICODE_STRING *target);
+__declspec(dllimport) NTSTATUS IoDeleteSymbolicLink(UNICODE_STRING *name);
 __declspec(dllimport) void *IoAttachDeviceToDeviceStack(void *source, void *target);
 __declspec(dllimport) NTSTATUS IoAttachDeviceToDeviceStackSafe(
     void *source, void *target, void **lower);
@@ -53,66 +56,233 @@ __declspec(dllimport) void *ObGetObjectType(void *object);
 __declspec(dllimport) void *IoFileObjectType;
 __declspec(dllimport) UCHAR KeRaiseIrqlToDpcLevel(void);
 __declspec(dllimport) void KeLowerIrql(UCHAR level);
+__declspec(dllimport) void KeEnterGuardedRegion(void);
+__declspec(dllimport) void KeLeaveGuardedRegion(void);
+__declspec(dllimport) void KeInitializeEvent(void *event, ULONG type, UCHAR state);
+__declspec(dllimport) NTSTATUS KeWaitForSingleObject(
+    void *object, ULONG reason, UCHAR mode, UCHAR alertable,
+    long long *timeout);
 
 static void *volatile force_base_relocation =
     (void *)&force_base_relocation;
 
+static UNICODE_STRING expected_file_name;
+static NTSTATUS expected_create_status;
+static unsigned int create_calls;
+static unsigned int cleanup_calls;
+static volatile unsigned int close_calls;
+
 static NTSTATUS open_dispatch(void *device, void *irp)
 {
+    unsigned char *stack = *(unsigned char **)((unsigned char *)irp + 0xb8);
     void *file = *(void **)((unsigned char *)irp + 0xc0);
-    void *stack_file = *(void **)((unsigned char *)irp +
-                                  0xd0 + 0x30);
+    NTSTATUS status = 0;
 
-    if (!device || !file || file != stack_file)
-        return (NTSTATUS)0xc0010090;
-    *(NTSTATUS *)((unsigned char *)irp + 0x30) = 0;
+    if (!device || !file || file != *(void **)(stack + 0x30)) {
+        status = (NTSTATUS)0xc0010090;
+    } else if (stack[0] == 0) {
+        UNICODE_STRING *actual = (UNICODE_STRING *)((unsigned char *)file + 0x58);
+        USHORT index;
+
+        ++create_calls;
+        if (actual->Length != expected_file_name.Length ||
+            actual->MaximumLength != expected_file_name.MaximumLength ||
+            (actual->Length && !actual->Buffer) ||
+            (!actual->Length && actual->Buffer)) {
+            status = (NTSTATUS)0xc0010095;
+        } else {
+            for (index = 0; index < actual->Length / sizeof(USHORT); ++index) {
+                if (actual->Buffer[index] != expected_file_name.Buffer[index]) {
+                    status = (NTSTATUS)0xc0010096;
+                    break;
+                }
+            }
+        }
+        if (!status)
+            status = expected_create_status;
+    }
+    if (stack[0] == 0x12)
+        ++cleanup_calls;
+    if (stack[0] == 2)
+        ++close_calls;
+    *(NTSTATUS *)((unsigned char *)irp + 0x30) = status;
     IofCompleteRequest(irp, 0);
-    return 0;
+    return status;
 }
 
 static NTSTATUS test_file_open(DRIVER_OBJECT *driver)
 {
-    static unsigned short name_buffer[] = {
-        92, 'D','e','v','i','c','e',92,
-        'W','h','i','s','k','y','S','e','m','a','n','t','i','c', 0
-    };
+    static unsigned short name_buffer[] = L"\\Device\\WhiskySemantic";
+    static unsigned short alias_buffer[] = L"\\Device\\WhiskyOpenLink";
+    static unsigned short suffix[] = L"\\child\\leaf";
+    static unsigned short joined[] = L"\\child\\leaf\\x";
+    unsigned short full_buffer[160];
     UNICODE_STRING name = {
-        sizeof(name_buffer) - sizeof(USHORT), sizeof(name_buffer), 0,
-        name_buffer
+        sizeof(name_buffer) - sizeof(USHORT), sizeof(name_buffer), 0, name_buffer
     };
+    UNICODE_STRING alias = {
+        sizeof(alias_buffer) - sizeof(USHORT), sizeof(alias_buffer), 0, alias_buffer
+    };
+    UNICODE_STRING full = {0, sizeof(full_buffer), 0, full_buffer};
     void *device = NULL;
     void *file = NULL;
     void *related = NULL;
     void **major = (void **)((unsigned char *)driver + 0x70);
-    void *previous_dispatch = *major;
+    void *previous_dispatch = major[0];
+    void *previous_close = major[2];
+    void *previous_cleanup = major[0x12];
+    UCHAR link_created = 0;
+    NTSTATUS result = 0;
     NTSTATUS status;
+    USHORT index;
+    unsigned int variant;
 
     status = IoCreateDevice(driver, 0, &name, 0x22, 0, 0, &device);
-    if (status || !device)
-        return (NTSTATUS)0xc0010091;
+    if (status || !device) {
+        result = (NTSTATUS)0xc0010091;
+        goto cleanup;
+    }
+    if (*(ULONG *)((unsigned char *)device + 4) != 0) {
+        result = (NTSTATUS)0xc0010094;
+        goto cleanup;
+    }
     *(ULONG *)((unsigned char *)device + 0x30) &= ~0x80UL;
     major[0] = open_dispatch;
     major[2] = open_dispatch;
     major[0x12] = open_dispatch;
-    status = IoGetDeviceObjectPointer(&name, 0x80, &file, &related);
-    if (status || !file || related != device ||
-        *(USHORT *)file != 5 || *(USHORT *)((unsigned char *)file + 2) != 0xd8 ||
-        ObGetObjectType(file) != IoFileObjectType) {
-        if (file)
-            ObfDereferenceObject(file);
-        IoDeleteDevice(device);
-        return (NTSTATUS)0xc0010092;
+    for (index = 0; index < name.Length / sizeof(USHORT); ++index)
+        full_buffer[index] = name.Buffer[index];
+    for (index = 0; index < sizeof(suffix) / sizeof(USHORT) - 1; ++index)
+        full_buffer[name.Length / sizeof(USHORT) + index] = suffix[index];
+    full.Length = name.Length + sizeof(suffix) - sizeof(USHORT);
+    status = IoCreateSymbolicLink(&alias, &full);
+    if (status) {
+        result = (NTSTATUS)0xc0010097;
+        goto cleanup;
     }
-    if (ObfDereferenceObject(file) != 0) {
-        IoDeleteDevice(device);
-        return (NTSTATUS)0xc0010093;
+    link_created = 1;
+    /* Include deferred final release while DriverEntry is still executing. */
+    for (variant = 0; variant < 14; ++variant) {
+        UNICODE_STRING *open_name = &full;
+        unsigned int previous_calls = create_calls;
+        unsigned int previous_cleanup_calls = cleanup_calls;
+        unsigned int previous_close_calls = close_calls;
+        USHORT suffix_length = sizeof(suffix) - sizeof(USHORT);
+
+        expected_create_status = 0;
+        expected_file_name.Buffer = suffix;
+        if (variant == 0 || variant == 5 || variant >= 12) {
+            open_name = &name;
+            suffix_length = 0;
+            if (variant == 5)
+                expected_create_status = (NTSTATUS)0xc0000022;
+        } else if (variant == 2) {
+            open_name = &alias;
+        } else if (variant == 3) {
+            suffix_length = sizeof(USHORT);
+        } else if (variant == 4) {
+            for (index = 0; index < alias.Length / sizeof(USHORT); ++index)
+                full_buffer[index] = alias.Buffer[index];
+            full_buffer[index] = 92;
+            full_buffer[index + 1] = 'x';
+            full.Length = alias.Length + 2 * sizeof(USHORT);
+            expected_file_name.Buffer = joined;
+            suffix_length = sizeof(joined) - sizeof(USHORT);
+        } else if (variant >= 6) {
+            static const USHORT lengths[] = {0x36, 0x38, 0x76, 0x78, 0xf6, 0xf8};
+            suffix_length = lengths[variant - 6];
+            expected_file_name.Buffer = full_buffer + name.Length / sizeof(USHORT);
+        }
+        if (open_name == &full && variant != 4) {
+            for (index = 0; index < name.Length / sizeof(USHORT); ++index)
+                full_buffer[index] = name.Buffer[index];
+            for (index = 0; index < suffix_length / sizeof(USHORT); ++index)
+                full_buffer[name.Length / sizeof(USHORT) + index] =
+                    variant >= 6 ? (index ? 'a' : 92) : suffix[index];
+            full.Length = name.Length + suffix_length;
+        }
+        expected_file_name.Length = suffix_length;
+        expected_file_name.MaximumLength = suffix_length == 0 ? 0 :
+            suffix_length < 0x38 ? 0x38 : suffix_length < 0x78 ? 0x78 :
+            suffix_length < 0xf8 ? 0xf8 : suffix_length;
+        file = NULL;
+        related = NULL;
+        status = IoGetDeviceObjectPointer(open_name, 0x80, &file, &related);
+        if (status != expected_create_status ||
+            create_calls != previous_calls + 1 ||
+            (!status && (!file || related != device)) ||
+            (status && (file || related))) {
+            result = (NTSTATUS)(0xc00100a0 + variant);
+            goto cleanup;
+        }
+        if (cleanup_calls != previous_cleanup_calls + !status) {
+            result = (NTSTATUS)0xc001009e;
+            goto cleanup;
+        }
+        if (*(ULONG *)((unsigned char *)device + 4) != (status ? 0 : 1)) {
+            result = (NTSTATUS)0xc0010094;
+            goto cleanup;
+        }
+        if (file) {
+            UCHAR previous_irql = 0;
+
+            if (*(USHORT *)file != 5 ||
+                *(USHORT *)((unsigned char *)file + 2) != 0xd8 ||
+                ObGetObjectType(file) != IoFileObjectType) {
+                result = (NTSTATUS)0xc0010092;
+                goto cleanup;
+            }
+            if (variant == 12)
+                previous_irql = KeRaiseIrqlToDpcLevel();
+            if (variant == 13)
+                KeEnterGuardedRegion();
+            status = ObfDereferenceObject(file);
+            file = NULL;
+            if (variant == 12)
+                KeLowerIrql(previous_irql);
+            if (variant == 13)
+                KeLeaveGuardedRegion();
+            if (status) {
+                result = (NTSTATUS)0xc0010093;
+                goto cleanup;
+            }
+        }
+        if (variant >= 12) {
+            unsigned int attempt;
+            long long interval = -10000; /* One millisecond. */
+            unsigned long long event[3];
+
+            KeInitializeEvent(event, 0, 0);
+            for (attempt = 0; attempt < 2000; ++attempt) {
+                if (close_calls == previous_close_calls + 1 &&
+                    !*(volatile ULONG *)((unsigned char *)device + 4))
+                    break;
+                KeWaitForSingleObject(event, 0, 0, 0, &interval);
+            }
+        }
+        if (close_calls != previous_close_calls + !expected_create_status) {
+            result = (NTSTATUS)0xc001009f;
+            goto cleanup;
+        }
+        if (*(ULONG *)((unsigned char *)device + 4) != 0) {
+            result = (NTSTATUS)0xc0010094;
+            goto cleanup;
+        }
     }
-    /* This is the final FILE_OBJECT release. */
-    if (*(ULONG *)((unsigned char *)device + 4) != 0x1)
-        return (NTSTATUS)0xc0010094;
-    *major = previous_dispatch;
-    IoDeleteDevice(device);
-    return 0;
+cleanup:
+    if (file)
+        ObfDereferenceObject(file);
+    if (link_created && IoDeleteSymbolicLink(&alias) && !result)
+        result = (NTSTATUS)0xc001009d;
+    major[0] = previous_dispatch;
+    major[2] = previous_close;
+    major[0x12] = previous_cleanup;
+    if (device)
+        IoDeleteDevice(device);
+    expected_create_status = 0;
+    expected_file_name.Length = 0;
+    expected_file_name.MaximumLength = 0;
+    return result;
 }
 
 static unsigned int fast_detach_calls;

@@ -1,0 +1,10 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    InitializeSListHead
+    ExpInterlockedPushEntrySList
+    ExpInterlockedPopEntrySList
+    ExQueryDepthSList
+    ExInitializeNPagedLookasideList
+    ExDeleteNPagedLookasideList
+    ExAllocateFromNPagedLookasideList
+    ExFreeToNPagedLookasideList

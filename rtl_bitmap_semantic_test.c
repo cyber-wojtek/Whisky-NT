@@ -1,3 +1,5 @@
+#include <stddef.h>
+#include <stdarg.h>
 #include <stdint.h>
 
 typedef uint8_t UCHAR;
@@ -5,7 +7,73 @@ typedef uint16_t USHORT;
 typedef uint32_t ULONG;
 typedef int32_t NTSTATUS;
 
-#define NULL ((void *)0)
+__declspec(dllimport) size_t RtlCompareMemory(
+    const void *left, const void *right, size_t length);
+__declspec(dllimport) int _vsnwprintf(
+    uint16_t *buffer, size_t count, const uint16_t *format,
+    const char *arguments);
+
+static int test_vsnwprintf(uint16_t *buffer, size_t count,
+                           const uint16_t *format, ...)
+{
+    va_list arguments;
+    int result;
+
+    va_start(arguments, format);
+    result = _vsnwprintf(buffer, count, format, (const char *)arguments);
+    va_end(arguments);
+    return result;
+}
+
+static int test_wide_formatting(void)
+{
+    static const uint16_t format[] = u"ACPI(%ws):%04x";
+    static const uint16_t device[] = u"PNP0C08";
+    static const uint16_t expected[] = u"ACPI(PNP0C08):00a5";
+    static const uint16_t kmdf_format[] = u"%s%d";
+    static const uint16_t kmdf_prefix[] = u"\\Device\\KMDF";
+    static const uint16_t kmdf_expected[] = u"\\Device\\KMDF0";
+    uint16_t component[16] = {};
+    uint16_t number[8] = {};
+    uint16_t output[32] = {};
+    uint16_t kmdf_name[17] = {};
+    uint16_t truncated[5] = {};
+    int result = test_vsnwprintf(component, 16, u"%ws", device);
+
+    if (result != 7)
+        return 0x1100 | ((uint32_t)result & 0xff);
+    for (unsigned index = 0; index < 7; ++index)
+        if (component[index] != device[index])
+            return 0x1200 | index;
+
+    result = test_vsnwprintf(number, 8, u"%04x", 0xa5U);
+    if (result != 4)
+        return 0x1300 | ((uint32_t)result & 0xff);
+    if (number[0] != '0' || number[1] != '0' ||
+        number[2] != 'a' || number[3] != '5')
+        return 0x1400;
+
+    result = test_vsnwprintf(output, 32, format, device, 0xa5U);
+
+    if (result != 18)
+        return 0x1500 | ((uint32_t)result & 0xff);
+    for (unsigned index = 0; index < 18; ++index)
+        if (output[index] != expected[index])
+            return 0x1600 | index;
+    result = test_vsnwprintf(kmdf_name, 17, kmdf_format, kmdf_prefix, 0);
+    if (result != 13)
+        return 0x1610 | ((uint32_t)result & 0xff);
+    for (unsigned index = 0; index < 13; ++index)
+        if (kmdf_name[index] != kmdf_expected[index])
+            return 0x1620 | index;
+    result = test_vsnwprintf(truncated, 4, u"%ws", u"abcdef");
+    if (result >= 0 || truncated[0] != 'a' || truncated[1] != 'b' ||
+        truncated[2] != 'c' || truncated[3] != 'd')
+        return 0x1700 | ((uint32_t)result & 0xff);
+    if (test_vsnwprintf(NULL, 0, u"") != 0)
+        return 0x1800;
+    return 0;
+}
 
 void *memset(void *destination, int value, uint64_t length)
 {
@@ -59,6 +127,97 @@ __declspec(dllimport) void RtlSetBits(struct rtl_bitmap *bitmap,
 __declspec(dllimport) ULONG RtlFindSetBits(struct rtl_bitmap *bitmap,
                                            ULONG number_to_find,
                                            ULONG hint_index);
+__declspec(dllimport) ULONG RtlFindFirstRunClear(const struct rtl_bitmap *, ULONG *);
+__declspec(dllimport) ULONG RtlFindNextForwardRunClear(const struct rtl_bitmap *, ULONG, ULONG *);
+__declspec(dllimport) ULONG RtlFindLastBackwardRunClear(const struct rtl_bitmap *, ULONG, ULONG *);
+__declspec(dllimport) ULONG RtlFindLongestRunClear(const struct rtl_bitmap *, ULONG *);
+
+static int test_first_clear_run(void)
+{
+    ULONG words[5];
+    struct rtl_bitmap search;
+    ULONG start = UINT32_MAX;
+
+    RtlInitializeBitMap(&search, 0, 0);
+    if (RtlFindFirstRunClear(&search, &start) || start)
+        return 1;
+    for (ULONG size = 0; size <= 129; ++size) {
+        for (ULONG first = 0; first <= size; ++first) {
+            ULONG lengths[4] = {0, 1, 31, size - first};
+
+            for (unsigned variant = 0; variant < 4; ++variant) {
+                ULONG length = lengths[variant];
+
+                if (length > size - first)
+                    length = size - first;
+                for (unsigned index = 0; index < 5; ++index)
+                    words[index] = UINT32_MAX;
+                for (ULONG bit = first; bit < first + length; ++bit)
+                    words[bit >> 5] &= ~(1U << (bit & 31));
+                /* Clear unused padding too, so a search crossing the
+                 * declared boundary reports an incorrect longer run. */
+                for (ULONG bit = size; bit < 160; ++bit)
+                    words[bit >> 5] &= ~(1U << (bit & 31));
+                RtlInitializeBitMap(&search, words, size);
+                start = UINT32_MAX;
+                if (RtlFindFirstRunClear(&search, &start) != length ||
+                    start != (length ? first : size))
+                    return 2;
+                if (RtlFindLongestRunClear(&search, &start) != length ||
+                    start != (length ? first : 0))
+                    return 6;
+                ULONG starts[6] = {0, first, first + length, size, size + 1,
+                                   UINT32_MAX};
+                for (unsigned probe = 0; probe < 6; ++probe) {
+                    ULONG from = starts[probe];
+                    ULONG expected_start = from;
+                    ULONG expected_length = 0;
+                    if (from < size) {
+                        expected_start = length && from < first + length ?
+                            (from > first ? from : first) : size;
+                        if (expected_start < size)
+                            expected_length = first + length - expected_start;
+                    }
+                    if (RtlFindNextForwardRunClear(&search, from, &start) !=
+                            expected_length || start != expected_start)
+                        return 5;
+                    expected_start = from;
+                    expected_length = 0;
+                    if (from < size) {
+                        expected_start = 0;
+                        if (length && from >= first) {
+                            ULONG end = from < first + length ? from + 1 : first + length;
+                            expected_start = first;
+                            expected_length = end - first;
+                        }
+                    }
+                    if (RtlFindLastBackwardRunClear(&search, from, &start) !=
+                            expected_length || start != expected_start)
+                        return 7;
+                }
+                for (ULONG bit = 0; bit < size; ++bit) {
+                    unsigned expected = bit < first || bit >= first + length;
+                    if (((words[bit >> 5] >> (bit & 31)) & 1) != expected)
+                        return 3;
+                }
+            }
+        }
+    }
+    words[0] = ~0xcu;
+    words[1] = 0;
+    RtlInitializeBitMap(&search, words, 64);
+    if (RtlFindFirstRunClear(&search, &start) != 2 || start != 2)
+        return 4;
+    if (RtlFindLongestRunClear(&search, &start) != 32 || start != 32 ||
+        RtlFindLastBackwardRunClear(&search, 40, &start) != 9 || start != 32)
+        return 8;
+    words[0] = ~0x30cu;
+    RtlInitializeBitMap(&search, words, 32);
+    if (RtlFindLongestRunClear(&search, &start) != 2 || start != 2 ||
+        RtlFindLastBackwardRunClear(&search, 31, &start) != 2 || start != 8)
+        return 9;
+    return 0;
+}
 __declspec(dllimport) NTSTATUS ZwQuerySystemInformationEx(
     ULONG information_class, const void *input_buffer,
     ULONG input_buffer_length, void *output_buffer,
@@ -66,6 +225,10 @@ __declspec(dllimport) NTSTATUS ZwQuerySystemInformationEx(
 __declspec(dllimport) NTSTATUS ZwQuerySystemInformation(
     ULONG information_class, void *buffer, ULONG buffer_length,
     ULONG *return_length);
+__declspec(dllimport) NTSTATUS NtQuerySystemInformation(
+    ULONG information_class, void *buffer, ULONG buffer_length,
+    ULONG *return_length);
+__declspec(dllimport) void *KeGetCurrentThread(void);
 __declspec(dllimport) void RtlInitializeRangeList(void *range_list);
 __declspec(dllimport) NTSTATUS RtlAddRange(
     void *range_list, uint64_t start, uint64_t end, UCHAR attributes,
@@ -111,7 +274,25 @@ __declspec(dllimport) ULONG KeQueryActiveProcessorCount(
     uint64_t *active_processors_affinity_mask);
 __declspec(dllimport) ULONG KeQueryActiveProcessorCountEx(USHORT group_number);
 __declspec(dllimport) ULONG KeQueryMaximumProcessorCount(void);
+
+struct rtl_range_callback_context {
+    uint32_t calls;
+    uint32_t invalid;
+};
+
+static UCHAR RtlAllowRange(void *context, void *range)
+{
+    struct rtl_range_callback_context *state = context;
+
+    if (!range || !state || *(uint64_t *)range != 0x100 ||
+        *(uint64_t *)((UCHAR *)range + 8) != 0x1ff)
+        state->invalid = 1;
+    ++state->calls;
+    return 1;
+}
 __declspec(dllimport) ULONG KeQueryMaximumProcessorCountEx(USHORT group_number);
+__declspec(dllimport) USHORT KeQueryMaximumGroupCount(void);
+__declspec(dllimport) uint64_t KeQueryGroupAffinity(USHORT group_number);
 __declspec(dllimport) void ExInitializeNPagedLookasideList(
     void *list, void *allocate, void *free, ULONG flags,
     uint64_t size, ULONG tag, USHORT depth);
@@ -130,7 +311,7 @@ __declspec(dllimport) NTSTATUS HalGetInterruptTargetInformation(
 __declspec(dllimport) NTSTATUS EmClientQueryRuleState(
     const UCHAR rule_id[16], ULONG *state);
 __declspec(dllimport) NTSTATUS EmClientRuleEvaluate(
-    const UCHAR entry_type_id[16], const void *value,
+    const UCHAR rule_id[16], const void *entry_data,
     ULONG rule_index, ULONG *state);
 __declspec(dllimport) NTSTATUS EmProviderRegister(
     void *provider_owner, const void *provider_descriptors,
@@ -173,6 +354,8 @@ static UCHAR run_once_callback_success = 1;
 static ULONG callback_notification_count;
 static ULONG callback_notification_error;
 static ULONG callback_context_value = 0x5931;
+uint32_t rtl_hash_semantic_test(void);
+uint32_t rtl_debug_print_semantic_test(void);
 
 static UCHAR run_once_initializer(uint64_t *run_once, void *parameter,
                                   void **context)
@@ -194,9 +377,34 @@ static void callback_notification(void *context, void *argument1,
 
 NTSTATUS DriverEntry(void *driver_object, void *registry_path)
 {
+    static const UCHAR compare_left[] = {0, 1, 2, 3, 4};
+    static const UCHAR compare_right[] = {0, 1, 2, 9, 4};
+
     (void)driver_object;
     (void)registry_path;
     (void)force_base_relocation;
+
+    int clear_run_status = test_first_clear_run();
+    if (clear_run_status)
+        return (NTSTATUS)(0xc0020600 + clear_run_status);
+
+    uint32_t hash_status = rtl_hash_semantic_test();
+    if (hash_status)
+        return (NTSTATUS)(0xc0020700 + hash_status);
+
+    uint32_t debug_print_status = rtl_debug_print_semantic_test();
+    if (debug_print_status)
+        return (NTSTATUS)(0xc0020800 + debug_print_status);
+
+    int wide_format_status = test_wide_formatting();
+    if (wide_format_status)
+        return (NTSTATUS)(0xc0020100 + wide_format_status);
+
+    if (RtlCompareMemory(NULL, NULL, 0) ||
+        RtlCompareMemory(compare_left + 1, compare_right + 1, 4) != 2 ||
+        RtlCompareMemory(compare_left, compare_left, sizeof(compare_left)) !=
+            sizeof(compare_left))
+        return (NTSTATUS)0xc0020080;
 
     RtlInitializeBitMap(&bitmap, bits, 16);
     RtlClearAllBits(&bitmap);
@@ -282,8 +490,9 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
 
     static const UCHAR known_rule[16] = {
         0x3c, 0x17, 0x69, 0xff, 0x34, 0x28, 0x0c, 0x4e,
-        0xb7, 0x76, 0xd6, 0xe8, 0xd4, 0xd0, 0x89, 0x76,
+        0xb7, 0x6b, 0xd6, 0xe8, 0xd4, 0xd0, 0x89, 0x76,
     };
+    const void *entry_objects[1] = { known_rule };
     ULONG rule_state = UINT32_MAX;
     status = EmClientQueryRuleState(known_rule, &rule_state);
     if (status != (NTSTATUS)0xc0000006 || rule_state != 1)
@@ -293,18 +502,23 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         EmClientQueryRuleState(known_rule, NULL) !=
             (NTSTATUS)0xc000000d)
         return (NTSTATUS)0xc0020036;
-    rule_state = UINT32_MAX;
-    status = EmClientRuleEvaluate(known_rule, known_rule, 1, &rule_state);
-    if (status != (NTSTATUS)0xc0000006 || rule_state != 1 ||
-        EmClientRuleEvaluate(NULL, known_rule, 1, &rule_state) !=
+    rule_state = 0xdeadbeef;
+    if (EmClientRuleEvaluate(NULL, entry_objects, 1, &rule_state) !=
             (NTSTATUS)0xc000000d ||
+        rule_state != 0xdeadbeef ||
         EmClientRuleEvaluate(known_rule, NULL, 1, &rule_state) !=
             (NTSTATUS)0xc000000d ||
-        EmClientRuleEvaluate(known_rule, known_rule, 0, &rule_state) !=
+        rule_state != 0xdeadbeef ||
+        EmClientRuleEvaluate(known_rule, entry_objects, 0, &rule_state) !=
             (NTSTATUS)0xc000000d ||
+        rule_state != 0xdeadbeef ||
         EmClientRuleEvaluate(known_rule, known_rule, 1, NULL) !=
             (NTSTATUS)0xc000000d)
         return (NTSTATUS)0xc002004b;
+    rule_state = UINT32_MAX;
+    status = EmClientRuleEvaluate(known_rule, entry_objects, 1, &rule_state);
+    if (status != (NTSTATUS)0xc0000006 || rule_state != 1)
+        return (NTSTATUS)0xc002004c;
 
     void *registration = (void *)(uintptr_t)0x12345678;
     status = EmProviderRegister(NULL, NULL, 0, NULL, 0, &registration);
@@ -473,6 +687,133 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
                expected_firmware_path, sizeof(expected_firmware_path)))
         return (NTSTATUS)0xc002001e;
 
+    UCHAR isolated_user_mode[16];
+    returned_length = 0;
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    status = ZwQuerySystemInformation(0xa5, isolated_user_mode,
+                                      sizeof(isolated_user_mode),
+                                      &returned_length);
+    if (status || returned_length != sizeof(isolated_user_mode))
+        return (NTSTATUS)0xc002004c;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0)
+            return (NTSTATUS)0xc002004d;
+
+    for (ULONG output_length = sizeof(isolated_user_mode) - 1;
+         output_length <= sizeof(isolated_user_mode) + 1;
+         output_length += 2) {
+        memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+        returned_length = 0xfeedface;
+        status = ZwQuerySystemInformation(0xa5, isolated_user_mode,
+                                          output_length, &returned_length);
+        if (status != (NTSTATUS)0xc0000004 || returned_length !=
+                sizeof(isolated_user_mode))
+            return (NTSTATUS)0xc002004e;
+        for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+            if (isolated_user_mode[index] != 0xa5)
+                return (NTSTATUS)0xc002004f;
+    }
+
+    returned_length = 0;
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    status = NtQuerySystemInformation(0xa5, isolated_user_mode,
+                                      sizeof(isolated_user_mode),
+                                      &returned_length);
+    if (status || returned_length != sizeof(isolated_user_mode))
+        return (NTSTATUS)0xc0020050;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0)
+            return (NTSTATUS)0xc0020051;
+
+    uint64_t isolated_input = 0x12345678;
+    returned_length = 0;
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    status = ZwQuerySystemInformationEx(
+        0xa5, NULL, 0, isolated_user_mode, sizeof(isolated_user_mode),
+        &returned_length);
+    if (status != (NTSTATUS)0xc000000d || returned_length != 0)
+        return (NTSTATUS)0xc0020052;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0xa5)
+            return (NTSTATUS)0xc0020053;
+
+    returned_length = 0;
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    status = NtQuerySystemInformationEx(
+        0xa5, &isolated_input, sizeof(isolated_input),
+        isolated_user_mode, sizeof(isolated_user_mode), &returned_length);
+    if (status || returned_length != sizeof(isolated_user_mode))
+        return (NTSTATUS)0xc0020054;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0)
+            return (NTSTATUS)0xc0020055;
+
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    returned_length = 0xfeedface;
+    status = ZwQuerySystemInformationEx(
+        0xa5, &isolated_input, sizeof(isolated_input) / 2,
+        isolated_user_mode, sizeof(isolated_user_mode), &returned_length);
+    if (status != (NTSTATUS)0xc000000d || returned_length != 0xfeedface)
+        return (NTSTATUS)0xc0020056;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0xa5)
+            return (NTSTATUS)0xc0020057;
+
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    returned_length = 0xfeedface;
+    status = ZwQuerySystemInformationEx(
+        0xa5, NULL, sizeof(isolated_input), isolated_user_mode,
+        sizeof(isolated_user_mode), &returned_length);
+    if (status != (NTSTATUS)0xc000000d || returned_length != 0xfeedface)
+        return (NTSTATUS)0xc0020058;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0xa5)
+            return (NTSTATUS)0xc0020059;
+
+    memset(isolated_user_mode, 0xa5, sizeof(isolated_user_mode));
+    returned_length = 0xfeedface;
+    status = ZwQuerySystemInformationEx(
+        0xa5, &isolated_input, sizeof(isolated_input),
+        isolated_user_mode, sizeof(isolated_user_mode) - 1,
+        &returned_length);
+    if (status != (NTSTATUS)0xc0000004 || returned_length !=
+            sizeof(isolated_user_mode))
+        return (NTSTATUS)0xc002005a;
+    for (ULONG index = 0; index < sizeof(isolated_user_mode); ++index)
+        if (isolated_user_mode[index] != 0xa5)
+            return (NTSTATUS)0xc002005b;
+
+    /* Exact target dispatcher reads KTHREAD.PreviousMode at +0x232. Use the
+     * real thread field to distinguish Nt probing from trusted Zw calls. */
+    volatile UCHAR *previous_mode = (UCHAR *)KeGetCurrentThread() + 0x232;
+    UCHAR saved_mode = *previous_mode;
+    *previous_mode = 1;
+    status = NtQuerySystemInformation(0xa5, isolated_user_mode,
+                                      sizeof(isolated_user_mode), NULL);
+    *previous_mode = saved_mode;
+    if (status != (NTSTATUS)0xc0000005)
+        return (NTSTATUS)0xc002005c;
+    *previous_mode = 1;
+    status = ZwQuerySystemInformation(0xa5, isolated_user_mode,
+                                      sizeof(isolated_user_mode), NULL);
+    UCHAR zw_mode = *previous_mode;
+    *previous_mode = saved_mode;
+    if (status || zw_mode != 1)
+        return (NTSTATUS)0xc002005d;
+    *previous_mode = 1;
+    status = NtQuerySystemInformation(0xa5, isolated_user_mode + 1,
+                                      sizeof(isolated_user_mode) - 1, NULL);
+    *previous_mode = saved_mode;
+    if (status != (NTSTATUS)0x80000002)
+        return (NTSTATUS)0xc002005e;
+    *previous_mode = 1;
+    status = NtQuerySystemInformationEx(
+        0xa5, (UCHAR *)&isolated_input + 1, sizeof(isolated_input),
+        isolated_user_mode, sizeof(isolated_user_mode), NULL);
+    *previous_mode = saved_mode;
+    if (status != (NTSTATUS)0x80000002)
+        return (NTSTATUS)0xc002005f;
+
     ULONG relationship = 1;
     returned_length = 0;
     status = NtQuerySystemInformationEx(0x6b, &relationship,
@@ -580,6 +921,16 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
                      0, 0, NULL, NULL, &found_range) ||
         found_range != 0x480)
         return (NTSTATUS)0xc0020044;
+    {
+        struct rtl_range_callback_context callback_context = { 0, 0 };
+
+        if (RtlFindRange(&range_list, 0x100, 0x1ff, 0x80, 1,
+                         0, 0, &callback_context, RtlAllowRange,
+                         &found_range) ||
+            found_range != 0x180 || !callback_context.calls ||
+            callback_context.invalid)
+            return (NTSTATUS)0xc0020045;
+    }
     {
         struct {
             void *range_list;
@@ -720,11 +1071,13 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         ULONG extra;
     } sleep_study_query = { 63, 0xffffffff, 0x12345678 };
     uint64_t helper_block = 0x1122334455667788;
-    if (ZwPowerInformation(0x57, &sleep_study_query,
-                           sizeof(sleep_study_query), &helper_block,
-                           sizeof(helper_block)) != (NTSTATUS)0xc00000bb ||
-        helper_block != 0x1122334455667788)
+    NTSTATUS sleep_study_status = ZwPowerInformation(
+        0x57, &sleep_study_query, sizeof(sleep_study_query), &helper_block,
+        sizeof(helper_block));
+    if (sleep_study_status)
         return (NTSTATUS)0xc0020014;
+    if (!helper_block || helper_block == 0x1122334455667788)
+        return (NTSTATUS)0xc0020016;
     sleep_study_query.internal_type = 0xffffffff;
     if (ZwPowerInformation(0x57, &sleep_study_query,
                            sizeof(sleep_study_query), &helper_block,
@@ -741,6 +1094,8 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (!group_zero_count ||
         KeQueryActiveProcessorCountEx(0) != group_zero_count ||
         active_mask_bits != group_zero_count ||
+        KeQueryGroupAffinity(0) != active_processor_mask ||
+        KeQueryGroupAffinity(KeQueryMaximumGroupCount()) != 0 ||
         KeQueryActiveProcessorCountEx(0xffff) < group_zero_count ||
         KeQueryMaximumProcessorCount() < group_zero_count ||
         KeQueryMaximumProcessorCountEx(0xffff) <

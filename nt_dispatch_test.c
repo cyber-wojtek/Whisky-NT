@@ -8,6 +8,7 @@
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +21,8 @@
 #include <sys/stat.h>
 #include <sys/ucontext.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define NT_CLOSE 0x0fUL
@@ -134,9 +137,19 @@ static void select_control_set(int fd, void *gateway, uint32_t number)
         .data_length = sizeof(number),
     };
 
-    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SET,
-                     (long)(uintptr_t)&value, 0, 0, 0) != 0)
+    long result = call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SET,
+                               (long)(uintptr_t)&value, 0, 0, 0);
+
+    if (result != 0) {
+        char diagnostic[128];
+        int length = snprintf(diagnostic, sizeof(diagnostic),
+                              "select control set failed rc=%ld errno=%d\n",
+                              result, errno);
+
+        if (length > 0)
+            trace_gateway(gateway, diagnostic, (size_t)length);
         fail("select control set");
+    }
 }
 
 static void stage_registry_semantics(int fd, void *gateway, int test_nls)
@@ -960,6 +973,105 @@ struct shared_handle_test {
     int unregister_status;
 };
 
+struct migrate_nt_task {
+    pid_t tid;
+    pid_t controller_tid;
+    int initial_cpu;
+    int cpu;
+    int hotplug;
+    int result;
+    int error;
+};
+
+static struct migrate_nt_task migration_control;
+
+static int read_cpu0_local_timer_count(unsigned long long *count)
+{
+    char line[512];
+    FILE *interrupts = fopen("/proc/interrupts", "r");
+    int result = -ENOENT;
+
+    if (!interrupts)
+        return -errno;
+    while (fgets(line, sizeof(line), interrupts)) {
+        char *colon;
+        char *end;
+
+        if (!strstr(line, "Local timer interrupts"))
+            continue;
+        colon = strchr(line, ':');
+        if (!colon)
+            break;
+        *count = strtoull(colon + 1, &end, 10);
+        if (end != colon + 1)
+            result = 0;
+        break;
+    }
+    fclose(interrupts);
+    return result;
+}
+
+static void *migrate_nt_task_while_waiting(void *opaque)
+{
+    struct migrate_nt_task *migration = opaque;
+    const struct timespec delay = {.tv_sec = 0, .tv_nsec = 100000000};
+    cpu_set_t destination;
+    cpu_set_t controller_cpu;
+    int online_fd = -1;
+    bool cpu_was_offlined = false;
+
+    migration->controller_tid = (pid_t)syscall(SYS_gettid);
+    nanosleep(&delay, NULL);
+    if (selector_pointer)
+        *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+    CPU_ZERO(&controller_cpu);
+    CPU_SET(0, &controller_cpu);
+    if (sched_setaffinity(0, sizeof(controller_cpu), &controller_cpu) != 0) {
+        migration->result = -1;
+        migration->error = errno;
+        return NULL;
+    }
+    if (migration->hotplug) {
+        static const char cpu_online_path[] =
+            "/sys/devices/system/cpu/cpu1/online";
+        static const char offline[] = "0\n";
+
+        online_fd = open(cpu_online_path, O_WRONLY | O_CLOEXEC);
+        if (online_fd < 0 || write(online_fd, offline, sizeof(offline) - 1) !=
+                                 sizeof(offline) - 1) {
+            migration->result = -1;
+            migration->error = errno;
+            if (online_fd >= 0)
+                close(online_fd);
+            return NULL;
+        }
+        cpu_was_offlined = true;
+        close(online_fd);
+    }
+    CPU_ZERO(&destination);
+    CPU_SET(migration->cpu, &destination);
+    migration->result = sched_setaffinity(migration->tid,
+                                          sizeof(destination), &destination);
+    migration->error = errno;
+    if (cpu_was_offlined) {
+        static const char cpu_online_path[] =
+            "/sys/devices/system/cpu/cpu1/online";
+        static const char online[] = "1\n";
+        int result;
+
+        online_fd = open(cpu_online_path, O_WRONLY | O_CLOEXEC);
+        result = online_fd < 0 ? -1 :
+                 write(online_fd, online, sizeof(online) - 1) ==
+                     sizeof(online) - 1 ? 0 : -1;
+        migration->error = errno;
+        if (online_fd >= 0)
+            close(online_fd);
+        if (result != 0 && migration->result == 0)
+            migration->result = -1;
+    }
+    return NULL;
+}
+
 static void *close_shared_handle(void *opaque)
 {
     struct shared_handle_test *test = opaque;
@@ -1256,6 +1368,11 @@ int main(void)
     struct whisky_ntmm_pe_load irp_image = {};
     struct whisky_ntmm_pe_load irp_lifecycle_image = {};
     struct whisky_ntmm_pe_load pool_image = {};
+    struct whisky_ntmm_pe_load precise_time_image = {};
+    struct whisky_ntmm_pe_load coalescable_timer_image = {};
+    struct whisky_ntmm_pe_load power_setting_image = {};
+    struct whisky_ntmm_pe_load sid_conversion_image = {};
+    struct whisky_ntmm_pe_load alpc_message_attribute_image = {};
     struct whisky_ntmm_pe_load seh_image = {};
     struct whisky_ntmm_driver_start hwpolicy_start = {};
     struct whisky_ntmm_driver_start etw_start = {};
@@ -1263,6 +1380,11 @@ int main(void)
     struct whisky_ntmm_driver_start irp_start = {};
     struct whisky_ntmm_driver_start irp_lifecycle_start = {};
     struct whisky_ntmm_driver_start pool_start = {};
+    struct whisky_ntmm_driver_start precise_time_start = {};
+    struct whisky_ntmm_driver_start coalescable_timer_start = {};
+    struct whisky_ntmm_driver_start power_setting_start = {};
+    struct whisky_ntmm_driver_start sid_conversion_start = {};
+    struct whisky_ntmm_driver_start alpc_message_attribute_start = {};
     struct whisky_ntmm_driver_start seh_start = {};
     struct whisky_ntmm_unicode_string hwpolicy_name = {};
     struct whisky_ntmm_unicode_string etw_name = {};
@@ -1270,6 +1392,11 @@ int main(void)
     struct whisky_ntmm_unicode_string irp_name = {};
     struct whisky_ntmm_unicode_string irp_lifecycle_name = {};
     struct whisky_ntmm_unicode_string pool_name = {};
+    struct whisky_ntmm_unicode_string precise_time_name = {};
+    struct whisky_ntmm_unicode_string coalescable_timer_name = {};
+    struct whisky_ntmm_unicode_string power_setting_name = {};
+    struct whisky_ntmm_unicode_string sid_conversion_name = {};
+    struct whisky_ntmm_unicode_string alpc_message_attribute_name = {};
     struct whisky_ntmm_unicode_string seh_name = {};
     uint16_t driver_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'N', 'u', 'l', 'l', 0
@@ -1297,6 +1424,13 @@ int main(void)
     uint16_t pnp_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'P', 'n', 'p', 0
     };
+    uint16_t pnp_registry_path_buffer[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\PnpSemantic";
+    struct whisky_ntmm_unicode_string pnp_registry_path = {
+        .length = sizeof(pnp_registry_path_buffer) - sizeof(uint16_t),
+        .maximum_length = sizeof(pnp_registry_path_buffer),
+        .buffer = (uintptr_t)pnp_registry_path_buffer,
+    };
     uint16_t irp_name_buffer[] = {
         '\\', 'D', 'r', 'i', 'v', 'e', 'r', '\\', 'I', 'r', 'p', 'S', 'e', 'm', 'a', 'n', 't', 'i', 'c', 0
     };
@@ -1316,6 +1450,12 @@ int main(void)
         .buffer = (uintptr_t)seh_restore_records_registry_buffer,
     };
     struct shared_handle_test shared_handle_test = {};
+    uint16_t precise_time_name_buffer[] = u"\\Driver\\PreciseTime";
+    uint16_t coalescable_timer_name_buffer[] = u"\\Driver\\CoalescableTimer";
+    uint16_t power_setting_name_buffer[] = u"\\Driver\\PowerSetting";
+    uint16_t sid_conversion_name_buffer[] = u"\\Driver\\SidConversion";
+    uint16_t alpc_message_attribute_name_buffer[] =
+        u"\\Driver\\AlpcMessageAttribute";
     pthread_t shared_handle_thread;
     const long process_id = getpid();
     int fd = open("/dev/whisky_ntmm", O_RDWR | O_CLOEXEC);
@@ -1350,6 +1490,21 @@ int main(void)
     int seh_fd;
     struct stat seh_stat;
     void *seh_bytes;
+    int precise_time_fd;
+    struct stat precise_time_stat;
+    void *precise_time_bytes;
+    int coalescable_timer_fd;
+    struct stat coalescable_timer_stat;
+    void *coalescable_timer_bytes;
+    int power_setting_fd;
+    struct stat power_setting_stat;
+    void *power_setting_bytes;
+    int sid_conversion_fd;
+    struct stat sid_conversion_stat;
+    void *sid_conversion_bytes;
+    int alpc_message_attribute_fd;
+    struct stat alpc_message_attribute_stat;
+    void *alpc_message_attribute_bytes;
 
     thread_selector_pointer = &selector;
 
@@ -1443,6 +1598,69 @@ int main(void)
                        seh_stat.st_size)
         fail("read SEH semantic test");
     close(seh_fd);
+    precise_time_fd = open("precise_time_semantic_test.sys",
+                           O_RDONLY | O_CLOEXEC);
+    if (precise_time_fd < 0 ||
+        fstat(precise_time_fd, &precise_time_stat) != 0 ||
+        precise_time_stat.st_size <= 0)
+        fail("open precise time semantic test");
+    precise_time_bytes = malloc((size_t)precise_time_stat.st_size);
+    if (!precise_time_bytes ||
+        read(precise_time_fd, precise_time_bytes,
+             (size_t)precise_time_stat.st_size) != precise_time_stat.st_size)
+        fail("read precise time semantic test");
+    close(precise_time_fd);
+    coalescable_timer_fd = open("coalescable_timer_semantic_test.sys",
+                                O_RDONLY | O_CLOEXEC);
+    if (coalescable_timer_fd < 0 ||
+        fstat(coalescable_timer_fd, &coalescable_timer_stat) != 0 ||
+        coalescable_timer_stat.st_size <= 0)
+        fail("open coalescable timer semantic test");
+    coalescable_timer_bytes = malloc((size_t)coalescable_timer_stat.st_size);
+    if (!coalescable_timer_bytes ||
+        read(coalescable_timer_fd, coalescable_timer_bytes,
+             (size_t)coalescable_timer_stat.st_size) !=
+            coalescable_timer_stat.st_size)
+        fail("read coalescable timer semantic test");
+    close(coalescable_timer_fd);
+    power_setting_fd = open("power_setting_semantic_test.sys",
+                            O_RDONLY | O_CLOEXEC);
+    if (power_setting_fd < 0 ||
+        fstat(power_setting_fd, &power_setting_stat) != 0 ||
+        power_setting_stat.st_size <= 0)
+        fail("open power setting semantic test");
+    power_setting_bytes = malloc((size_t)power_setting_stat.st_size);
+    if (!power_setting_bytes ||
+        read(power_setting_fd, power_setting_bytes,
+             (size_t)power_setting_stat.st_size) !=
+            power_setting_stat.st_size)
+        fail("read power setting semantic test");
+    close(power_setting_fd);
+    sid_conversion_fd = open("sid_conversion_semantic_test.sys",
+                             O_RDONLY | O_CLOEXEC);
+    if (sid_conversion_fd < 0 || fstat(sid_conversion_fd, &sid_conversion_stat) != 0 ||
+        sid_conversion_stat.st_size <= 0)
+        fail("open SID conversion semantic test");
+    sid_conversion_bytes = malloc((size_t)sid_conversion_stat.st_size);
+    if (!sid_conversion_bytes ||
+        read(sid_conversion_fd, sid_conversion_bytes,
+             (size_t)sid_conversion_stat.st_size) != sid_conversion_stat.st_size)
+        fail("read SID conversion semantic test");
+    close(sid_conversion_fd);
+    alpc_message_attribute_fd = open("alpc_message_attribute_semantic_test.sys",
+                                     O_RDONLY | O_CLOEXEC);
+    if (alpc_message_attribute_fd < 0 ||
+        fstat(alpc_message_attribute_fd, &alpc_message_attribute_stat) != 0 ||
+        alpc_message_attribute_stat.st_size <= 0)
+        fail("open ALPC message-attribute semantic test");
+    alpc_message_attribute_bytes =
+        malloc((size_t)alpc_message_attribute_stat.st_size);
+    if (!alpc_message_attribute_bytes ||
+        read(alpc_message_attribute_fd, alpc_message_attribute_bytes,
+             (size_t)alpc_message_attribute_stat.st_size) !=
+            alpc_message_attribute_stat.st_size)
+        fail("read ALPC message-attribute semantic test");
+    close(alpc_message_attribute_fd);
     driver_image.image = (uintptr_t)null_bytes;
     driver_image.size = (size_t)null_stat.st_size;
     driver_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
@@ -1470,10 +1688,58 @@ int main(void)
                               hwpolicy_stat.st_size)
         fail("read hwpolicy.sys");
     close(hwpolicy_fd);
-    if (mmap((void *)0x7ffe0000UL, 4096, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0) ==
-        MAP_FAILED)
-        fail("map KUSER_SHARED_DATA word");
+    {
+        unsigned char *kuser = mmap((void *)0x7ffe0000UL, 4096,
+                                    PROT_READ, MAP_SHARED |
+                                    MAP_FIXED_NOREPLACE, fd,
+                                    (off_t)WHISKY_NTMM_KUSER_PGOFF * 4096);
+        unsigned char *backing = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                                      MAP_SHARED, fd, 0);
+
+        if (kuser == MAP_FAILED || backing == MAP_FAILED)
+            fail("map native KUSER aliases");
+        backing[0x3c] = 0x5a;
+        if (kuser[0x3c] != 0x5a)
+            fail("native KUSER alias mismatch");
+        errno = 0;
+        if (mmap((void *)0x7ffe0000UL, 4096, PROT_READ,
+                 MAP_SHARED | MAP_FIXED_NOREPLACE, fd,
+                 (off_t)WHISKY_NTMM_KUSER_PGOFF * 4096) != MAP_FAILED ||
+            errno != EEXIST)
+            fail("KUSER fixed alias reservation");
+        {
+            pid_t child = fork();
+            int child_status;
+
+            if (child < 0)
+                fail("fork KUSER protection test");
+            if (child == 0) {
+                kuser[0x3c] = 0xa5;
+                _exit(0);
+            }
+            if (waitpid(child, &child_status, 0) != child ||
+                !WIFSIGNALED(child_status) ||
+                (WTERMSIG(child_status) != SIGSEGV &&
+                 WTERMSIG(child_status) != SIGBUS))
+                fail("KUSER read-only protection");
+        }
+        {
+            struct timespec delay = { .tv_nsec = 25000000L };
+            uint32_t before_low;
+            uint32_t after_low;
+
+            memcpy(&before_low, backing + 0x08, sizeof(before_low));
+
+            nanosleep(&delay, NULL);
+            memcpy(&after_low, backing + 0x08, sizeof(after_low));
+            if (after_low == before_low)
+                fail("KUSER asynchronous publication");
+        }
+        /* Native ntdll syscall stubs continue to read KUSER_SHARED_DATA at
+         * 0x7FFE0000 throughout this process. Keep the fixed alias until
+         * process teardown, after all NT calls have completed. */
+        munmap(backing, 4096);
+    }
     ntclose_stub = map_ntdll_export(ntdll_fd, "NtClose");
     ntopen_key_stub = map_ntdll_export(ntdll_fd, "NtOpenKey");
     ntquery_value_key_stub = map_ntdll_export(ntdll_fd, "NtQueryValueKey");
@@ -1642,22 +1908,38 @@ int main(void)
     registry_image.size = (size_t)registry_test_stat.st_size;
     registry_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
                           WHISKY_NTMM_PE_EXECUTABLE;
-    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
-                     (long)(uintptr_t)&registry_image, 0, 0, 0) != 0 ||
-        registry_image.unresolved_imports || !registry_image.executable)
-        fail("stage registry semantic test");
+    {
+        long load_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+            (long)(uintptr_t)&registry_image, 0, 0, 0);
+
+        if (load_result != 0 || registry_image.unresolved_imports ||
+            !registry_image.executable) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr,
+                    "stage registry semantic test failed ioctl=%ld errno=%d unresolved=%u imports=%u executable=%u image=%llu\n",
+                    load_result, errno, registry_image.unresolved_imports,
+                    registry_image.import_count, registry_image.executable,
+                    (unsigned long long)registry_image.image_id);
+            return EXIT_FAILURE;
+        }
+    }
     registry_start.image_id = registry_image.image_id;
     registry_driver_name.length = sizeof(registry_driver_name_buffer) - sizeof(uint16_t);
     registry_driver_name.maximum_length = sizeof(registry_driver_name_buffer);
     registry_driver_name.buffer = (uintptr_t)registry_driver_name_buffer;
     registry_start.driver_name = (uintptr_t)&registry_driver_name;
-    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
-                     (long)(uintptr_t)&registry_start, 0, 0, 0) != 0 ||
+    long registry_start_ioctl = call_gateway(
+        gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+        (long)(uintptr_t)&registry_start, 0, 0, 0);
+    if (registry_start_ioctl != 0 ||
         registry_start.entry_status != 0) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-        fprintf(stderr, "registry semantic test failed status=0x%x object=%p\n",
+        fprintf(stderr, "registry semantic test failed ioctl=%ld errno=%d status=0x%x object=%p image=%llu\n",
+                registry_start_ioctl, errno,
                 registry_start.entry_status,
-                (void *)(uintptr_t)registry_start.driver_object);
+                (void *)(uintptr_t)registry_start.driver_object,
+                (unsigned long long)registry_start.image_id);
         return EXIT_FAILURE;
     }
     trace_gateway(gateway, "registry query semantics passed\n", 32);
@@ -1798,6 +2080,7 @@ int main(void)
     pnp_name.buffer = (uintptr_t)pnp_name_buffer;
     pnp_start.image_id = pnp_image.image_id;
     pnp_start.driver_name = (uintptr_t)&pnp_name;
+    pnp_start.registry_path = (uintptr_t)&pnp_registry_path;
     const uint16_t pnp_link_buffer[] = {
         '\\', 'W', 'h', 'i', 's', 'k', 'y', 'P', 'n', 'p', 'L', 'i', 'n', 'k'
     };
@@ -1845,6 +2128,8 @@ int main(void)
                 (long)(uintptr_t)&pnp_link_attributes);
             if (open_status || !target_handle ||
                 call_ntdll_stub(ntclose_stub, (long)target_handle) ||
+                call_ntdll_stub(ntmake_temporary_stub,
+                                (long)pnp_link_handle) ||
                 call_ntdll_stub(ntclose_stub, (long)pnp_link_handle)) {
                 selector = SYSCALL_DISPATCH_FILTER_ALLOW;
                 fprintf(stderr, "PnP fixture retained link status=0x%lx\n",
@@ -1880,6 +2165,10 @@ int main(void)
                          PR_SYS_DISPATCH_OFF, 0, 0, 0, 0) != 0 ||
             munmap(gateway, 4096) != 0 || close(fd) != 0)
             fail("release PnP-only context");
+        while (!__atomic_load_n(&shared_handle_test.finished,
+                                __ATOMIC_ACQUIRE))
+            asm volatile("pause" ::: "memory");
+        pthread_join(shared_handle_thread, NULL);
         static const char result[] = "PNP_ONLY PASS\n";
         write(STDOUT_FILENO, result, sizeof(result) - 1);
         _exit(0);
@@ -1909,6 +2198,135 @@ int main(void)
     seh_name.buffer = (uintptr_t)seh_name_buffer;
     seh_start.image_id = seh_image.image_id;
     seh_start.driver_name = (uintptr_t)&seh_name;
+    if (getenv("WHISKY_MIGRATION_ONLY") || getenv("WHISKY_HOTPLUG_ONLY") ||
+        getenv("WHISKY_NESTED_MIGRATION_ONLY") ||
+        getenv("WHISKY_TIMER_INTERRUPT_ONLY") ||
+        getenv("WHISKY_NMI_WINDOW_ONLY")) {
+        struct whisky_ntmm_driver_stop migration_stop = {};
+        struct whisky_ntmm_unicode_string migration_registry = {};
+        bool hotplug = getenv("WHISKY_HOTPLUG_ONLY") != NULL;
+        bool nested = getenv("WHISKY_NESTED_MIGRATION_ONLY") != NULL;
+        bool timer_only = getenv("WHISKY_TIMER_INTERRUPT_ONLY") != NULL;
+        bool nmi_only = getenv("WHISKY_NMI_WINDOW_ONLY") != NULL;
+        uint16_t migration_registry_buffer[] = {0, 0};
+        struct migrate_nt_task *migration = &migration_control;
+        cpu_set_t original_affinity;
+        cpu_set_t initial_affinity;
+        pthread_t migration_thread;
+        long migration_result;
+        unsigned long long timer_count_before = 0;
+        unsigned long long timer_count_after = 0;
+
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        migration_registry.length = sizeof(uint16_t);
+        migration_registry.maximum_length = sizeof(migration_registry_buffer);
+        migration_registry.buffer = (uintptr_t)migration_registry_buffer;
+        seh_start.registry_path = (uintptr_t)&migration_registry;
+        migration_registry_buffer[0] = hotplug ? 'H' : nested ? 'C' :
+                                       timer_only ? 'T' : nmi_only ? 'N' : 'G';
+        *migration = (struct migrate_nt_task){
+            .tid = (pid_t)process_id,
+            .initial_cpu = hotplug ? 1 : 0,
+            .cpu = hotplug ? 2 : (timer_only || nmi_only) ? 0 : 1,
+            .hotplug = hotplug,
+            .result = (timer_only || nmi_only) ? 0 : -1,
+        };
+        if (sched_getaffinity(0, sizeof(original_affinity),
+                              &original_affinity) != 0 ||
+            !CPU_ISSET(migration->initial_cpu, &original_affinity) ||
+            !CPU_ISSET(migration->cpu, &original_affinity))
+            fail("prepare CPU migration fixture");
+        CPU_ZERO(&initial_affinity);
+        CPU_SET(migration->initial_cpu, &initial_affinity);
+        if (sched_setaffinity(0, sizeof(initial_affinity),
+                              &initial_affinity) != 0)
+            fail("pin NT execution fixture to initial CPU");
+        if (!timer_only && !nmi_only &&
+            pthread_create(&migration_thread, NULL,
+                           migrate_nt_task_while_waiting, migration) != 0)
+            fail("start NT migration controller");
+        if (timer_only &&
+            read_cpu0_local_timer_count(&timer_count_before) != 0)
+            fail("read CPU 0 local timer counter before fixture");
+        selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        migration_result = call_gateway(
+            gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+            (long)(uintptr_t)&seh_start, 0, 0, 0);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (timer_only &&
+            read_cpu0_local_timer_count(&timer_count_after) != 0)
+            fail("read CPU 0 local timer counter after fixture");
+        if (!timer_only && !nmi_only)
+            pthread_join(migration_thread, NULL);
+        if (sched_setaffinity(0, sizeof(original_affinity),
+                              &original_affinity) != 0)
+            fail("restore NT migration fixture affinity");
+        if (migration->result != 0 || migration_result != 0 ||
+            (timer_only && timer_count_after <= timer_count_before) ||
+            seh_start.entry_status != 0) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            if (hotplug) {
+                static const char cpu_online_path[] =
+                    "/sys/devices/system/cpu/cpu1/online";
+                static const char online[] = "1\n";
+                int online_fd = open(cpu_online_path, O_WRONLY | O_CLOEXEC);
+
+                if (online_fd >= 0) {
+                    write(online_fd, online, sizeof(online) - 1);
+                    close(online_fd);
+                }
+            }
+            fprintf(stderr,
+                    "NT execution context fixture failed target=%d controller=%d/%d errno=%d ioctl=%ld status=0x%x timer=%llu->%llu\n",
+                    migration->tid, migration->controller_tid,
+                    migration->result, migration->error, migration_result,
+                    seh_start.entry_status, timer_count_before,
+                    timer_count_after);
+            return EXIT_FAILURE;
+        }
+        migration_stop.driver_object = seh_start.driver_object;
+        if (migration_stop.driver_object &&
+            call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&migration_stop, 0, 0, 0) != 0)
+            fail("stop NT migration fixture");
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                         (long)(uintptr_t)&seh_image.image_id, 0, 0, 0) != 0)
+            fail("unload NT migration fixture");
+        free(seh_bytes);
+        __atomic_store_n(&shared_handle_test.ready, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared_handle_test.release, 1, __ATOMIC_RELEASE);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_UNREGISTER,
+                         0, 0, 0, 0) != 0 ||
+            call_gateway(gateway, SYS_prctl, PR_SET_SYSCALL_USER_DISPATCH,
+                         PR_SYS_DISPATCH_OFF, 0, 0, 0, 0) != 0 ||
+            munmap(gateway, 4096) != 0 || close(fd) != 0)
+            fail("release NT migration context");
+        while (!__atomic_load_n(&shared_handle_test.finished,
+                                __ATOMIC_ACQUIRE))
+            asm volatile("pause" ::: "memory");
+        pthread_join(shared_handle_thread, NULL);
+        static const char result[] = "NT_FRAME_MIGRATION PASS\n";
+        static const char hotplug_result[] = "NT_FRAME_HOTPLUG PASS\n";
+        static const char nested_result[] = "NT_NESTED_MIGRATION PASS\n";
+        static const char timer_result[] = "NT_TIMER_WINDOW PASS\n";
+        static const char nmi_result[] = "NT_NMI_WINDOW PASS\n";
+        if (hotplug)
+            write(STDOUT_FILENO, hotplug_result,
+                  sizeof(hotplug_result) - 1);
+        else if (nested)
+            write(STDOUT_FILENO, nested_result,
+                  sizeof(nested_result) - 1);
+        else if (timer_only)
+            write(STDOUT_FILENO, timer_result,
+                  sizeof(timer_result) - 1);
+        else if (nmi_only)
+            write(STDOUT_FILENO, nmi_result,
+                  sizeof(nmi_result) - 1);
+        else
+            write(STDOUT_FILENO, result, sizeof(result) - 1);
+        _exit(0);
+    }
     if (getenv("WHISKY_SEH_RESTORE_ONLY"))
         seh_start.registry_path = (uintptr_t)&seh_restore_records_registry;
     long seh_start_result = call_gateway(
@@ -1943,6 +2361,10 @@ int main(void)
                          PR_SYS_DISPATCH_OFF, 0, 0, 0, 0) != 0 ||
             munmap(gateway, 4096) != 0 || close(fd) != 0)
             fail("release restore-record SEH context");
+        while (!__atomic_load_n(&shared_handle_test.finished,
+                                __ATOMIC_ACQUIRE))
+            asm volatile("pause" ::: "memory");
+        pthread_join(shared_handle_thread, NULL);
         static const char result[] = "SEH_RESTORE_ONLY PASS\n";
         write(STDOUT_FILENO, result, sizeof(result) - 1);
         _exit(0);
@@ -2210,6 +2632,10 @@ int main(void)
                          PR_SYS_DISPATCH_OFF, 0, 0, 0, 0) != 0 ||
             munmap(gateway, 4096) != 0 || close(fd) != 0)
             fail("release SEH-only context");
+        while (!__atomic_load_n(&shared_handle_test.finished,
+                                __ATOMIC_ACQUIRE))
+            asm volatile("pause" ::: "memory");
+        pthread_join(shared_handle_thread, NULL);
         static const char result[] = "SEH_ONLY PASS\n";
         write(STDOUT_FILENO, result, sizeof(result) - 1);
         _exit(0);
@@ -2366,6 +2792,225 @@ int main(void)
                      (long)(uintptr_t)&pool_image.image_id, 0, 0, 0) != 0)
         fail("unload pool semantic test");
     free(pool_bytes);
+
+    precise_time_image.image = (uintptr_t)precise_time_bytes;
+    precise_time_image.size = (size_t)precise_time_stat.st_size;
+    precise_time_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                               WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&precise_time_image, 0, 0, 0) != 0 ||
+        precise_time_image.unresolved_imports ||
+        !precise_time_image.executable)
+        fail("stage precise time semantic test");
+    precise_time_name.length = sizeof(precise_time_name_buffer) - sizeof(uint16_t);
+    precise_time_name.maximum_length = sizeof(precise_time_name_buffer);
+    precise_time_name.buffer = (uintptr_t)precise_time_name_buffer;
+    precise_time_start.image_id = precise_time_image.image_id;
+    precise_time_start.driver_name = (uintptr_t)&precise_time_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&precise_time_start, 0, 0, 0) != 0 ||
+        precise_time_start.entry_status != 0 ||
+        !precise_time_start.driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "precise time semantic test failed status=0x%x object=%p\n",
+                precise_time_start.entry_status,
+                (void *)(uintptr_t)precise_time_start.driver_object);
+        return EXIT_FAILURE;
+    }
+    trace_gateway(gateway, "unbiased time semantics passed\n", 31);
+    {
+        struct whisky_ntmm_driver_stop precise_time_stop = {
+            .driver_object = precise_time_start.driver_object,
+        };
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&precise_time_stop, 0, 0, 0) != 0 ||
+            !precise_time_stop.unload_called)
+            fail("stop precise time semantic test");
+    }
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&precise_time_image.image_id, 0, 0, 0) != 0)
+        fail("unload precise time semantic test");
+    free(precise_time_bytes);
+
+    coalescable_timer_image.image = (uintptr_t)coalescable_timer_bytes;
+    coalescable_timer_image.size = (size_t)coalescable_timer_stat.st_size;
+    coalescable_timer_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                                    WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&coalescable_timer_image, 0, 0, 0) != 0 ||
+        coalescable_timer_image.unresolved_imports ||
+        !coalescable_timer_image.executable)
+        fail("stage coalescable timer semantic test");
+    coalescable_timer_name.length = sizeof(coalescable_timer_name_buffer) -
+                                   sizeof(uint16_t);
+    coalescable_timer_name.maximum_length =
+        sizeof(coalescable_timer_name_buffer);
+    coalescable_timer_name.buffer = (uintptr_t)coalescable_timer_name_buffer;
+    coalescable_timer_start.image_id = coalescable_timer_image.image_id;
+    coalescable_timer_start.driver_name =
+        (uintptr_t)&coalescable_timer_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&coalescable_timer_start, 0, 0, 0) != 0 ||
+        coalescable_timer_start.entry_status != 0 ||
+        !coalescable_timer_start.driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "coalescable timer semantic test failed status=0x%x object=%p\n",
+                coalescable_timer_start.entry_status,
+                (void *)(uintptr_t)coalescable_timer_start.driver_object);
+        return EXIT_FAILURE;
+    }
+    {
+        static const char marker[] = "coalescable timer semantics passed\n";
+        struct whisky_ntmm_driver_stop coalescable_timer_stop = {
+            .driver_object = coalescable_timer_start.driver_object,
+        };
+
+        trace_gateway(gateway, marker, sizeof(marker) - 1);
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&coalescable_timer_stop, 0, 0, 0) != 0 ||
+            !coalescable_timer_stop.unload_called)
+            fail("stop coalescable timer semantic test");
+    }
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&coalescable_timer_image.image_id,
+                     0, 0, 0) != 0)
+        fail("unload coalescable timer semantic test");
+    free(coalescable_timer_bytes);
+
+    power_setting_image.image = (uintptr_t)power_setting_bytes;
+    power_setting_image.size = (size_t)power_setting_stat.st_size;
+    power_setting_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                                WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&power_setting_image, 0, 0, 0) != 0 ||
+        power_setting_image.unresolved_imports ||
+        !power_setting_image.executable)
+        fail("stage power setting semantic test");
+    power_setting_name.length = sizeof(power_setting_name_buffer) -
+                                sizeof(uint16_t);
+    power_setting_name.maximum_length = sizeof(power_setting_name_buffer);
+    power_setting_name.buffer = (uintptr_t)power_setting_name_buffer;
+    power_setting_start.image_id = power_setting_image.image_id;
+    power_setting_start.driver_name = (uintptr_t)&power_setting_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&power_setting_start, 0, 0, 0) != 0 ||
+        power_setting_start.entry_status != 0 ||
+        !power_setting_start.driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "power setting semantic test failed status=0x%x object=%p\n",
+                power_setting_start.entry_status,
+                (void *)(uintptr_t)power_setting_start.driver_object);
+        return EXIT_FAILURE;
+    }
+    {
+        struct whisky_ntmm_driver_stop power_setting_stop = {
+            .driver_object = power_setting_start.driver_object,
+        };
+
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&power_setting_stop, 0, 0, 0) != 0 ||
+            !power_setting_stop.unload_called)
+            fail("stop power setting semantic test");
+    }
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&power_setting_image.image_id,
+                     0, 0, 0) != 0)
+        fail("unload power setting semantic test");
+    free(power_setting_bytes);
+
+    sid_conversion_image.image = (uintptr_t)sid_conversion_bytes;
+    sid_conversion_image.size = (size_t)sid_conversion_stat.st_size;
+    sid_conversion_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                                 WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&sid_conversion_image, 0, 0, 0) != 0 ||
+        sid_conversion_image.unresolved_imports ||
+        !sid_conversion_image.executable)
+        fail("stage SID conversion semantic test");
+    sid_conversion_name.length = sizeof(sid_conversion_name_buffer) -
+                                sizeof(uint16_t);
+    sid_conversion_name.maximum_length = sizeof(sid_conversion_name_buffer);
+    sid_conversion_name.buffer = (uintptr_t)sid_conversion_name_buffer;
+    sid_conversion_start.image_id = sid_conversion_image.image_id;
+    sid_conversion_start.driver_name = (uintptr_t)&sid_conversion_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&sid_conversion_start, 0, 0, 0) != 0 ||
+        sid_conversion_start.entry_status != 0 ||
+        !sid_conversion_start.driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "SID conversion semantic test failed status=0x%x object=%p\n",
+                sid_conversion_start.entry_status,
+                (void *)(uintptr_t)sid_conversion_start.driver_object);
+        return EXIT_FAILURE;
+    }
+    {
+        struct whisky_ntmm_driver_stop sid_conversion_stop = {
+            .driver_object = sid_conversion_start.driver_object,
+        };
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&sid_conversion_stop, 0, 0, 0) != 0 ||
+            !sid_conversion_stop.unload_called)
+            fail("stop SID conversion semantic test");
+    }
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&sid_conversion_image.image_id,
+                     0, 0, 0) != 0)
+        fail("unload SID conversion semantic test");
+    trace_gateway(gateway, "SID conversion semantics passed\n", 31);
+    free(sid_conversion_bytes);
+
+    alpc_message_attribute_image.image =
+        (uintptr_t)alpc_message_attribute_bytes;
+    alpc_message_attribute_image.size =
+        (size_t)alpc_message_attribute_stat.st_size;
+    alpc_message_attribute_image.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                                         WHISKY_NTMM_PE_EXECUTABLE;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_LOAD,
+                     (long)(uintptr_t)&alpc_message_attribute_image,
+                     0, 0, 0) != 0 ||
+        alpc_message_attribute_image.unresolved_imports ||
+        !alpc_message_attribute_image.executable)
+        fail("stage ALPC message-attribute semantic test");
+    alpc_message_attribute_name.length =
+        sizeof(alpc_message_attribute_name_buffer) - sizeof(uint16_t);
+    alpc_message_attribute_name.maximum_length =
+        sizeof(alpc_message_attribute_name_buffer);
+    alpc_message_attribute_name.buffer =
+        (uintptr_t)alpc_message_attribute_name_buffer;
+    alpc_message_attribute_start.image_id =
+        alpc_message_attribute_image.image_id;
+    alpc_message_attribute_start.driver_name =
+        (uintptr_t)&alpc_message_attribute_name;
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)&alpc_message_attribute_start,
+                     0, 0, 0) != 0 ||
+        alpc_message_attribute_start.entry_status != 0 ||
+        !alpc_message_attribute_start.driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "ALPC message-attribute test failed status=0x%x object=%p\n",
+                alpc_message_attribute_start.entry_status,
+                (void *)(uintptr_t)alpc_message_attribute_start.driver_object);
+        return EXIT_FAILURE;
+    }
+    {
+        struct whisky_ntmm_driver_stop stop = {
+            .driver_object = alpc_message_attribute_start.driver_object,
+        };
+
+        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                         (long)(uintptr_t)&stop, 0, 0, 0) != 0 ||
+            !stop.unload_called)
+            fail("stop ALPC message-attribute semantic test");
+    }
+    if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
+                     (long)(uintptr_t)&alpc_message_attribute_image.image_id,
+                     0, 0, 0) != 0)
+        fail("unload ALPC message-attribute semantic test");
+    trace_gateway(gateway, "ALPC message-attribute semantics passed\n", 40);
+    free(alpc_message_attribute_bytes);
 
     driver_name.length = (sizeof(driver_name_buffer) - sizeof(uint16_t));
     driver_name.maximum_length = sizeof(driver_name_buffer);
@@ -2916,18 +3561,55 @@ int main(void)
                 (unsigned long long)named_handle);
         return EXIT_FAILURE;
     }
-    uint64_t collision_handle = 0;
+    uint64_t collision_handle = 0xfeedfacecafebeefULL;
     const long collision_status = call_ntdll_stub3(
         ntcreate_directory_stub, (long)(uintptr_t)&collision_handle,
         0x000f000f, (long)(uintptr_t)&object_attributes);
     trace_gateway(gateway, collision_status == (long)STATUS_OBJECT_NAME_COLLISION ?
                   "collision passed\n" : "collision failed\n", 18);
-    if (collision_status != (long)STATUS_OBJECT_NAME_COLLISION) {
+    if (collision_status != (long)STATUS_OBJECT_NAME_COLLISION ||
+        collision_handle != 0xfeedfacecafebeefULL) {
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
-        fprintf(stderr, "named directory collision mismatch status=0x%lx\n",
-                (unsigned long)collision_status);
+        fprintf(stderr,
+                "named directory collision mismatch status=0x%lx handle=0x%llx\n",
+                (unsigned long)collision_status,
+                (unsigned long long)collision_handle);
         return EXIT_FAILURE;
     }
+    object_attributes.attributes |= 0x80;
+    uint64_t open_if_handle_a = 0;
+    uint64_t open_if_handle_b = 0;
+    const long open_if_status_a = call_ntdll_stub3(
+        ntcreate_directory_stub, (long)(uintptr_t)&open_if_handle_a,
+        0x000f000f, (long)(uintptr_t)&object_attributes);
+    const long open_if_status_b = call_ntdll_stub3(
+        ntcreate_directory_stub, (long)(uintptr_t)&open_if_handle_b,
+        0x000f000f, (long)(uintptr_t)&object_attributes);
+    const int open_if_values_valid =
+        open_if_status_a == 0x40000000L && open_if_status_b == 0x40000000L &&
+        open_if_handle_a && open_if_handle_b &&
+        open_if_handle_a != open_if_handle_b &&
+        open_if_handle_a != named_handle && open_if_handle_b != named_handle;
+    const long open_if_close_b = open_if_handle_b ?
+        call_ntdll_stub(ntclose_stub, (long)open_if_handle_b) :
+        (long)STATUS_INVALID_HANDLE;
+    const long open_if_close_a = open_if_handle_a ?
+        call_ntdll_stub(ntclose_stub, (long)open_if_handle_a) :
+        (long)STATUS_INVALID_HANDLE;
+    if (!open_if_values_valid || open_if_close_b != 0 ||
+        open_if_close_a != 0) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "overlapping OBJ_OPENIF handles status_a=0x%lx handle_a=0x%llx status_b=0x%lx handle_b=0x%llx close_a=0x%lx close_b=0x%lx\n",
+                (unsigned long)open_if_status_a,
+                (unsigned long long)open_if_handle_a,
+                (unsigned long)open_if_status_b,
+                (unsigned long long)open_if_handle_b,
+                (unsigned long)open_if_close_a,
+                (unsigned long)open_if_close_b);
+        return EXIT_FAILURE;
+    }
+    object_attributes.attributes &= ~0x80U;
     uint64_t opened_named_handle = 0;
     const long open_status = call_ntdll_stub3(
         ntopen_directory_stub, (long)(uintptr_t)&opened_named_handle,
@@ -3110,6 +3792,25 @@ int main(void)
         fprintf(stderr, "hierarchy removal status=0x%lx\n",
                 (unsigned long)removed_child_status);
         trace_gateway(gateway, "hierarchy removal failed\n", 27);
+        return EXIT_FAILURE;
+    }
+    object_attributes.object_name = (uintptr_t)&parent_name;
+    uint64_t recreated_parent = 0;
+    const long recreate_parent_status = call_ntdll_stub3(
+        ntcreate_directory_stub, (long)(uintptr_t)&recreated_parent,
+        0x000f000f, (long)(uintptr_t)&object_attributes);
+    const long recreated_parent_close = recreated_parent ?
+        call_ntdll_stub(ntclose_stub, (long)recreated_parent) :
+        (long)STATUS_INVALID_HANDLE;
+    if (recreate_parent_status != 0 || !recreated_parent ||
+        recreated_parent_close != 0) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr,
+                "hierarchy parent recreation status=0x%lx handle=0x%llx close=0x%lx\n",
+                (unsigned long)recreate_parent_status,
+                (unsigned long long)recreated_parent,
+                (unsigned long)recreated_parent_close);
+        trace_gateway(gateway, "hierarchy recreation failed\n", 29);
         return EXIT_FAILURE;
     }
     trace_gateway(gateway, "hierarchy retention passed\n", 28);
@@ -3302,8 +4003,13 @@ int main(void)
     selector = SYSCALL_DISPATCH_FILTER_BLOCK;
     final_status = call_ntdll_stub(ntclose_stub, final_handle);
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (final_status)
+        fail("same-process handle did not survive re-registration");
+    selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    final_status = call_ntdll_stub(ntclose_stub, final_handle);
+    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     if (final_status != (long)STATUS_INVALID_HANDLE)
-        fail("old process handle survived final release");
+        fail("closed process handle remained valid");
     if (ioctl(fd, WHISKY_NTMM_UNREGISTER) ||
         prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0) ||
         munmap(gateway, 4096) || close(fd))

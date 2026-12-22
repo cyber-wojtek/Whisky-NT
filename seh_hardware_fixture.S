@@ -245,6 +245,7 @@ seh_extended_restore_fixture:
 1:
 	subq $0x28, %rsp
 	movq %r10, %rcx
+	xorl %edx, %edx
 	callq *%r11
 	ud2
 seh_extended_restore_resume:

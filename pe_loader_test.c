@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,9 +144,23 @@ int main(int argc, char **argv)
     unsigned long expected_cfg_count = 8;
     unsigned long expected_cfg_table = 0x7000;
     unsigned long expected_targets_installed = 1;
+    unsigned long expected_ibt_landing_count = ULONG_MAX;
     __u32 image_kind = 0;
     __u32 executable = 0;
     const char *module_name = NULL;
+    const char *expected_landing = getenv("WHISKY_EXPECT_IBT_LANDING_COUNT");
+
+    if (expected_landing && *expected_landing) {
+        char *end;
+
+        errno = 0;
+        expected_ibt_landing_count = strtoul(expected_landing, &end, 0);
+        if (errno || *end || expected_ibt_landing_count > UINT32_MAX) {
+            fprintf(stderr, "invalid expected IBT landing count: %s\n",
+                    expected_landing);
+            return 2;
+        }
+    }
 
     if (argc >= 3) {
         char *end;
@@ -265,18 +280,21 @@ int main(int argc, char **argv)
         !request.security_cookie_initialized ||
         !request.guard_cf_table_validated ||
         request.guard_cf_targets_installed != expected_targets_installed ||
+        (expected_ibt_landing_count != ULONG_MAX &&
+         request.ibt_landing_count != expected_ibt_landing_count) ||
         request.guard_cf_count != expected_cfg_count ||
         request.guard_cf_table_rva != expected_cfg_table ||
         request.machine != 0x8664 || !request.image_id) {
         fprintf(stderr, "invalid inspection result: executable=%u unresolved=%u "
                 "cookie_initialized=%u cfg_count=%u cfg_table_validated=%u "
                 "cfg_table_rva=0x%" PRIx64 " targets_installed=%u "
-                "machine=0x%x image_id=%" PRIu64 "\n",
+                "ibt_landing_count=%u machine=0x%x image_id=%" PRIu64 "\n",
                 request.executable, request.unresolved_imports,
                 request.security_cookie_initialized, request.guard_cf_count,
                 request.guard_cf_table_validated,
                 (uint64_t)request.guard_cf_table_rva,
-                request.guard_cf_targets_installed, request.machine,
+                request.guard_cf_targets_installed, request.ibt_landing_count,
+                request.machine,
                 (uint64_t)request.image_id);
         ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &request.image_id);
         close(fd);
@@ -287,7 +305,8 @@ int main(int argc, char **argv)
            " entry_rva=0x%" PRIx64 " size=0x%" PRIx64
            " imports=%u resolved=%u unresolved=%u executable=%u cookie_initialized=%u "
            "guard_cf_count=%u guard_cf_table_rva=0x%" PRIx64
-           " guard_cf_table_validated=%u targets_installed=%u machine=0x%x\n",
+           " guard_cf_table_validated=%u targets_installed=%u"
+           " ibt_landing_count=%u machine=0x%x\n",
            (uint64_t)request.image_id, (uint64_t)request.image_base,
            (uint64_t)request.entry_rva, (uint64_t)request.mapped_size,
            request.import_count, request.resolved_imports,
@@ -295,7 +314,8 @@ int main(int argc, char **argv)
            request.security_cookie_initialized, request.guard_cf_count,
            (uint64_t)request.guard_cf_table_rva,
            request.guard_cf_table_validated,
-           request.guard_cf_targets_installed, request.machine);
+           request.guard_cf_targets_installed, request.ibt_landing_count,
+           request.machine);
     result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &request.image_id);
     if (result < 0) {
         fprintf(stderr, "PE_UNLOAD failed: %s (%d)\n", strerror(errno), errno);
