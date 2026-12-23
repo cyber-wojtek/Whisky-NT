@@ -1,0 +1,3 @@
+LIBRARY wmilib.sys
+EXPORTS
+    WmiFireEvent

@@ -1,0 +1,21 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAcquireFastMutexUnsafe
+    ExReleaseFastMutexUnsafe
+    ExAcquireFastMutex
+    ExReleaseFastMutex
+    KeEnterCriticalRegion
+    KeLeaveCriticalRegion
+    KeAreApcsDisabled
+    KeAreAllApcsDisabled
+    KeGetCurrentIrql
+    KeGetCurrentThread
+    KeInitializeEvent
+    KeReadStateEvent
+    KeSetEvent
+    KeClearEvent
+    KeDelayExecutionThread
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    ZwClose

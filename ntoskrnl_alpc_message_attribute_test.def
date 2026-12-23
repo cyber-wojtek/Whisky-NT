@@ -6,3 +6,11 @@ EXPORTS
     ZwAlpcCreatePort
     ZwAlpcSendWaitReceivePort
     ZwClose
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    KeDelayExecutionThread
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    PsGetCurrentProcessId

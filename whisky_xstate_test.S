@@ -56,7 +56,7 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 	pushq %rbp
 	movq %rsp, %rbp
 	andq $-16, %rsp
-	subq $0xa0, %rsp
+	subq $0x120, %rsp
 	/* RAX carries the wrapper continuation until the common frame starts. */
 	movq %rax, 0x90(%rsp)
 	movq %r10, 0x98(%rsp)
@@ -68,6 +68,9 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 	movq %rdi, 0x80(%rsp)
 	movq %rsi, 0x88(%rsp)
 	movq %rax, 0x78(%rsp)
+	leaq 0xa0(%rsp), %rdi
+	movq %r11, %rsi
+	call whisky_nt_native_callback_enter
 	movdqu %xmm0, 0x00(%rsp)
 	movdqu %xmm1, 0x10(%rsp)
 	movdqu %xmm2, 0x20(%rsp)
@@ -118,10 +121,15 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 	shrq $32, %rdx
 	wrmsr
 992:
-	movq 0x78(%rsp), %rax
-	movq 0x58(%rsp), %rdx
+	leaq 0xa0(%rsp), %rdi
+	call whisky_nt_native_callback_leave
+	testb %al, %al
+	jnz 993f
 	movdqu 0x00(%rsp), %xmm0
 	movdqu 0x10(%rsp), %xmm1
+993:
+	movq 0x78(%rsp), %rax
+	movq 0x58(%rsp), %rdx
 	movq %rbp, %rsp
 	popq %rbp
 	popq %r15
@@ -534,8 +542,8 @@ SYM_FUNC_START(whisky_call_nt_extension)
 SYM_FUNC_END(whisky_call_nt_extension)
 STACK_FRAME_NON_STANDARD whisky_call_nt_extension
 
-/* Invoke Windows driver callbacks without a host-IBT checked indirect call. */
-SYM_FUNC_START(whisky_call_nt_avl_compare)
+/* Invoke a Windows comparison callback with an optional third argument. */
+SYM_FUNC_START(whisky_call_nt_compare)
 	movq %rdi, %r11
 	movq %rcx, %r8
 	movq %rdx, %r10
@@ -546,8 +554,8 @@ SYM_FUNC_START(whisky_call_nt_avl_compare)
 	WHISKY_NT_TRANSFER
 1:
 	WHISKY_NT_RETURN_FRAME
-SYM_FUNC_END(whisky_call_nt_avl_compare)
-STACK_FRAME_NON_STANDARD whisky_call_nt_avl_compare
+SYM_FUNC_END(whisky_call_nt_compare)
+STACK_FRAME_NON_STANDARD whisky_call_nt_compare
 
 SYM_FUNC_START(whisky_call_nt_avl_allocate)
 	movq %rdi, %r11
@@ -574,7 +582,6 @@ STACK_FRAME_NON_STANDARD whisky_call_nt_avl_free
 /* HAL dispatch entries are invoked directly by native Windows code. */
 .macro WHISKY_HAL_HOST_ENTER stack_arg=0
 	pushq %r12
-	movq %fs:0x18, %r12
 	subq $0x30, %rsp
 	movq %rcx, 0x00(%rsp)
 	movq %rdx, 0x08(%rsp)
@@ -596,14 +603,21 @@ STACK_FRAME_NON_STANDARD whisky_call_nt_avl_free
 .endm
 
 .macro WHISKY_HAL_HOST_RETURN
-	addq $0x30, %rsp
-	pushq %rax
+	/* A sleeping HAL helper can resume its NT frame on a different CPU. */
+	movq %rax, %r12
+	pushq %rdi
+	pushq %rsi
+	leaq 0x30(%rsp), %rdi
+	call whisky_nt_native_fs_prepare
+	popq %rsi
+	popq %rdi
+	movq 0x20(%rsp), %rax
 	movl $0xc0000100, %ecx
-	movq %r12, %rax
-	movq %r12, %rdx
+	movq %rax, %rdx
 	shrq $32, %rdx
 	wrmsr
-	popq %rax
+	movq %r12, %rax
+	addq $0x30, %rsp
 	popq %r12
 	RET
 .endm

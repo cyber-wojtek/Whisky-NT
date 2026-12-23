@@ -177,6 +177,42 @@ seh_switch_divergent_table:
     .rva seh_switch_divergent_case
     .rva seh_switch_divergent_case
 .text
+.globl seh_gs_vector_prefix_fixture
+.def seh_gs_vector_prefix_fixture; .scl 2; .type 32; .endef
+seh_gs_vector_prefix_fixture:
+    leaq .Lseh_gs_vector_stream(%rip), %rcx
+    xorl %eax, %eax
+    cmpb $0x65, 2(%rcx)
+    sete %al
+    cmpb $WHISKY_SEH_GS_PREFIX, 8(%rcx)
+    sete %dl
+    andb %dl, %al
+    retq
+.Lseh_gs_vector_stream:
+    /* VPXOR's VEX payload contains 0x65. VZEROUPPER must fall through
+     * to the GS load even though its opcode is also used by legacy JA. */
+    .byte 0xc4, 0xe1, 0x65, 0xef, 0xc0
+    vzeroupper
+    movq %gs:0x18, %rax
+    retq
+
+.globl seh_gs_indexed_fixture
+.def seh_gs_indexed_fixture; .scl 2; .type 32; .endef
+.seh_proc seh_gs_indexed_fixture
+seh_gs_indexed_fixture:
+    pushq %r12
+    .seh_pushreg %r12
+    .seh_endprologue
+    movq $-0x170, %r12
+    movq %gs:0x188(,%r12), %rcx
+    movq %gs:0x18, %rdx
+    xorl %eax, %eax
+    cmpq %rcx, %rdx
+    sete %al
+    popq %r12
+    retq
+.seh_endproc
+
 .globl seh_gs_context_fixture
 .def seh_gs_context_fixture; .scl 2; .type 32; .endef
 .seh_proc seh_gs_context_fixture
@@ -216,7 +252,7 @@ seh_gs_context_fixture:
 	movzbl %dl, %ecx
 	shll $12, %ecx
 	orl %ecx, 0x24(%rsp)
-	movzbl %gs:0x1a4, %r10d
+	movl %gs:0x1a4, %r10d
 	movzbl %gs:0x250, %r11d
 	movzbl %gs:0x251, %ecx
 	movl %r10d, 0x28(%rsp)
@@ -389,6 +425,8 @@ seh_gs_relocated_leaf_fixture:
 	setne %al
 	movzbl %al, %eax
 	retq
+.globl seh_gs_relocated_leaf_fixture_end
+seh_gs_relocated_leaf_fixture_end:
 
 /* Exercise generated import thunks independently of genuine driver code.
  * Fourth and fifth arguments, caller locals, and all nonvolatile GPRs must

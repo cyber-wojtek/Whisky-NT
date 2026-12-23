@@ -380,10 +380,13 @@ static_assert(offsetof(struct whisky_nt_kprocess_layout, process_list_entry) == 
 static_assert(offsetof(struct whisky_nt_kprocess_layout, user_directory_table_base) == 0x388);
 static_assert(sizeof(struct whisky_nt_eprocess_layout) == 0xa40);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, unique_process_id) == 0x440);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, create_time) == 0x468);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, cookie) == 0x528);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, active_process_links) == 0x448);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, flags) == 0x464);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, inherited_from_unique_process_id) == 0x540);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, image_file_name) == 0x5a8);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, se_audit_process_creation_info) == 0x5c0);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, thread_list_head) == 0x5e0);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, exit_status) == 0x7d4);
 
@@ -1094,7 +1097,12 @@ struct whisky_nt_kprcb_layout {
     u32 mxcsr;
     u32 reserved_prefix;
     struct whisky_nt_ethread_layout *current_thread;
-    u8 to_speculation_shadow[0xf8 - 0x10];
+    u8 to_processor_number[0x24 - 0x10];
+    u32 number;
+    u8 to_processor_group[0xd0 - 0x28];
+    u8 group;
+    u8 group_index;
+    u8 to_speculation_shadow[0xf8 - 0xd2];
     u8 speculation_flags;
     u8 speculation_pending;
     u8 spec_ctrl;
@@ -1139,11 +1147,7 @@ struct whisky_nt_kpcr_storage_layout {
     u64 import_saved_r8[256];
     u64 import_saved_r9[256];
     u64 import_saved_r12[256];
-    struct whisky_nt_ethread_layout *translated_current_thread;
 };
-
-static_assert(offsetof(struct whisky_nt_kpcr_storage_layout,
-                       translated_current_thread) < 0x80000000U);
 
 /* Internal consistency checks for the declared layouts. These do not upgrade
  * fields sourced from the Age-mismatched PDB to exact-target evidence. */
@@ -1164,10 +1168,15 @@ static_assert(sizeof(struct whisky_nt_rtl_rb_tree_layout) == 0x10);
 static_assert(sizeof(struct whisky_nt_klock_entry_layout) == 0x60);
 static_assert(sizeof(struct whisky_nt_kthread_layout) == 0x430);
 static_assert(sizeof(struct whisky_nt_ethread_layout) == 0x898);
+static_assert(offsetof(struct whisky_nt_ethread_layout, cross_thread_flags) == 0x510);
+static_assert(offsetof(struct whisky_nt_ethread_layout, io_boost_count) == 0x550);
 static_assert(sizeof(struct whisky_nt_kprcb_layout) == 0xaf00);
 static_assert(sizeof(struct whisky_nt_dpc_data_layout) == 0x28);
 static_assert(sizeof(struct whisky_nt_kpcr_layout) == 0xb080);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, mxcsr) == 0x0);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, number) == 0x24);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, group) == 0xd0);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, group_index) == 0xd1);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, task_register) == 0x170);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, ldt_register) == 0x172);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, speculation_flags) == 0xf8);

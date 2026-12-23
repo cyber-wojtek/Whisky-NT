@@ -8,10 +8,30 @@
 	pushq %rbp
 	movq %rsp, %rbp
 	andq $-16, %rsp
-	subq $\size, %rsp
+	subq $(\size + 0x40), %rsp
+	movq %r11, \size(%rsp)
+	movq %rcx, (\size + 0x08)(%rsp)
+	movq %rdx, (\size + 0x10)(%rsp)
+	movq %r8, (\size + 0x18)(%rsp)
+	movq %r9, (\size + 0x20)(%rsp)
+	leaq (\size + 0x28)(%rsp), %rdi
+	call whisky_nt_seh_callback_enter
+	movq \size(%rsp), %r11
+	movq (\size + 0x08)(%rsp), %rcx
+	movq (\size + 0x10)(%rsp), %rdx
+	movq (\size + 0x18)(%rsp), %r8
+	movq (\size + 0x20)(%rsp), %r9
+.endm
+
+.macro WHISKY_SEH_LEAVE_FRAME size
+	movq %rax, \size(%rsp)
+	leaq (\size + 0x28)(%rsp), %rdi
+	call whisky_nt_seh_callback_leave
+	movq \size(%rsp), %rax
 .endm
 
 .macro WHISKY_SEH_RETURN_FRAME
+	WHISKY_SEH_LEAVE_FRAME 0x20
 	movq %rbp, %rsp
 	popq %rbp
 	RET
@@ -135,9 +155,7 @@ SYM_FUNC_START(whisky_seh_RtlVirtualUnwind)
 SYM_FUNC_END(whisky_seh_RtlVirtualUnwind)
 STACK_FRAME_NON_STANDARD whisky_seh_RtlVirtualUnwind
 
-/* Capture the public RtlUnwindEx caller state into its ContextRecord. */
-SYM_FUNC_START(whisky_seh_RtlUnwindEx)
-	.byte 0xf3, 0x0f, 0x1e, 0xfa
+	.macro whisky_unwind_frame
 	pushq %r11
 	pushq %rbp
 	pushq %r12
@@ -149,6 +167,23 @@ SYM_FUNC_START(whisky_seh_RtlUnwindEx)
 	movq %rbx, -0x08(%rbp)
 	movq %rsi, -0x10(%rbp)
 	movq %rdi, -0x18(%rbp)
+	.endm
+
+/* The two-argument import supplies only the ordinary x64 shadow area. */
+SYM_FUNC_START(whisky_seh_local_unwind)
+	.byte 0xf3, 0x0f, 0x1e, 0xfa
+	whisky_unwind_frame
+	xorl %r8d, %r8d
+	xorl %r9d, %r9d
+	movq $0, -0x20(%rbp)
+	jmp .Lunwind_capture_caller
+SYM_FUNC_END(whisky_seh_local_unwind)
+STACK_FRAME_NON_STANDARD whisky_seh_local_unwind
+
+/* Capture the public RtlUnwindEx caller state into its ContextRecord. */
+SYM_FUNC_START(whisky_seh_RtlUnwindEx)
+	.byte 0xf3, 0x0f, 0x1e, 0xfa
+	whisky_unwind_frame
 	movq 0x58(%rbp), %r12
 	movabsq $0x5753485953454831, %rax
 	cmpq %rax, %r13
@@ -164,10 +199,10 @@ SYM_FUNC_START(whisky_seh_RtlUnwindEx)
 	call whisky_seh_RtlUnwindExImpl
 	ud2
 4:
-	testq %r12, %r12
-	jnz 1f
+	movq 0x60(%rbp), %r11
+	movq %r11, -0x20(%rbp)
+.Lunwind_capture_caller:
 	leaq -0x538(%rbp), %r12
-1:
 	movq %rax, 0x78(%r12)
 	movq %rcx, 0x80(%r12)
 	movq %rdx, 0x88(%r12)
@@ -214,7 +249,7 @@ SYM_FUNC_START(whisky_seh_RtlUnwindEx)
 	andq $-16, %rsp
 	subq $0x40, %rsp
 	movq %r12, 0x20(%rsp)
-	movq 0x60(%rbp), %rax
+	movq -0x20(%rbp), %rax
 	movq %rax, 0x28(%rsp)
 	call whisky_seh_RtlUnwindExCapturedImpl
 	ud2
@@ -359,7 +394,52 @@ SYM_FUNC_START(whisky_seh_RtlCaptureContext)
 SYM_FUNC_END(whisky_seh_RtlCaptureContext)
 STACK_FRAME_NON_STANDARD whisky_seh_RtlCaptureContext
 
+SYM_FUNC_START(whisky_seh_RtlCaptureStackBackTrace)
+	.byte 0xf3, 0x0f, 0x1e, 0xfa
+	movq %rcx, 0x08(%rsp)
+	movq %rdx, 0x10(%rsp)
+	movq %r8, 0x18(%rsp)
+	movq %r9, 0x20(%rsp)
+	pushq %rbp
+	movq %rsp, %rbp
+	subq $0x500, %rsp
+	leaq 0x30(%rsp), %rcx
+	call whisky_seh_RtlCaptureContext
+	leaq 0x30(%rsp), %rax
+	leaq 0x10(%rbp), %rcx
+	movq %rcx, 0x98(%rax)
+	movq 0x00(%rbp), %rcx
+	movq %rcx, 0xa0(%rax)
+	movq 0x08(%rbp), %rcx
+	movq %rcx, 0xf8(%rax)
+	movq %rax, 0x20(%rsp)
+	movq 0x10(%rbp), %rcx
+	movq 0x18(%rbp), %rdx
+	movq 0x20(%rbp), %r8
+	movq 0x28(%rbp), %r9
+	call whisky_seh_capture_stack_back_trace
+	movq %rbp, %rsp
+	popq %rbp
+	RET
+SYM_FUNC_END(whisky_seh_RtlCaptureStackBackTrace)
+STACK_FRAME_NON_STANDARD whisky_seh_RtlCaptureStackBackTrace
+
 SYM_FUNC_START(whisky_seh_restore_context_asm)
+	pushq %rbp
+	movq %rsp, %rbp
+	andq $-16, %rsp
+	subq $0x20, %rsp
+	movq %rcx, 0x00(%rsp)
+	movq %rdx, 0x08(%rsp)
+	movq %r8, 0x10(%rsp)
+	movq %r9, 0x18(%rsp)
+	call whisky_nt_seh_transfer_prepare
+	movq 0x00(%rsp), %rcx
+	movq 0x08(%rsp), %rdx
+	movq 0x10(%rsp), %r8
+	movq 0x18(%rsp), %r9
+	movq %rbp, %rsp
+	popq %rbp
 	movq %rcx, %r11
 	testq %rdx, %rdx
 	jz 1f
@@ -489,6 +569,7 @@ SYM_FUNC_START(whisky_seh_call_handler)
 	ANNOTATE_UNRET_SAFE
 	ret
 1:
+	WHISKY_SEH_LEAVE_FRAME 0x20
 	movq %rbp, %rsp
 	popq %rbp
 	popq %r14

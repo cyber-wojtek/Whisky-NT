@@ -64,6 +64,9 @@ __declspec(dllimport) void *RtlVirtualUnwind(
     ULONG handler_type, ULONG64 image_base, ULONG64 control_pc,
     struct runtime_function *entry, void *context, void **handler_data,
     ULONG64 *establisher_frame, void *context_pointers);
+__declspec(dllimport) void *ExAllocatePoolWithTag(ULONG pool_type,
+                                                ULONG64 size, ULONG tag);
+__declspec(dllimport) void ExFreePoolWithTag(void *allocation, ULONG tag);
 __declspec(dllimport) unsigned char RtlDispatchException(
     void *record, void *context);
 __declspec(dllimport) ULONG __C_specific_handler(
@@ -140,6 +143,8 @@ extern ULONG seh_compiler_malformed_unwind_run(
     ULONG64 image_base, ULONG64 control_pc, struct runtime_function *entry);
 extern ULONG seh_compiler_exraise_exception_run(void);
 extern ULONG seh_gs_context_fixture(void);
+extern ULONG seh_gs_vector_prefix_fixture(void);
+extern ULONG seh_gs_indexed_fixture(void);
 extern ULONG seh_import_abi_fixture(void);
 extern ULONG seh_switch_copy_fixture(ULONG selector);
 extern ULONG seh_switch_spilled_fixture(ULONG selector);
@@ -148,6 +153,7 @@ extern void seh_switch_divergent_case(void);
 extern ULONG seh_gs_leaf_fixture(void);
 extern ULONG seh_gs_leaf_dispatch_fixture(void);
 extern ULONG seh_gs_relocated_leaf_fixture(void);
+extern UCHAR seh_gs_relocated_leaf_fixture_end[];
 extern ULONG seh_gs_nmi_window_fixture(void);
 typedef ULONG (*seh_gs_leaf_routine)(void);
 static seh_gs_leaf_routine volatile seh_gs_relocated_leaf_target =
@@ -546,6 +552,85 @@ static NTSTATUS seh_run_hardware_fixture(void)
     if (!RtlDeleteFunctionTable(dynamic_table))
         return (NTSTATUS)0xc0020031;
     return 0;
+}
+
+static NTSTATUS seh_run_dynamic_hardware_fixture(void)
+{
+    static const UCHAR code[] = {
+        0xf3, 0x0f, 0x1e, 0xfa,             /* ENDBR64 */
+        0x0f, 0x0b,                         /* UD2 */
+        0x31, 0xd2,                         /* XOR EDX, EDX */
+        0x8b, 0x02,                         /* MOV EAX, [RDX] */
+        0x65, 0x48, 0x8b, 0x04, 0x25,       /* MOV RAX, GS:[0x18] */
+        0x18, 0, 0, 0,
+        0xc3,                               /* RET */
+    };
+    const ULONG tag = 0x65475357;
+    const UCHAR *leaf = (const UCHAR *)(void *)seh_gs_relocated_leaf_fixture;
+    ULONG64 leaf_size = (ULONG64)seh_gs_relocated_leaf_fixture_end -
+                        (ULONG64)leaf;
+    ULONG64 blob_size = leaf_size > sizeof(code) ? leaf_size : sizeof(code);
+    volatile UCHAR *blob = ExAllocatePoolWithTag(0, blob_size, tag);
+    ULONG (*copied_leaf)(void) = (void *)blob;
+    ULONG64 (*routine)(void) = (void *)blob;
+    ULONG64 address = (ULONG64)(void *)blob;
+    ULONG64 handler = (ULONG64)(void *)seh_hardware_continue_handler;
+    ULONG64 unwind = (ULONG64)(void *)hardware_unwind;
+    ULONG64 base = address < handler ? address : handler;
+    ULONG64 kpcr, result;
+    ULONG cpuid_leaf = 0;
+    ULONG saved_count = hardware_handler_count;
+    struct runtime_function function;
+    NTSTATUS status = (NTSTATUS)0xc00200c7;
+
+    if (!blob)
+        return status;
+    for (unsigned int i = 0; i < leaf_size; ++i)
+        blob[i] = leaf[i];
+    if (copied_leaf() != 0)
+        goto free_blob;
+    /* A callable allocation does not supply a PE owner for a registered
+     * function-table callback. Rejection must leave no registration. */
+    if (RtlInstallFunctionTableCallback(0x7003, address, (ULONG)leaf_size,
+                                         (void *)blob, 0, 0)) {
+        RtlDeleteFunctionTable((struct runtime_function *)0x7003);
+        goto free_blob;
+    }
+    if (RtlDeleteFunctionTable((struct runtime_function *)0x7003))
+        goto free_blob;
+    if (unwind < base)
+        base = unwind;
+    if (address - base > 0xffffffffU - sizeof(code) ||
+        handler - base > 0xffffffffU || unwind - base > 0xffffffffU)
+        goto free_blob;
+    for (unsigned int i = 0; i < sizeof(code); ++i)
+        blob[i] = code[i];
+    __asm__ volatile("cpuid" : "+a"(cpuid_leaf) : : "rbx", "rcx", "rdx", "memory");
+
+    hardware_unwind[0] = 0x09;
+    hardware_unwind[1] = 0;
+    hardware_unwind[2] = 0;
+    hardware_unwind[3] = 0;
+    *(ULONG *)(void *)(hardware_unwind + 4) = (ULONG)(handler - base);
+    function.begin_address = (ULONG)(address - base);
+    function.end_address = (ULONG)(address - base + sizeof(code));
+    function.unwind_info_address = (ULONG)(unwind - base);
+    if (!RtlAddFunctionTable(&function, 1, base))
+        goto free_blob;
+
+    hardware_handler_count = 0;
+    __asm__ volatile("movq %%gs:0x18, %0" : "=r"(kpcr));
+    result = routine();
+    if (RtlDeleteFunctionTable(&function) && result == kpcr && kpcr &&
+        hardware_handler_count == 2 &&
+        hardware_handler_codes[0] == 0xc000001d &&
+        hardware_handler_codes[1] == 0xc0000005 &&
+        hardware_fault_addresses[1] == 0)
+        status = 0;
+    hardware_handler_count = saved_count;
+free_blob:
+    ExFreePoolWithTag((void *)blob, tag);
+    return status;
 }
 
 static NTSTATUS seh_run_hardware_xmm6_fixture(void)
@@ -991,18 +1076,53 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         ULONG resumed_processor;
         ULONG initial_gs_status;
         ULONG resumed_gs_status;
+        ULONG initial_raw_processor;
+        ULONG resumed_raw_processor;
+        const volatile UCHAR *initial_kpcr;
+        const volatile UCHAR *resumed_kpcr;
+        const volatile UCHAR *initial_prcb;
+        const ULONG code_tag = 0x7357744e;
+        static const UCHAR read_cpu[] = {
+            0xf3, 0x0f, 0x1e, 0xfa,             /* ENDBR64 */
+            0x65, 0x8b, 0x04, 0x25,             /* MOV EAX, GS:[disp32] */
+            0xa4, 0x01, 0, 0,
+            0xc3,                               /* RET */
+        };
+        volatile UCHAR *code = ExAllocatePoolWithTag(0, sizeof(read_cpu),
+                                                     code_tag);
+        ULONG (*read_raw_processor)(void) = (void *)code;
         NTSTATUS wait_status;
 
+        if (!code)
+            return (NTSTATUS)0xc00200b6;
+        for (unsigned int index = 0; index < sizeof(read_cpu); ++index)
+            code[index] = read_cpu[index];
         KeInitializeEvent(migration_event, 0, 0);
         initial_gs_status = seh_gs_context_fixture();
         initial_processor = KeGetCurrentProcessorNumber();
+        initial_raw_processor = read_raw_processor();
+        __asm__ volatile("movq %%gs:0x18, %0\n\t"
+                         "movq %%gs:0x20, %1"
+                         : "=r"(initial_kpcr), "=r"(initial_prcb));
         wait_status = KeWaitForSingleObject(migration_event, 0, 0, 0,
                                              &timeout);
         resumed_processor = KeGetCurrentProcessorNumber();
         resumed_gs_status = seh_gs_context_fixture();
+        resumed_raw_processor = read_raw_processor();
+        __asm__ volatile("movq %%gs:0x18, %0" : "=r"(resumed_kpcr));
+        ExFreePoolWithTag((void *)code, code_tag);
         return wait_status == 0x102 &&
                        initial_processor == initial_expected &&
                        resumed_processor == resumed_expected &&
+                       initial_raw_processor == initial_expected &&
+                       resumed_raw_processor == resumed_expected &&
+                       initial_kpcr != resumed_kpcr &&
+                       *(const volatile ULONG *)(initial_prcb + 0x24) ==
+                           initial_expected &&
+                       *(const volatile void *const volatile *)(initial_kpcr + 0x18) ==
+                           initial_kpcr &&
+                       *(const volatile void *const volatile *)(initial_kpcr + 0x20) ==
+                           initial_prcb &&
                        !initial_gs_status && !resumed_gs_status
                    ? 0 : (NTSTATUS)0xc00200b0;
     }
@@ -1014,6 +1134,10 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         registry_path->buffer && registry_path->buffer[0] == 'N')
         return seh_gs_nmi_window_fixture() == 0
                    ? 0 : (NTSTATUS)0xc00200c3;
+    if (!seh_gs_vector_prefix_fixture())
+        return (NTSTATUS)0xc00200ae;
+    if (!seh_gs_indexed_fixture())
+        return (NTSTATUS)0xc00200af;
     if (seh_gs_relocated_leaf_target != seh_gs_relocated_leaf_fixture)
         return (NTSTATUS)0xc00200c4;
     if (seh_gs_leaf_fixture() != 0)
@@ -2172,6 +2296,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
 
     {
         NTSTATUS status = seh_run_hardware_fixture();
+
+        if (status)
+            return status;
+    }
+    {
+        NTSTATUS status = seh_run_dynamic_hardware_fixture();
 
         if (status)
             return status;

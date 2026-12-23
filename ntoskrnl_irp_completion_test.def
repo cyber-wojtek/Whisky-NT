@@ -1,6 +1,7 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     IoSynchronousCallDriver
+    IoForwardIrpSynchronously
     IoInitializeIrp
     IoAllocateIrp
     IoMakeAssociatedIrp
@@ -9,6 +10,12 @@ EXPORTS
     IoBuildSynchronousFsdRequest
     IoBuildDeviceIoControlRequest
     KeGetCurrentThread
+    IoSetThreadHardErrorMode
+    FsRtlQueryMaximumVirtualDiskNestingLevel
+    FsRtlGetVirtualDiskNestingLevel
+    IoAllocateWorkItem
+    IoQueueWorkItem
+    IoFreeWorkItem
     IofCompleteRequest
     IoSetCompletionRoutineEx
     IoAllocateMdl

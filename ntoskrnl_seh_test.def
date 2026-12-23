@@ -20,4 +20,5 @@ EXPORTS
     RtlUnwindEx
     RtlLookupFunctionEntry
     ExAllocatePoolWithTag
+    ExFreePoolWithTag
     ExRaiseException

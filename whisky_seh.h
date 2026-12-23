@@ -146,6 +146,11 @@ void whisky_seh_callback_image_release(void *image);
 
 void WHISKY_SEH_MS_ABI whisky_seh_RtlCaptureContext(
     struct whisky_seh_context *context);
+u16 WHISKY_SEH_MS_ABI whisky_seh_RtlCaptureStackBackTrace(
+    u32 skip, u32 count, void **frames, u32 *hash);
+u16 WHISKY_SEH_MS_ABI whisky_seh_capture_stack_back_trace(
+    u32 skip, u32 count, void **frames, u32 *hash, struct whisky_seh_context *context);
+bool whisky_seh_step_image_frame(struct whisky_seh_context *context, u64 image_base);
 __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlRestoreContext(
     struct whisky_seh_context *context, struct whisky_seh_exception_record *record);
 bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(
@@ -159,6 +164,8 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindEx(
     struct whisky_seh_exception_record *record, u64 return_value,
     struct whisky_seh_context *context,
     struct whisky_seh_unwind_history_table *history);
+__noreturn void WHISKY_SEH_MS_ABI whisky_seh_local_unwind(u64 target_frame,
+                                                         u64 target_ip);
 __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExFromContext(
     u64 target_frame, u64 target_ip,
     struct whisky_seh_exception_record *record, u64 return_value,

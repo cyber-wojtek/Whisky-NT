@@ -27,6 +27,27 @@ int whisky_insn_get_length(struct insn *insn);
 #include "whisky_x86_inat.c"
 #include "whisky_x86_insn.c"
 
+int whisky_insn_translate_gs(struct insn *insn, u8 *bytes, int length)
+{
+    unsigned int prefix_end;
+    int error = whisky_insn_decode(insn, bytes, length, INSN_MODE_64);
+
+    if (error)
+        return error;
+    if (!insn->length || insn->length > length)
+        return -ENOEXEC;
+
+    /* Preserve effective addresses and instruction length. The vector and
+     * REX2 payload bytes are outside the legacy prefix span. */
+    prefix_end = insn->emulate_prefix_size + insn->prefixes.nbytes;
+    for (unsigned int index = insn->emulate_prefix_size;
+         index < prefix_end; ++index) {
+        if (bytes[index] == 0x65)
+            bytes[index] = 0x64;
+    }
+    return 0;
+}
+
 /* Linux inline helpers use these unexported names. Keep aliases local to this
  * translation unit so the module does not depend on kernel exports. */
 insn_attr_t inat_get_opcode_attribute(insn_byte_t opcode)

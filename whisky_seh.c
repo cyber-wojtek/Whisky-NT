@@ -892,6 +892,7 @@ static int whisky_seh_virtual_unwind(u32 handler_type, u64 image_base,
                                      u32 depth)
 {
     struct whisky_seh_unwind_info info;
+    struct whisky_seh_runtime_function chained_entry;
     struct whisky_seh_decoded_operation *ops;
     u8 *unwind_address;
     u32 operation_count;
@@ -899,13 +900,11 @@ static int whisky_seh_virtual_unwind(u32 handler_type, u64 image_base,
     u32 index;
     u64 original_rsp;
     void *handler = NULL;
-    bool machine_frame = false;
+    bool machine_frame;
     int result;
 
     if (!context)
         return -EINVAL;
-    if (depth >= 32)
-        return -EOPNOTSUPP;
     if (!entry) {
         u64 return_slot = context->rsp;
 
@@ -927,19 +926,24 @@ static int whisky_seh_virtual_unwind(u32 handler_type, u64 image_base,
             *handler_data = NULL;
         return 0;
     }
-    if (entry->unwind_info_address > 0xffffffffU - 4)
-        return -EINVAL;
     ops = kcalloc(256, sizeof(*ops), whisky_seh_allocation_flags());
     if (!ops)
         return -ENOMEM;
+
+decode_entry:
+    if (depth >= 32) {
+        result = -EOPNOTSUPP;
+        goto out;
+    }
+    if (entry->unwind_info_address > 0xffffffffU - 4)
+        goto unwind_invalid;
+    machine_frame = false;
     unwind_address = (u8 *)(unsigned long)(image_base +
                                            entry->unwind_info_address);
     result = whisky_seh_decode_unwind(unwind_address, &info, ops,
                                       &operation_count);
-    if (result) {
-        kfree(ops);
-        return result;
-    }
+    if (result)
+        goto out;
     original_rsp = context->rsp;
     if (context_pointers)
         memset(context_pointers, 0,
@@ -977,8 +981,7 @@ static int whisky_seh_virtual_unwind(u32 handler_type, u64 image_base,
             *handler_out = NULL;
         if (handler_data)
             *handler_data = NULL;
-        kfree(ops);
-        return 0;
+        goto out;
     }
     if (context_pointers)
         memset(context_pointers, 0,
@@ -1070,7 +1073,6 @@ next:
         continue;
     }
     if ((info.version_flags >> 3) & WHISKY_SEH_UNW_FLAG_CHAININFO) {
-        struct whisky_seh_runtime_function chained_entry;
         u32 aligned_slots = (info.code_count + 1) & ~1U;
         const void *chain_address = unwind_address + 4 + aligned_slots * 2;
 
@@ -1078,15 +1080,13 @@ next:
                             sizeof(chained_entry)) ||
             chained_entry.begin_address >= chained_entry.end_address ||
             chained_entry.unwind_info_address > 0xffffffffU - 4) {
-            kfree(ops);
-            return -ENOEXEC;
+            result = -ENOEXEC;
+            goto out;
         }
-        kfree(ops);
-        return whisky_seh_virtual_unwind(
-            handler_type, image_base,
-            image_base + chained_entry.end_address - 1, &chained_entry,
-            context, handler_out, handler_data, frame, context_pointers,
-            depth + 1);
+        control_pc = image_base + chained_entry.end_address - 1;
+        entry = &chained_entry;
+        ++depth;
+        goto decode_entry;
     }
     if (!machine_frame) {
         u64 return_slot = context->rsp;
@@ -1112,14 +1112,15 @@ next:
     }
     if (handler_out)
         *handler_out = handler;
+out:
     kfree(ops);
-    return 0;
+    return result;
 unwind_fault:
-    kfree(ops);
-    return -EFAULT;
+    result = -EFAULT;
+    goto out;
 unwind_invalid:
-    kfree(ops);
-    return -EINVAL;
+    result = -EINVAL;
+    goto out;
 }
 
 __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlRestoreContext(
@@ -1274,6 +1275,18 @@ void *whisky_seh_RtlVirtualUnwindImpl(
     if (result)
         return NULL;
     return handler;
+}
+
+bool whisky_seh_step_image_frame(struct whisky_seh_context *context, u64 image_base)
+{
+    u64 lookup_base;
+    struct whisky_seh_runtime_function *entry =
+        whisky_seh_RtlLookupFunctionEntry(context->rip, &lookup_base, NULL);
+
+    if (lookup_base && lookup_base != image_base)
+        return false;
+    return whisky_seh_virtual_unwind(0, image_base, context->rip, entry,
+                                     context, NULL, NULL, NULL, NULL, 0) == 0;
 }
 
 bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(

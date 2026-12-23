@@ -1,3 +1,10 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     RtlAppendUnicodeStringToString
+    RtlAppendUnicodeToString
+    wcscmp
+    wcsncmp
+    wcscpy_s
+    RtlUnicodeStringToInteger
+    qsort
+    RtlNtStatusToDosErrorNoTeb

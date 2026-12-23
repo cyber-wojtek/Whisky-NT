@@ -1,11 +1,16 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
+    RtlAddProcessTrustLabelAce
     IoCreateDevice
     IoDeleteDevice
     ObSetSecurityObjectByPointer
     ObGetObjectSecurity
     ObReleaseObjectSecurity
     SeConvertStringSecurityDescriptorToSecurityDescriptor
+    SeDeassignSecurity
+    SeCaptureSecurityDescriptor
+    SeReleaseSecurityDescriptor
+    RtlValidRelativeSecurityDescriptor
     ExFreePool
     ZwCreateDirectoryObject
     ZwClose
@@ -14,4 +19,13 @@ EXPORTS
     PsCreateSystemThread
     PsTerminateSystemThread
     ZwWaitForSingleObject
+    IoGetFileObjectGenericMapping
+    IoFileObjectType DATA
+    RtlMapGenericMask
     memset
+    SeAssignSecurity
+    SeCaptureSubjectContext
+    SeLockSubjectContext
+    SeUnlockSubjectContext
+    SeReleaseSubjectContext
+    SePublicDefaultDacl DATA

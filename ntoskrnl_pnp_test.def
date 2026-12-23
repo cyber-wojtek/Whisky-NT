@@ -2,6 +2,7 @@ LIBRARY ntoskrnl.exe
 EXPORTS
     IoRegisterPlugPlayNotification
     IoUnregisterPlugPlayNotification
+    IoUnregisterPlugPlayNotificationEx
     IoCreateDevice
     IoAttachDeviceToDeviceStack
     IoDetachDevice
@@ -13,11 +14,13 @@ EXPORTS
     IoGetDeviceObjectPointer
     IoGetRelatedDeviceObject
     IoReportTargetDeviceChange
+    IoReportTargetDeviceChangeAsynchronous
     RtlQueryRegistryValuesEx
     RtlFreeUnicodeString
     ExFreePool
     ExAllocatePoolWithTag
     ObDereferenceObject
+    ObDereferenceObjectDeferDelete
     ObfReferenceObject
     ObfDereferenceObject
     IofCompleteRequest
@@ -37,4 +40,8 @@ EXPORTS
     IoCreateSymbolicLink
     KeInitializeEvent
     KeSetEvent
+    KeGetCurrentThread
+    KeGetCurrentIrql
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
     KeWaitForSingleObject

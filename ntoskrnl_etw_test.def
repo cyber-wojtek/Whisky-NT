@@ -5,3 +5,14 @@ EXPORTS
     EtwUnregister
     EtwEventEnabled
     EtwWrite
+    EtwWriteTransfer
+    KeDelayExecutionThread
+    KeInitializeEvent
+    KeLowerIrql
+    KeSetEvent
+    KeWaitForSingleObject
+    KfRaiseIrql
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwClose
+    ZwWaitForSingleObject

@@ -1,0 +1,21 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeAlertThread
+    KeDelayExecutionThread
+    KeGetCurrentThread
+    KeInitializeApc
+    KeInitializeEvent
+    KeInsertQueueApc
+    KeLowerIrql
+    KeQueryInterruptTimePrecise
+    KeQuerySystemTimePrecise
+    KeRemoveQueueApc
+    KeResetEvent
+    KeSetEvent
+    KeTestAlertThread
+    KeWaitForSingleObject
+    KfRaiseIrql
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwClose
+    ZwWaitForSingleObject

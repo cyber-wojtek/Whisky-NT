@@ -57,6 +57,25 @@ __declspec(dllimport) UCHAR EtwEventEnabled(
 __declspec(dllimport) NTSTATUS EtwWrite(
     REGHANDLE registration_handle, const struct event_descriptor *descriptor,
     ULONG data_count, const struct event_data_descriptor *data);
+__declspec(dllimport) NTSTATUS EtwWriteTransfer(
+    REGHANDLE registration_handle, const struct event_descriptor *descriptor,
+    const struct guid *activity, const struct guid *related_activity,
+    ULONG data_count, const struct event_data_descriptor *data);
+__declspec(dllimport) UCHAR KfRaiseIrql(UCHAR level);
+__declspec(dllimport) void KeLowerIrql(UCHAR level);
+__declspec(dllimport) void KeInitializeEvent(void *event, UCHAR type, UCHAR state);
+__declspec(dllimport) NTSTATUS KeWaitForSingleObject(
+    void *event, long reason, UCHAR mode, UCHAR alertable, const long long *timeout);
+__declspec(dllimport) long KeSetEvent(void *event, long increment, UCHAR wait);
+__declspec(dllimport) NTSTATUS KeDelayExecutionThread(
+    UCHAR mode, UCHAR alertable, const long long *interval);
+__declspec(dllimport) NTSTATUS PsCreateSystemThread(
+    void **handle, ULONG access, void *attributes, void *process, void *id,
+    void (*start)(void *), void *context);
+__declspec(dllimport) NTSTATUS PsTerminateSystemThread(NTSTATUS status);
+__declspec(dllimport) NTSTATUS ZwWaitForSingleObject(
+    void *handle, UCHAR alertable, const long long *timeout);
+__declspec(dllimport) NTSTATUS ZwClose(void *handle);
 
 static const struct guid provider_id = {
     0x12345678, 0x9abc, 0x4def,
@@ -68,6 +87,9 @@ static REGHANDLE unload_handle;
 static ULONG callback_context_value = 0x65a39c17;
 static volatile ULONGLONG force_base_relocation =
     (ULONGLONG)(void *)&callback_count;
+static ULONGLONG transfer_started[3];
+static ULONG transfer_stopped, transfer_failure;
+static REGHANDLE transfer_handle;
 
 static void callback(const struct guid *source_id, ULONG is_enabled,
                      UCHAR level, ULONGLONG match_any_keyword,
@@ -87,6 +109,51 @@ static void DriverUnload(void *driver_object)
 {
     (void)driver_object;
     EtwUnregister(unload_handle);
+}
+
+static void transfer_worker(void *context)
+{
+    const long long pause = -10000;
+    NTSTATUS status;
+
+    (void)context;
+    if (EtwWriteTransfer(transfer_handle, NULL, NULL, NULL, 0, NULL))
+        transfer_failure = 1;
+    KeSetEvent(transfer_started, 0, 0);
+    while (!__atomic_load_n(&transfer_stopped, __ATOMIC_ACQUIRE)) {
+        status = EtwWriteTransfer(transfer_handle, NULL, NULL, NULL, 0, NULL);
+        if (status && status != STATUS_INVALID_HANDLE)
+            transfer_failure = 1;
+        if (KeDelayExecutionThread(0, 0, &pause))
+            break;
+    }
+    if (EtwWriteTransfer(transfer_handle, NULL, NULL, NULL, 0, NULL) !=
+            STATUS_INVALID_HANDLE)
+        transfer_failure = 1;
+    PsTerminateSystemThread(0);
+}
+
+static NTSTATUS test_transfer_rundown(REGHANDLE handle)
+{
+    const long long timeout = -50000000;
+    void *worker = NULL;
+    NTSTATUS status, unregistered, waited, closed;
+
+    KeInitializeEvent(transfer_started, 0, 0);
+    transfer_handle = handle;
+    transfer_stopped = transfer_failure = 0;
+    status = PsCreateSystemThread(&worker, 0x100000, NULL, NULL, NULL,
+                                  transfer_worker, NULL);
+    if (status)
+        return status;
+    status = KeWaitForSingleObject(transfer_started, 0, 0, 0, &timeout);
+    unregistered = EtwUnregister(handle);
+    __atomic_store_n(&transfer_stopped, 1, __ATOMIC_RELEASE);
+    waited = ZwWaitForSingleObject(worker, 0, NULL);
+    closed = ZwClose(worker);
+    if (status || unregistered || waited || closed || transfer_failure)
+        return (NTSTATUS)0xc0010017L;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS DriverEntry(void *driver_object, void *registry_path)
@@ -141,12 +208,24 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (EtwWrite(handle, &event, 1, &event_data) != STATUS_SUCCESS ||
         EtwWrite(0xdead, &event, 1, &event_data) != STATUS_INVALID_HANDLE)
         return (NTSTATUS)0xc0010012L;
+    if (EtwWriteTransfer(handle, &event, &provider_id, &provider_id, 1,
+                         &event_data) != STATUS_SUCCESS ||
+        EtwWriteTransfer(0, &event, NULL, NULL, 0, NULL) != STATUS_INVALID_HANDLE ||
+        EtwWriteTransfer(0xdead, &event, NULL, NULL, 0, NULL) != STATUS_INVALID_HANDLE)
+        return (NTSTATUS)0xc0010014L;
+    UCHAR previous_irql = KfRaiseIrql(15);
+    NTSTATUS ordinary_write = EtwWrite(handle, &event, 1, &event_data);
+    NTSTATUS transfer_write = EtwWriteTransfer(handle, &event, &provider_id,
+                                                NULL, 1, &event_data);
+    KeLowerIrql(previous_irql);
+    if (ordinary_write || transfer_write)
+        return (NTSTATUS)0xc0010015L;
     if (EtwSetInformation(handle, 3, &enabled, 1) || callback_count != 0)
         return (NTSTATUS)0xc0010005L;
     if (EtwSetInformation(handle, 3, &disabled, 1) || callback_count != 0 ||
         callback_error)
         return (NTSTATUS)0xc0010006L;
-    if (EtwUnregister(handle))
+    if (test_transfer_rundown(handle))
         return (NTSTATUS)0xc0010007L;
     handle = 0;
     if (EtwRegister(&provider_id, NULL, &callback_context_value, &handle) !=
@@ -158,6 +237,11 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (EtwSetInformation(handle, 3, &enabled, 1) !=
         STATUS_INVALID_PARAMETER)
         return (NTSTATUS)0xc0010008L;
+    if (EtwWriteTransfer(handle, &event, NULL, NULL, 0, NULL) != STATUS_INVALID_HANDLE)
+        return (NTSTATUS)0xc0010016L;
+    /* Leave this callback-free registration for image retirement. */
+    if (EtwRegister(&provider_id, NULL, NULL, &handle) || !handle)
+        return (NTSTATUS)0xc0010018L;
     status = EtwRegister(&provider_id, callback, &callback_context_value,
                          &unload_handle);
     if (status || !unload_handle)

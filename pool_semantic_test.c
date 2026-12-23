@@ -36,6 +36,31 @@ __declspec(dllimport) UCHAR KeGetCurrentIrql(void);
 #define TEST_TAG 0x54534f54
 #define TEST_PRIORITY_COUNT 10
 
+/* No PE executable section contains this routine. The first call uses a
+ * copied GS load and the second executes the same bytes after a write. */
+static const UCHAR kpcr_load_code[] = {
+    0xf3, 0x0f, 0x1e, 0xfa,             /* ENDBR64 */
+    0x65, 0x48, 0x8b, 0x04, 0x25,       /* MOV RAX, GS:[disp32] */
+    0x18, 0, 0, 0,
+    0xc3,                               /* RET */
+};
+
+static int test_generated_gs_code(void *allocation)
+{
+    unsigned long long (*routine)(void) = allocation;
+    volatile UCHAR *code = allocation;
+    unsigned long long self, prcb;
+
+    __asm__ volatile("movq %%gs:0x18, %0\n\tmovq %%gs:0x20, %1"
+                     : "=r"(self), "=r"(prcb));
+    for (unsigned int index = 0; index < sizeof(kpcr_load_code); ++index)
+        code[index] = kpcr_load_code[index];
+    if (!self || !prcb || routine() != self)
+        return 0;
+    code[9] = 0x20;
+    return routine() == prcb;
+}
+
 struct test_slist_header {
     unsigned long long sequence_and_depth;
     unsigned long long next_entry;
@@ -251,7 +276,8 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (((unsigned long long)atomic_large_nx & 0xfffULL) != 0 ||
         ((UCHAR *)atomic_nx)[63] != 0x29 ||
         ((UCHAR *)atomic_large_nx)[8192] != 0x3c ||
-        generated_routine() != 0x12345678U) {
+        generated_routine() != 0x12345678U ||
+        !test_generated_gs_code(atomic_executable)) {
         ExFreePoolWithTag(atomic_executable, TEST_TAG);
         ExFreePoolWithTag(atomic_large_nx, TEST_TAG);
         ExFreePoolWithTag(atomic_nx, TEST_TAG);

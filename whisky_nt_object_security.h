@@ -14,6 +14,156 @@ static void whisky_nt_security_snapshot_put(struct whisky_nt_security_snapshot *
         kfree(snapshot);
 }
 
+/*
+ * SeAssignSecurity 0x7046d0 and RtlpNewSecurityObject 0x602be0.
+ * A parentless leaf with a primary subject can select the token's defaults
+ * and use a plain DACL and at most one effective mandatory label.
+ */
+static u32 whisky_nt_assign_leaf_security(
+    struct whisky_nt_security_descriptor_relative *explicit,
+    const struct whisky_nt_token *token, const u32 mapping[4], void **output)
+{
+    struct whisky_nt_security_descriptor_absolute assigned = {
+        .revision = WHISKY_NT_SECURITY_DESCRIPTOR_REVISION,
+        .control = WHISKY_NT_SD_DACL_PRESENT,
+        .owner = (unsigned long)token->default_owner,
+        .group = (unsigned long)token->primary_group,
+    };
+    struct {
+        struct whisky_nt_acl_header acl;
+        struct whisky_nt_ace_header ace;
+        struct whisky_nt_sid sid;
+    } label = { .acl = { .revision = 2, .ace_count = 1 },
+                .ace = { .type = 17, .mask = 1 } };
+    static const u8 mandatory_authority[] = { 0, 0, 0, 0, 0, 16 };
+    const struct whisky_nt_acl_header *dacl = token->default_dacl;
+    struct whisky_nt_acl_header *explicit_dacl = NULL;
+    const struct whisky_nt_sid *integrity = token->integrity_sid;
+    const struct whisky_nt_sid *label_sid = NULL;
+    struct whisky_nt_security_descriptor_relative *result;
+    u32 length, status, dacl_used = 0;
+    u32 integrity_level;
+
+    if (!token->default_owner || !token->primary_group || !integrity ||
+        !integrity->subauthority_count)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    integrity_level = le32_to_cpu(integrity->subauthority[0]);
+    if (explicit) {
+        const struct whisky_nt_acl_header *sacl;
+
+        if (explicit->owner || explicit->group ||
+            (explicit->control & ~(WHISKY_NT_SECURITY_DESCRIPTOR_RELATIVE | 0x14)))
+            return WHISKY_NT_STATUS_NOT_SUPPORTED;
+        if (explicit->control & WHISKY_NT_SD_DACL_PRESENT) {
+            if (explicit->dacl)
+                explicit_dacl = (void *)((u8 *)explicit + explicit->dacl);
+            dacl = explicit_dacl;
+        }
+        sacl = (explicit->control & 0x10) && explicit->sacl ?
+               (const void *)((const u8 *)explicit + explicit->sacl) : NULL;
+        if (sacl) {
+            const struct whisky_nt_ace_header *ace = (const void *)(sacl + 1);
+
+            if (sacl->ace_count != 1 || sacl->revision != 2 ||
+                ace->type != 17 || ace->flags)
+                return WHISKY_NT_STATUS_NOT_SUPPORTED;
+            label_sid = (const void *)(ace + 1);
+            if (label_sid->subauthority_count != 1 || ace->mask & ~7U ||
+                memcmp(label_sid->identifier_authority, mandatory_authority,
+                       sizeof(mandatory_authority)))
+                return WHISKY_NT_STATUS_INVALID_PARAMETER;
+            label.ace.mask = ace->mask;
+            assigned.control |= 0x0800;
+        }
+    }
+
+    if (!label_sid && integrity_level < 0x2000)
+        label_sid = integrity;
+    if (label_sid) {
+        u32 sid_length = whisky_nt_RtlLengthSid(label_sid);
+
+        memcpy(&label.sid, label_sid, sid_length);
+        label.ace.size = sizeof(label.ace) + sid_length;
+        label.acl.size = sizeof(label.acl) + label.ace.size;
+        assigned.control |= 0x10;
+        assigned.sacl = (unsigned long)&label;
+    }
+    if (dacl) {
+        const u8 *cursor = (const void *)(dacl + 1);
+
+        if (!whisky_nt_acl_find_end(dacl, dacl->size, &dacl_used))
+            return WHISKY_NT_STATUS_INVALID_ACL;
+        for (u32 index = 0; index < dacl->ace_count; ++index) {
+            const struct whisky_nt_ace_header *ace = (const void *)cursor;
+            const struct whisky_nt_sid *sid = (const void *)(ace + 1);
+
+            if (ace->type > 1 || ace->flags ||
+                !memcmp(sid->identifier_authority,
+                        (const u8[]){0, 0, 0, 0, 0, 3}, 6))
+                return WHISKY_NT_STATUS_NOT_SUPPORTED;
+            cursor += ace->size;
+        }
+    }
+    if (explicit_dacl)
+        explicit_dacl->size = dacl_used;
+    assigned.dacl = (unsigned long)dacl;
+    length = whisky_nt_RtlLengthSecurityDescriptor(&assigned) - sizeof(assigned) +
+             sizeof(*result);
+    result = whisky_nt_pool_allocate(WHISKY_NT_POOL_PAGED, length, 0x64536553);
+    if (!result)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+
+    status = whisky_nt_RtlAbsoluteToSelfRelativeSD(&assigned, result, &length);
+    if (!status && result->dacl)
+        whisky_nt_security_map_acl((void *)((u8 *)result + result->dacl), mapping);
+    if (!status && whisky_copy_to_kernel_nofault(output, &result, sizeof(result)))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (status)
+        whisky_nt_pool_free(result, 0, false, 0);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_SeAssignSecurity(
+    const void *parent, const void *explicit, void **output, u8 directory,
+    const struct whisky_nt_security_subject_context *subject,
+    const u32 mapping[4], u32 pool_type)
+{
+    struct whisky_nt_security_subject_context captured_subject;
+    u32 captured_mapping[4], captured_length;
+    void *captured;
+    u32 status;
+    int error;
+
+    if (parent || directory || pool_type != WHISKY_NT_POOL_PAGED)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!subject || !mapping || !output ||
+        copy_from_kernel_nofault(&captured_subject, subject, sizeof(captured_subject)) ||
+        copy_from_kernel_nofault(captured_mapping, mapping, sizeof(captured_mapping)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!captured_subject.primary_token || captured_subject.client_token)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+
+    whisky_nt_xstate_suspend();
+    if (whisky_nt_pool_current_irql() > 1) {
+        status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+        goto out;
+    }
+    error = whisky_nt_capture_security_descriptor_kernel(explicit, &captured,
+                                                         &captured_length);
+    if (error) {
+        status = error == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
+                 error == -EFAULT ? WHISKY_NT_STATUS_ACCESS_VIOLATION :
+                                    WHISKY_NT_STATUS_INVALID_SECURITY_DESCR;
+        goto out;
+    }
+    status = whisky_nt_assign_leaf_security(captured, captured_subject.primary_token,
+                                            captured_mapping, output);
+    kfree(captured);
+out:
+    whisky_nt_xstate_resume();
+    return status;
+}
+
 static bool whisky_nt_security_owner_allowed(
     const struct whisky_nt_security_subject_context *subject, const u8 *owner,
     bool use_primary)

@@ -20,10 +20,19 @@ __declspec(dllimport) void *IoMakeAssociatedIrp(void *master,
 __declspec(dllimport) void IoFreeIrp(void *irp);
 __declspec(dllimport) void IoReuseIrp(void *irp, NTSTATUS status);
 __declspec(dllimport) NTSTATUS IoSynchronousCallDriver(void *device, void *irp);
+__declspec(dllimport) UCHAR IoForwardIrpSynchronously(void *device, void *irp);
 __declspec(dllimport) void *IoBuildDeviceIoControlRequest(
     ULONG code, void *device, void *input, ULONG input_length,
     void *output, ULONG output_length, UCHAR internal, void *event, void *iosb);
 __declspec(dllimport) void *KeGetCurrentThread(void);
+__declspec(dllimport) UCHAR IoSetThreadHardErrorMode(UCHAR enable);
+__declspec(dllimport) ULONG FsRtlQueryMaximumVirtualDiskNestingLevel(void);
+__declspec(dllimport) NTSTATUS FsRtlGetVirtualDiskNestingLevel(
+    void *device, ULONG *level, ULONG *flags);
+__declspec(dllimport) void *IoAllocateWorkItem(void *device);
+__declspec(dllimport) void IoQueueWorkItem(
+    void *work, void (*callback)(void *, void *), ULONG queue, void *context);
+__declspec(dllimport) void IoFreeWorkItem(void *work);
 __declspec(dllimport) void *IoBuildSynchronousFsdRequest(
     ULONG major, void *device, void *buffer, ULONG length,
     long long *offset, void *event, void *iosb);
@@ -107,6 +116,11 @@ static volatile unsigned long disposal_callbacks;
 static void *associated_master_expected;
 static void *dispatch_lifetime_device;
 static unsigned char dispatch_lifetime_event[0x18] __attribute__((aligned(8)));
+
+static void unload(void *driver)
+{
+    (void)driver;
+}
 static volatile ULONG dispatch_lifetime_checked;
 static volatile unsigned long long force_base_relocation =
     (unsigned long long)(void *)&callback_count;
@@ -475,7 +489,7 @@ static NTSTATUS synchronous_dispatch(void *device, void *packet)
 
     (void)device;
     *(ULONG *)(irp + 0x30) = 0xc0000022;
-    *(unsigned long long *)(irp + 0x38) = 0x12345678;
+    *(unsigned long long *)(irp + 0x38) = 0x12345678UL + *(ULONG *)(stack + 8);
     if (pending)
         IoMarkIrpPending(packet);
     IofCompleteRequest(packet, 0);
@@ -506,6 +520,41 @@ static NTSTATUS test_synchronous_dispatch(void *driver, void *device)
         IoFreeIrp(irp);
         if (result)
             break;
+    }
+    for (UCHAR pending = 0; !result && pending <= 1; ++pending) {
+        unsigned char *irp = IoAllocateIrp(2, 0);
+        unsigned char *current_stack;
+
+        if (!irp) {
+            result = (NTSTATUS)0xc000009a;
+            break;
+        }
+        /* Position this caller-owned IRP as received by the upper driver. */
+        current_stack = *(unsigned char **)(irp + 0xb8) - 0x48;
+        *(unsigned char **)(irp + 0xb8) = current_stack;
+        irp[0x43] = 2;
+        current_stack[1] = pending;
+        current_stack[3] = 0x05;
+        *(ULONG *)(current_stack + 8) = 0x1234;
+        if (!IoForwardIrpSynchronously(device, irp) ||
+            *(ULONG *)(irp + 0x30) != 0xc0000022 ||
+            *(unsigned long long *)(irp + 0x38) != 0x123468acULL ||
+            current_stack[3] != 0x05)
+            result = (NTSTATUS)0xc001007bL;
+        IoFreeIrp(irp);
+    }
+    if (!result) {
+        unsigned char *irp = IoAllocateIrp(1, 0);
+
+        if (!irp)
+            result = (NTSTATUS)0xc000009a;
+        else {
+            *(unsigned char **)(irp + 0xb8) -= 0x48;
+            irp[0x43] = 1;
+            if (IoForwardIrpSynchronously(device, irp) || irp[0x43] != 1)
+                result = (NTSTATUS)0xc001007cL;
+            IoFreeIrp(irp);
+        }
     }
     *major = previous;
     return result;
@@ -652,6 +701,136 @@ static NTSTATUS test_device_control_builder(void)
     return 0;
 }
 
+struct nesting_case {
+    NTSTATUS status;
+    ULONG information;
+    ULONG version;
+    ULONG backing;
+    ULONG nesting_flags;
+    ULONG depth;
+    NTSTATUS expected_status;
+    ULONG expected_depth;
+    ULONG expected_flags;
+    UCHAR pending;
+};
+
+#ifndef WHISKY_NESTING_TEST_MAXIMUM
+#define WHISKY_NESTING_TEST_MAXIMUM 2
+#endif
+
+static const struct nesting_case *active_nesting_case;
+static void *nesting_work;
+static UCHAR nesting_dispatch_valid;
+
+static void nesting_complete(void *device, void *packet)
+{
+    const struct nesting_case *scenario = active_nesting_case;
+    UCHAR *irp = packet;
+    ULONG *buffer = *(ULONG **)(irp + 0x18);
+
+    (void)device;
+    buffer[0] = scenario->version;
+    buffer[1] = scenario->backing;
+    buffer[2] = 0xff;
+    buffer[3] = scenario->nesting_flags;
+    buffer[4] = scenario->depth;
+    *(NTSTATUS *)(irp + 0x30) = scenario->status;
+    *(unsigned long long *)(irp + 0x38) = scenario->information;
+    IofCompleteRequest(irp, 0);
+}
+
+static NTSTATUS nesting_dispatch(void *device, void *packet)
+{
+    const struct nesting_case *scenario = active_nesting_case;
+    UCHAR *irp = packet;
+    UCHAR *stack = *(UCHAR **)(irp + 0xb8);
+    ULONG *buffer = *(ULONG **)(irp + 0x18);
+    UCHAR *requestor = *(UCHAR **)(irp + 0x98);
+    NTSTATUS status = scenario->status;
+
+    nesting_dispatch_valid = stack[0] == 14 && !irp[0x40] &&
+        *(ULONG *)(stack + 8) == 20 && *(ULONG *)(stack + 0x10) == 8 &&
+        *(ULONG *)(stack + 0x18) == 0x2d1190 && buffer[0] == 1 &&
+        buffer[1] == 0 && (*(ULONG *)(requestor + 0x510) & 0x10);
+    if (scenario->pending) {
+        IoMarkIrpPending(packet);
+        IoQueueWorkItem(nesting_work, nesting_complete, 1, packet);
+        return 0x103;
+    }
+    nesting_complete(device, packet);
+    return status;
+}
+
+static NTSTATUS test_virtual_disk_nesting(void *driver)
+{
+    static const struct nesting_case cases[] = {
+        { 0, 20, 1, 0, 0, 1, 0, 1, 1, 0 },
+        { 0, 20, 1, 1, 3, 9, 0, 2, 2, 1 },
+        { 0, 20, 1, 0, 2, 0, 0, 0, 3, 0 },
+        { 0, 20, 2, 1, 2, 1, 0, 0, 1, 0 },
+        { 0, 19, 1, 1, 2, 1, 0, 0, 1, 0 },
+        { (NTSTATUS)0xc0000010L, 0, 1, 1, 2, 1, 0, 0, 1, 0 },
+        { (NTSTATUS)0xc000009aL, 0, 1, 1, 2, 1,
+          (NTSTATUS)0xc000009aL, 0, 1, 0 },
+    };
+    UCHAR *thread = KeGetCurrentThread();
+    void **dispatch = (void **)((UCHAR *)driver + 0x70) + 14;
+    void *previous_dispatch = *dispatch;
+    void *disk = 0, *other = 0;
+    ULONG level = 0xff, flags = 0xfe;
+    NTSTATUS result = (NTSTATUS)0xc00100b0L;
+    UCHAR original_mode = IoSetThreadHardErrorMode(1);
+
+    if (IoCreateDevice(driver, 0, 0, 7, 0, 0, &disk) ||
+        IoCreateDevice(driver, 0, 0, 0x22, 0, 0, &other))
+        goto out;
+    nesting_work = IoAllocateWorkItem(disk);
+    if (!nesting_work || FsRtlQueryMaximumVirtualDiskNestingLevel() !=
+            WHISKY_NESTING_TEST_MAXIMUM)
+        goto out;
+    if (FsRtlGetVirtualDiskNestingLevel(other, &level, &flags) !=
+            (NTSTATUS)0xc0000010L || level != 0xff || flags != 0xfe)
+        goto out;
+
+    *dispatch = nesting_dispatch;
+    for (ULONG i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const struct nesting_case *scenario = &cases[i];
+        UCHAR enable = !(i & 1);
+        ULONG expected_depth = scenario->expected_depth;
+        ULONG thread_flags;
+        NTSTATUS status;
+
+        if (expected_depth > WHISKY_NESTING_TEST_MAXIMUM)
+            expected_depth = WHISKY_NESTING_TEST_MAXIMUM;
+        IoSetThreadHardErrorMode(enable);
+        thread_flags = *(ULONG *)(thread + 0x510);
+        active_nesting_case = scenario;
+        nesting_dispatch_valid = 0;
+        level = 0xff;
+        flags = 0xfe;
+        status = FsRtlGetVirtualDiskNestingLevel(disk, &level, i ? &flags : 0);
+        if (!nesting_dispatch_valid || status != scenario->expected_status ||
+            level != expected_depth ||
+            flags != (i ? scenario->expected_flags : 0xfe) ||
+            *(ULONG *)(thread + 0x510) != thread_flags) {
+            result = (NTSTATUS)(0xc00100b1UL + i);
+            goto out;
+        }
+    }
+    result = 0;
+
+out:
+    *dispatch = previous_dispatch;
+    IoSetThreadHardErrorMode(original_mode);
+    if (nesting_work)
+        IoFreeWorkItem(nesting_work);
+    if (other)
+        IoDeleteDevice(other);
+    if (disk)
+        IoDeleteDevice(disk);
+    return result;
+}
+
 NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
 {
     void *mdl;
@@ -692,6 +871,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     }
     {
         NTSTATUS status = test_device_control_builder();
+
+        if (status)
+            return status;
+    }
+    {
+        NTSTATUS status = test_virtual_disk_nesting(driver_object);
 
         if (status)
             return status;
@@ -1151,5 +1336,6 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             *(ULONG *)iosb || *(unsigned long long *)(iosb + 8) != sizeof(payload))
             return (NTSTATUS)0xc001004cL;
     }
+    *(void (**)(void *))((unsigned char *)driver_object + 0x68) = unload;
     return 0;
 }

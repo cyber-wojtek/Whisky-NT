@@ -1,8 +1,11 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     KeInitializeDpc
+    KeSetTargetProcessorDpc
+    KeSetTargetProcessorDpcEx
     KeInsertQueueDpc
     KeRemoveQueueDpc
+    KeFlushQueuedDpcs
     KeInitializeEvent
     KeSetEvent
     KeWaitForSingleObject

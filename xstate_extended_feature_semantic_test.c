@@ -4,6 +4,9 @@
 typedef int32_t NTSTATUS;
 
 __declspec(dllimport) uint64_t RtlGetEnabledExtendedFeatures(uint64_t mask);
+__declspec(dllimport) uint8_t KeRaiseIrqlToDpcLevel(void);
+__declspec(dllimport) void KeLowerIrql(uint8_t level);
+NTSTATUS xstate_extended_save_fixture(void);
 
 static void unload(void *driver)
 {
@@ -50,5 +53,16 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     if (RtlGetEnabledExtendedFeatures(enabled) != enabled ||
         RtlGetEnabledExtendedFeatures(~enabled) != 0)
         return (NTSTATUS)0xc0021003;
+    if (enabled & 4) {
+        NTSTATUS status = xstate_extended_save_fixture();
+        uint8_t previous_irql;
+
+        if (status)
+            return status;
+        previous_irql = KeRaiseIrqlToDpcLevel();
+        status = xstate_extended_save_fixture();
+        KeLowerIrql(previous_irql);
+        return status;
+    }
     return 0;
 }

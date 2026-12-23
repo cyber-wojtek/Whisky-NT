@@ -1,8 +1,16 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     IoAllocateMdl
+    IoBuildPartialMdl
+    MmSizeOfMdl
     IoFreeMdl
     MmBuildMdlForNonPagedPool
     MmProbeAndLockPages
     MmUnlockPages
     MmGetSystemAddressForMdlSafe
+    MmMapLockedPagesSpecifyCache
+    MmUnmapLockedPages
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
+    MmMapIoSpaceEx
+    MmUnmapIoSpace

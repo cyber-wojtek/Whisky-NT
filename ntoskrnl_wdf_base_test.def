@@ -1,0 +1,13 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoIsWdmVersionAvailable
+    IoGetStackLimits
+    KeQueryActiveProcessors
+    KeQueryActiveProcessorCountEx
+    KdRefreshDebuggerNotPresent
+    RtlPrefixUnicodeString
+    MmLockPagableDataSection
+    MmLockPagableImageSection
+    MmLockPagableSectionByHandle
+    MmUnlockPagableImageSection
+    _snwprintf

@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag
+    IoCreateDevice
+    IoDeleteDevice
+    IoWMIRegistrationControl
+    IoWMIDeviceObjectToProviderId
+    IoWMIWriteEvent
+    KeLowerIrql
+    KfRaiseIrql
+    memset

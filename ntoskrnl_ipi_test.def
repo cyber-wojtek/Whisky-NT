@@ -18,3 +18,5 @@ EXPORTS
     KeInitializeEvent
     KeSetEvent
     KeWaitForSingleObject
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag

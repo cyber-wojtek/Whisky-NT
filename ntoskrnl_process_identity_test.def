@@ -3,8 +3,15 @@ EXPORTS
     KeGetCurrentThread
     IoGetCurrentProcess
     PsGetCurrentProcess
+    PsGetCurrentThreadProcess
     PsGetProcessId
+    PsGetProcessCreateTimeQuadPart
+    PsLookupProcessByProcessId
+    PsSetCreateProcessNotifyRoutine
     PsIsSystemProcess
+    PsRegisterSiloMonitor
+    PsStartSiloMonitor
+    PsUnregisterSiloMonitor
     PsGetCurrentProcessId
     PsGetCurrentThreadProcessId
     PsGetCurrentThreadId
@@ -13,7 +20,16 @@ EXPORTS
     ObReferenceObjectByHandle
     ObfDereferenceObject
     ZwClose
+    ZwQueryInformationProcess
+    SeCaptureSubjectContext
+    SeReleaseSubjectContext
+    SeQueryAuthenticationIdToken
+    SeLocateProcessImageName
+    ExFreePoolWithTag
     KeInitializeEvent
+    KeDelayExecutionThread
+    KeQueryInterruptTimePrecise
+    KeQuerySystemTimePrecise
     KeSetEvent
     KeWaitForSingleObject
     IoCreateDevice
@@ -21,4 +37,5 @@ EXPORTS
     IoAllocateWorkItem
     IoQueueWorkItem
     IoFreeWorkItem
+    DbgPrintEx
     memset

@@ -19,6 +19,8 @@ __declspec(dllimport) NTSTATUS ZwClose(void *);
 __declspec(dllimport) void KeInitializeEvent(void *, uint32_t, uint8_t);
 __declspec(dllimport) int32_t KeSetEvent(void *, int32_t, uint8_t);
 __declspec(dllimport) NTSTATUS KeWaitForSingleObject(void *, uint32_t, uint8_t, uint8_t, const int64_t *);
+__declspec(dllimport) void *ExAllocatePoolWithTag(uint32_t, uint64_t, uint32_t);
+__declspec(dllimport) void ExFreePoolWithTag(void *, uint32_t);
 static struct {
     _Alignas(8) uint8_t ready[0x18];
     volatile uint32_t stop;
@@ -33,6 +35,7 @@ static struct {
     void *caller_id;
     uint64_t cookie;
     void *threads[64];
+    void *(*raw_current_thread)(void);
 } state;
 static void unload(void *driver) { (void)driver; }
 static void (*volatile relocation_anchor)(void *) = unload;
@@ -59,6 +62,8 @@ static uint64_t callback(uint64_t argument)
     __atomic_fetch_add(&state.arrived, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&state.arrived, __ATOMIC_SEQ_CST) < state.count)
         __asm__ volatile("pause");
+    if (state.raw_current_thread() != thread)
+        __atomic_fetch_add(&state.errors, 1, __ATOMIC_SEQ_CST);
     /* Volatile SIMD state must not leak into an interrupted host task. */
     __asm__ volatile("pcmpeqd %%xmm0, %%xmm0" : : : "xmm0");
     __atomic_fetch_add(&state.finished, 1, __ATOMIC_SEQ_CST);
@@ -95,6 +100,14 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     void *handle = 0, *thread = 0;
     _Alignas(8) uint8_t scheduling_event[0x18];
     int64_t scheduling_interval = -10000;
+    static const uint8_t read_thread[] = {
+        0xf3, 0x0f, 0x1e, 0xfa,             /* ENDBR64 */
+        0x65, 0x48, 0x8b, 0x04, 0x25,       /* MOV RAX, GS:[disp32] */
+        0x88, 0x01, 0, 0,
+        0xc3,                               /* RET */
+    };
+    const uint32_t code_tag = 0x4977744e;
+    volatile uint8_t *code = 0;
     NTSTATUS status;
 
     (void)registry;
@@ -121,6 +134,18 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         goto cleanup;
     while (!__atomic_load_n(&holder.running, __ATOMIC_ACQUIRE))
         KeWaitForSingleObject(scheduling_event, 0, 0, 0, &scheduling_interval);
+    code = ExAllocatePoolWithTag(0, sizeof(read_thread), code_tag);
+    if (!code) {
+        status = (NTSTATUS)0xc0020a04;
+        goto cleanup;
+    }
+    for (unsigned int index = 0; index < sizeof(read_thread); ++index)
+        code[index] = read_thread[index];
+    state.raw_current_thread = (void *)code;
+    if (state.raw_current_thread() != KeGetCurrentThread()) {
+        status = (NTSTATUS)0xc0020a05;
+        goto cleanup;
+    }
     for (unsigned iteration = 0; iteration < 12; ++iteration) {
         uint8_t previous = KfRaiseIrql(iteration & 1 ? 2 : 0);
         state.arrived = state.finished = state.errors = 0;
@@ -152,6 +177,8 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         }
     }
 cleanup:
+    if (code)
+        ExFreePoolWithTag((void *)code, code_tag);
     holder.stop = 1;
     if (KeWaitForSingleObject(thread, 0, 0, 0, 0) || holder.errors)
         status = (NTSTATUS)0xc0020a03;

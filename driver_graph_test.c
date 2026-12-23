@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <linux/prctl.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -563,7 +564,7 @@ static int start_boot_services(int fd, void *gateway, const char *sequence,
 {
     char *services, *cursor, *service;
 
-    if (!sequence)
+    if (!sequence || !*sequence)
         return 0;
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     services = strdup(sequence);
@@ -619,6 +620,7 @@ static int start_boot_services(int fd, void *gateway, const char *sequence,
         request.image_id = image.image_id;
         request.driver_name = (uintptr_t)&driver_name;
         request.registry_path = (uintptr_t)&registry_name;
+        request.flags = WHISKY_NTMM_DRIVER_START_SYSTEM;
         fprintf(stderr, "starting boot service %s image=%llu\n", service,
                 (unsigned long long)image.image_id);
         selector = SYSCALL_DISPATCH_FILTER_BLOCK;
@@ -636,8 +638,39 @@ static int start_boot_services(int fd, void *gateway, const char *sequence,
     return 0;
 fail:
     free(services);
-    selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     return -1;
+}
+
+static void start_unload_fixture_target(
+    int fd, void *gateway, const char *name, void *data, size_t size,
+    const uint16_t *driver, size_t driver_size, const uint16_t *key, size_t key_size,
+    struct whisky_ntmm_pe_load *image, struct whisky_ntmm_driver_start *start)
+{
+    char image_path[320];
+    struct whisky_ntmm_unicode_string driver_name = {
+        .length = driver_size - sizeof(uint16_t), .maximum_length = driver_size,
+        .buffer = (uintptr_t)driver,
+    };
+    struct whisky_ntmm_unicode_string registry_name = {
+        .length = key_size - sizeof(uint16_t), .maximum_length = key_size,
+        .buffer = (uintptr_t)key,
+    };
+
+    snprintf(image_path, sizeof(image_path), "\\SystemRoot\\System32\\drivers\\%s", name);
+    stage(fd, gateway, name, data, size,
+          WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE, image, image_path);
+    start->image_id = image->image_id;
+    start->driver_name = (uintptr_t)&driver_name;
+    start->registry_path = (uintptr_t)&registry_name;
+    if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
+                     (long)(uintptr_t)start) || start->entry_status ||
+        !start->driver_object) {
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        fprintf(stderr, "%s unload target start status=0x%08x\n", name,
+                start->entry_status);
+        exit(EXIT_FAILURE);
+    }
 }
 
 struct staged_provider {
@@ -652,7 +685,7 @@ static int stage_boot_providers(int fd, void *gateway, const char *sequence,
 {
     char *names, *cursor, *name;
 
-    if (!sequence)
+    if (!sequence || !*sequence)
         return 0;
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     names = strdup(sequence);
@@ -680,8 +713,8 @@ static int stage_boot_providers(int fd, void *gateway, const char *sequence,
                  "\\SystemRoot\\System32\\drivers\\%s", name);
         read_driver_image(windows_root, name, &data, &size);
         stage(fd, gateway, name, data, size,
-              WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE |
-                  WHISKY_NTMM_PE_EXPORT_PROVIDER, &image, image_path);
+              WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
+                  WHISKY_NTMM_PE_EXECUTABLE, &image, image_path);
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         free(data);
         provider->image_id = image.image_id;
@@ -693,7 +726,7 @@ static int stage_boot_providers(int fd, void *gateway, const char *sequence,
     return 0;
 fail:
     free(names);
-    selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     return -1;
 }
 
@@ -802,6 +835,10 @@ int main(int argc, char **argv)
     bool registry_snapshot_mode;
     bool combined_mode;
     const char *core_services = getenv("WHISKY_BOOT_CORE_SERVICES");
+    bool unload_fixture = getenv("WHISKY_DRIVER_UNLOAD_FIXTURE") != NULL;
+    struct whisky_ntmm_pe_load unload_target = {};
+    struct whisky_ntmm_pe_load unload_pnp_target = {};
+    struct whisky_ntmm_driver_stop unload_pnp_stop = {};
     const char *services_before_pci = getenv("WHISKY_BOOT_BEFORE_PCI");
     const char *services_after_pci = getenv("WHISKY_BOOT_AFTER_PCI");
     const char *provider_sequence = getenv("WHISKY_BOOT_PROVIDERS");
@@ -1021,6 +1058,118 @@ int main(int argc, char **argv)
     if (ioctl(fd, WHISKY_NTMM_REGISTER, &registration)) {
         perror("register");
         return 1;
+    }
+    if (getenv("WHISKY_STANDALONE_PE")) {
+        struct whisky_ntmm_pe_load fixture = {
+            .image = (uintptr_t)partmgr_data,
+            .size = partmgr_size,
+            .flags = WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE,
+        };
+        static const uint16_t name[] = u"\\Driver\\WhiskyStandalone";
+        struct whisky_ntmm_unicode_string object_name = {
+            .length = sizeof(name) - sizeof(name[0]),
+            .maximum_length = sizeof(name),
+            .buffer = (uintptr_t)name,
+        };
+        const char *image_kind = getenv("WHISKY_STANDALONE_IMAGE_KIND");
+
+        if (image_kind) {
+            if (!strcmp(image_kind, "auto"))
+                fixture.flags = WHISKY_NTMM_PE_EXECUTABLE;
+            else if (!strcmp(image_kind, "user"))
+                fixture.flags = WHISKY_NTMM_PE_USER_IMAGE |
+                                WHISKY_NTMM_PE_EXECUTABLE;
+            else if (strcmp(image_kind, "kernel"))
+                return 2;
+        }
+        long result = ioctl(fd, WHISKY_NTMM_PE_LOAD, &fixture);
+        int rejection = getenv("WHISKY_STANDALONE_DENIED") ? EPERM :
+                        getenv("WHISKY_STANDALONE_REJECT") ? EOPNOTSUPP : 0;
+        bool passed = false;
+
+        if (result < 0 && rejection && errno == rejection) {
+            passed = true;
+        } else if (!result && !rejection && fixture.executable && !fixture.unresolved_imports) {
+            start.image_id = fixture.image_id;
+            start.driver_name = (uintptr_t)&object_name;
+            if (getenv("WHISKY_STANDALONE_BOOT"))
+                start.flags = WHISKY_NTMM_DRIVER_START_SYSTEM;
+            long start_result = ioctl(fd, WHISKY_NTMM_DRIVER_START, &start);
+
+            if (!start_result &&
+                !start.entry_status && start.driver_object) {
+                stop.driver_object = start.driver_object;
+                passed = !ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &stop) &&
+                         stop.unload_called;
+            } else {
+                fprintf(stderr,
+                        "Standalone PE DriverEntry failed status=0x%08x object=%p ioctl=%ld\n",
+                        start.entry_status,
+                        (void *)(uintptr_t)start.driver_object, start_result);
+            }
+        }
+        if (fixture.image_id && ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &fixture.image_id))
+            passed = false;
+        if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
+            prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
+            passed = false;
+        printf("Standalone PE %s%s%s %s\n", rejection ? "rejection" : "lifecycle",
+               image_kind ? " " : "", image_kind ?: "",
+               passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
+    }
+    if (getenv("WHISKY_CHECK_IMPORT_ADMISSION")) {
+        static const uint16_t name[] = u"\\Driver\\WhiskyIncomplete";
+        struct whisky_ntmm_unicode_string object_name = {
+            .length = sizeof(name) - sizeof(name[0]),
+            .maximum_length = sizeof(name),
+            .buffer = (uintptr_t)name,
+        };
+        struct whisky_ntmm_pe_load fixture = {
+            .image = (uintptr_t)partmgr_data,
+            .size = partmgr_size,
+            .flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                     WHISKY_NTMM_PE_ALLOW_UNRESOLVED |
+                     WHISKY_NTMM_PE_EXECUTABLE,
+        };
+        long result;
+        bool passed;
+
+        stage(fd, gateway, "ntoskrnl.exe", kernel_data, kernel_size,
+              WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER,
+              &kernel, "\\SystemRoot\\System32\\ntoskrnl.exe");
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        result = ioctl(fd, WHISKY_NTMM_PE_LOAD, &fixture);
+        passed = result < 0 && errno == EOPNOTSUPP && !fixture.image_id;
+        if (fixture.image_id && ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &fixture.image_id))
+            passed = false;
+        fixture.flags = WHISKY_NTMM_PE_KERNEL_IMAGE |
+                        WHISKY_NTMM_PE_ALLOW_UNRESOLVED;
+        fixture.image_id = 0;
+        result = ioctl(fd, WHISKY_NTMM_PE_LOAD, &fixture);
+        if (result || fixture.executable || fixture.import_count != 2 ||
+            fixture.unresolved_imports != 1 || fixture.resolved_imports != 1 ||
+            !fixture.image_id) {
+            passed = false;
+        } else {
+            start.image_id = fixture.image_id;
+            start.driver_name = (uintptr_t)&object_name;
+            for (unsigned int flags = 0;
+                 flags <= WHISKY_NTMM_DRIVER_START_SYSTEM; ++flags) {
+                start.flags = flags;
+                result = ioctl(fd, WHISKY_NTMM_DRIVER_START, &start);
+                if (result >= 0 || errno != EOPNOTSUPP)
+                    passed = false;
+            }
+        }
+        if (fixture.image_id && ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &fixture.image_id))
+            passed = false;
+        if (ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &kernel.image_id) ||
+            ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
+            prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
+            passed = false;
+        printf("Incomplete import admission %s\n", passed ? "PASS" : "FAIL");
+        return passed ? 0 : 1;
     }
     stage_boot_volume(fd, gateway, &volume_stat);
     if (registry_snapshot)
@@ -1466,6 +1615,42 @@ int main(int argc, char **argv)
           WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
               WHISKY_NTMM_PE_EXECUTABLE, &wmilib,
               "\\SystemRoot\\System32\\drivers\\wmilib.sys");
+    if (unload_fixture) {
+        static const uint16_t null_key[] =
+            u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\Null";
+        static const uint16_t pnp_key[] =
+            u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WhiskyUnloadPnp";
+        static const uint16_t null_name[] = u"\\Driver\\Null";
+        static const uint16_t pnp_name[] = u"\\Driver\\WhiskyUnloadPnp";
+        const char *pnp_path = getenv("WHISKY_DRIVER_UNLOAD_PNP_PE");
+        struct whisky_ntmm_driver_start pnp_start = {};
+        struct whisky_ntmm_driver_start null_start = {};
+        void *bytes = NULL;
+        size_t size = 0;
+
+        if (!pnp_path) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "WHISKY_DRIVER_UNLOAD_PNP_PE is required for the unload fixture\n");
+            return 1;
+        }
+        stage_registry_dword(fd, gateway, pnp_key, sizeof(pnp_key),
+                             u"Type", sizeof(u"Type"), 1);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        read_driver_image(windows_root, "null.sys", &bytes, &size);
+        start_unload_fixture_target(fd, gateway, "null.sys", bytes, size,
+                                    null_name, sizeof(null_name), null_key,
+                                    sizeof(null_key), &unload_target, &null_start);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        free(bytes);
+        read_image(pnp_path, &bytes, &size);
+        start_unload_fixture_target(fd, gateway, "driver_unload_pnp_fixture.sys",
+                                    bytes, size, pnp_name, sizeof(pnp_name), pnp_key,
+                                    sizeof(pnp_key), &unload_pnp_target, &pnp_start);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        free(bytes);
+        selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        unload_pnp_stop.driver_object = pnp_start.driver_object;
+    }
     /* Core-group services precede the WDF and boot-bus driver groups in the
      * active SYSTEM hive. Start them once the kernel, HAL and WMILIB export
      * providers are present and before staging or starting later groups. */
@@ -1860,6 +2045,13 @@ int main(int argc, char **argv)
     }
     fprintf(stderr, "DriverEntry returned NTSTATUS 0x%08x\n",
             start.entry_status);
+    if (unload_fixture) {
+        if (ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &unload_pnp_stop) ||
+            !unload_pnp_stop.unload_called ||
+            unload_image(fd, &unload_pnp_target.image_id, "driver_unload_pnp_fixture.sys") ||
+            unload_image(fd, &unload_target.image_id, "null.sys"))
+            return 1;
+    }
     fflush(stderr);
     if (!start.driver_object) {
         fprintf(stderr, "%s DriverEntry returned success without DRIVER_OBJECT\n",

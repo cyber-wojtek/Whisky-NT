@@ -11,6 +11,7 @@ __declspec(dllimport) NTSTATUS IoDeleteSymbolicLink(void *);
 __declspec(dllimport) void *IoAllocateIrp(uint8_t, uint8_t);
 __declspec(dllimport) void IoFreeIrp(void *);
 __declspec(dllimport) NTSTATUS IofCallDriver(void *, void *);
+__declspec(dllimport) NTSTATUS PoCallDriver(void *, void *);
 __declspec(dllimport) void ExFreePoolWithTag(void *, uint32_t);
 __declspec(dllimport) uintptr_t ObfReferenceObject(void *);
 __declspec(dllimport) void ObfDereferenceObject(void *);
@@ -22,6 +23,7 @@ __declspec(dllimport) uint32_t DbgPrintEx(uint32_t, uint32_t, const char *, ...)
 
 static _Alignas(8) uint8_t wait_event[24];
 static volatile uint32_t visited;
+static volatile uint8_t use_power_call;
 
 static void delay(void)
 {
@@ -52,7 +54,9 @@ static NTSTATUS query(void *pdo, uint8_t minor, uint32_t argument,
         *(void **)(stack + 8) = buffer;
     *(NTSTATUS *)(irp + 0x30) = (NTSTATUS)0xc00000bb;
     *(uintptr_t *)(irp + 0x38) = 0;
-    NTSTATUS status = IofCallDriver(pdo, irp);
+    NTSTATUS status = use_power_call ? PoCallDriver(pdo, irp) :
+                       IofCallDriver(pdo, irp);
+    use_power_call = 0;
     if (status != *(NTSTATUS *)(irp + 0x30))
         status = (NTSTATUS)0xc0020b01;
     *information = *(uintptr_t *)(irp + 0x38);
@@ -222,6 +226,7 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         status = delete_status;
     for (unsigned repeat = 0; repeat < 8 && !status; ++repeat) {
         IoInvalidateDeviceRelations(bus, 0);
+        use_power_call = 1;
         status = verify_bus(bus, 0);
     }
     DbgPrintEx(77, 0, "PCI bridge fixture status=%08x visited=%u\n", status, visited);

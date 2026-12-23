@@ -112,8 +112,10 @@ struct whisky_ntmm_driver_start {
     __u64 registry_path;
     __u64 driver_object;
     __u32 entry_status;
-    __u32 reserved;
+    __u32 flags;
 };
+
+#define WHISKY_NTMM_DRIVER_START_SYSTEM 0x01u
 
 struct whisky_ntmm_unicode_string {
     __u16 length;

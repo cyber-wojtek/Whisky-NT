@@ -51,6 +51,21 @@ __declspec(dllimport) NTSTATUS ZwAlpcSendWaitReceivePort(
     struct alpc_message_attributes *receive_attributes,
     const int64_t *timeout);
 __declspec(dllimport) NTSTATUS ZwClose(uintptr_t handle);
+__declspec(dllimport) void KeInitializeEvent(void *event, uint8_t type,
+                                            uint8_t state);
+__declspec(dllimport) long KeSetEvent(void *event, long increment, uint8_t wait);
+__declspec(dllimport) NTSTATUS KeWaitForSingleObject(
+    void *object, long reason, uint8_t mode, uint8_t alertable,
+    const int64_t *timeout);
+__declspec(dllimport) NTSTATUS KeDelayExecutionThread(
+    uint8_t mode, uint8_t alertable, const int64_t *interval);
+__declspec(dllimport) NTSTATUS PsCreateSystemThread(
+    uintptr_t *handle, ULONG access, void *attributes, uintptr_t process,
+    void *id, void (*start)(void *), void *context);
+__declspec(dllimport) void PsTerminateSystemThread(NTSTATUS status);
+__declspec(dllimport) NTSTATUS ZwWaitForSingleObject(
+    uintptr_t handle, uint8_t alertable, const int64_t *timeout);
+__declspec(dllimport) uintptr_t PsGetCurrentProcessId(void);
 
 _Static_assert(sizeof(struct object_attributes) == 0x30,
                "OBJECT_ATTRIBUTES layout");
@@ -167,6 +182,92 @@ static int check_attribute_lookup(void)
     return 0;
 }
 
+struct close_wait_context {
+    uint64_t started[3];
+    uintptr_t port;
+    NTSTATUS status;
+    volatile ULONG completed;
+};
+
+static void close_wait_worker(void *argument)
+{
+    struct close_wait_context *context = argument;
+    struct port_message message;
+    SIZE_T size = sizeof(message);
+    const int64_t timeout = -20000000;
+
+    KeSetEvent(context->started, 0, 0);
+    context->status = ZwAlpcSendWaitReceivePort(
+        context->port, 0, 0, 0, &message, &size, 0, &timeout);
+    __atomic_store_n(&context->completed, 1, __ATOMIC_RELEASE);
+    PsTerminateSystemThread(0);
+}
+
+static int check_close_with_receiver(ULONG port_flags)
+{
+    static const uint16_t name_text[] = u"\\WhiskyAlpcClose";
+    const struct {
+        uint16_t length, maximum_length;
+        ULONG padding;
+        uintptr_t buffer;
+    } name = { sizeof(name_text) - 2, sizeof(name_text), 0,
+               (uintptr_t)name_text };
+    struct object_attributes attributes;
+    uint64_t port_attributes[9];
+    struct close_wait_context context;
+    const int64_t started_timeout = -50000000;
+    const int64_t receiver_pause = -500000;
+    uintptr_t thread = 0, first_handle = 0;
+    ULONG completed_early;
+    NTSTATUS started, paused, first_closed, closed, waited, thread_closed;
+
+    fill_bytes((uint8_t *)&attributes, 0, sizeof(attributes));
+    attributes.length = sizeof(attributes);
+    attributes.attributes = 0x200;
+    attributes.object_name = (uintptr_t)&name;
+    fill_bytes((uint8_t *)port_attributes, 0, sizeof(port_attributes));
+    ((ULONG *)port_attributes)[0] = port_flags;
+    ((ULONG *)port_attributes)[1] = 12; /* SECURITY_QUALITY_OF_SERVICE. */
+    ((ULONG *)port_attributes)[2] = 2;
+    port_attributes[2] = 0x200;
+    context.port = 0;
+    context.status = STATUS_SUCCESS;
+    context.completed = 0;
+    KeInitializeEvent(context.started, 0, 0);
+    if (ZwAlpcCreatePort(&first_handle, &attributes, port_attributes))
+        return 1;
+    attributes.attributes |= 0x80; /* OBJ_OPENIF. */
+    if ((uint32_t)ZwAlpcCreatePort(&context.port, &attributes, port_attributes) !=
+            0x40000000U) {
+        ZwClose(first_handle);
+        return 2;
+    }
+    if (PsCreateSystemThread(&thread, 0x100000, 0, 0, 0,
+                             close_wait_worker, &context)) {
+        ZwClose(first_handle);
+        ZwClose(context.port);
+        return 2;
+    }
+    started = KeWaitForSingleObject(context.started, 0, 0, 0,
+                                     &started_timeout);
+    paused = KeDelayExecutionThread(0, 0, &receiver_pause);
+    first_closed = ZwClose(first_handle);
+    paused |= KeDelayExecutionThread(0, 0, &receiver_pause);
+    completed_early = __atomic_load_n(&context.completed, __ATOMIC_ACQUIRE);
+    closed = ZwClose(context.port);
+    waited = ZwWaitForSingleObject(thread, 0, 0);
+    thread_closed = ZwClose(thread);
+    if (started || paused || first_closed || closed || waited || thread_closed)
+        return 3;
+    if (completed_early)
+        return 6;
+    if ((uint32_t)context.status != 0xc0000037U)
+        return 4;
+    if ((uint32_t)ZwClose(context.port) != 0xc0000008U)
+        return 5;
+    return 0;
+}
+
 static int check_port_wait_semantics(void)
 {
     struct object_attributes object_attributes;
@@ -233,5 +334,13 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     result = check_port_wait_semantics();
     if (result)
         return (NTSTATUS)(0xc0020960U + (ULONG)result);
+    result = check_close_with_receiver(0x100000);
+    if (result)
+        return (NTSTATUS)(0xc0020970U + (ULONG)result);
+    if (PsGetCurrentProcessId() == 4) {
+        result = check_close_with_receiver(0);
+        if (result)
+            return (NTSTATUS)(0xc0020980U + (ULONG)result);
+    }
     return STATUS_SUCCESS;
 }

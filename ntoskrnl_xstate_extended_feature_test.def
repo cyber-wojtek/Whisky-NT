@@ -1,3 +1,7 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     RtlGetEnabledExtendedFeatures
+    KeSaveExtendedProcessorState
+    KeRestoreExtendedProcessorState
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql

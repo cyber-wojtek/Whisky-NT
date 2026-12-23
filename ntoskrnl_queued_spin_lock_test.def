@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeAcquireInStackQueuedSpinLock
+    KeAcquireInStackQueuedSpinLockAtDpcLevel
+    KeAcquireInStackQueuedSpinLockRaiseToSynch
+    KeReleaseInStackQueuedSpinLock
+    KeReleaseInStackQueuedSpinLockFromDpcLevel
+    KeGetCurrentIrql
+    KeGetCurrentProcessorNumber
+    KeInitializeDpc
+    KeSetTargetProcessorDpc
+    KeInsertQueueDpc
+    KeFlushQueuedDpcs
+    KeQueryInterruptTimePrecise

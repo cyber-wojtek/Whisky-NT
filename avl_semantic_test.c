@@ -157,6 +157,9 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         31, 15, 47, 7, 23, 39, 55, 3, 11, 19, 27, 35, 43, 51, 59,
         1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61
     };
+    const ULONG odd_count = sizeof(insertion_order) / sizeof(*insertion_order);
+    const ULONG even_count = 30;
+    const ULONG total_count = odd_count + even_count;
     struct item key;
     struct item *element;
     struct avl_node *cursor;
@@ -182,8 +185,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         inserted || table.element_count || allocations != 1)
         return (NTSTATUS)0xc0000002;
 
-    for (index = 0; index < sizeof(insertion_order) / sizeof(insertion_order[0]);
-         ++index) {
+    for (index = 0; index < odd_count; ++index) {
         key.key = insertion_order[index];
         key.value = key.key * 3;
         inserted = 0;
@@ -227,7 +229,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         if (!element || !inserted)
             return (NTSTATUS)0xc0000009;
     }
-    for (index = 0; index < 30; ++index) {
+    for (index = 0; index < even_count; ++index) {
         element = RtlEnumerateGenericTableAvl(&table, index == 0);
         if (!element || element->key != (int)(2 * index + 2))
             return (NTSTATUS)0xc000000a;
@@ -257,8 +259,8 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     count = 0;
     status = check_tree(table.root.right, (struct avl_node *)&table, &count);
     if (status || count || table.element_count || table.depth ||
-        table.delete_count != 62 || allocations != 63 || frees != 63 ||
-        callback_error)
+        table.delete_count != total_count || allocations != total_count + 1 ||
+        frees != total_count || callback_error)
         return (NTSTATUS)0xc0000011;
     return 0;
 }

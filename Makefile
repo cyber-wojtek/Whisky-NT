@@ -1,7 +1,8 @@
 obj-m += whisky_ntmm.o
-whisky_ntmm-objs := whisky_ntmm_core.o whisky_seh.o whisky_seh_callback.o whisky_pool_frontend.o whisky_guard_dispatch.o whisky_xstate_test.o whisky_nofault.o whisky_x86_decoder.o
+whisky_ntmm-objs := whisky_ntmm_core.o whisky_seh.o whisky_seh_callback.o whisky_pool_frontend.o whisky_guard_dispatch.o whisky_xstate_test.o whisky_nofault.o whisky_x86_decoder.o whisky_gs_window.o
 
 BUGCHECK_PANIC ?= 1
+WHISKY_SEH_GS_PREFIX ?= 0x65
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 
@@ -26,6 +27,16 @@ kuser-alias-test:
 
 pe-loader-test:
 	$(CC) -O2 -Wall -Wextra -I. pe_loader_test.c -o pe_loader_test
+
+.PHONY: gs-standalone-semantic-test
+gs-standalone-semantic-test:
+	clang -target x86_64-pc-windows-msvc -c gs_standalone_semantic_test.S -o gs_standalone_semantic_test.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 gs_standalone_semantic_test.obj /out:gs_standalone_semantic_test.sys
+	clang -target x86_64-pc-windows-msvc -DWHISKY_TEST_UNDISCOVERED_GS -c gs_standalone_semantic_test.S -o gs_undiscovered_semantic_test.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 gs_undiscovered_semantic_test.obj /out:gs_undiscovered_semantic_test.sys
+	clang -target x86_64-pc-windows-msvc -DWHISKY_TEST_UNIMPLEMENTED_IMPORT -c gs_standalone_semantic_test.S -o gs_unimplemented_import_test.obj
+	llvm-lib /def:ntoskrnl_incomplete_import_test.def /machine:x64 /out:ntoskrnl_incomplete_import_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 gs_unimplemented_import_test.obj ntoskrnl_incomplete_import_test.lib /out:gs_unimplemented_import_test.sys
 
 provider-graph-test:
 	$(CC) -O2 -Wall -Wextra -I. provider_graph_test.c -o provider_graph_test
@@ -59,6 +70,13 @@ secure-kernel-semantic-test:
 driver-graph-test:
 	$(CC) -O2 -Wall -Wextra -I. driver_graph_test.c -o driver_graph_test
 
+.PHONY: wmi-semantic-test
+wmi-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c wmi_semantic_test.c -o wmi_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wmi_test.def /machine:x64 /out:ntoskrnl_wmi_test.lib
+	llvm-lib /def:wmilib_test.def /machine:x64 /out:wmilib_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 wmi_semantic_test.obj ntoskrnl_wmi_test.lib wmilib_test.lib /out:wmi_semantic_test.sys
+
 feature-buffer-test:
 	$(CC) -O2 -Wall -Wextra -Werror -I. feature_buffer_test.c -o feature_buffer_test
 	./feature_buffer_test
@@ -71,7 +89,8 @@ feature-configuration-semantic-test:
 xstate-extended-feature-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c xstate_extended_feature_semantic_test.c -o xstate_extended_feature_semantic_test.obj
 	llvm-lib /def:ntoskrnl_xstate_extended_feature_test.def /machine:x64 /out:ntoskrnl_xstate_extended_feature_test.lib
-	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no xstate_extended_feature_semantic_test.obj ntoskrnl_xstate_extended_feature_test.lib /out:xstate_extended_feature_semantic_test.sys
+	clang -target x86_64-pc-windows-msvc -c xstate_extended_save_fixture.S -o xstate_extended_save_fixture.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no xstate_extended_feature_semantic_test.obj xstate_extended_save_fixture.obj ntoskrnl_xstate_extended_feature_test.lib /out:xstate_extended_feature_semantic_test.sys
 
 pci-handoff-test:
 	$(CC) -O2 -Wall -Wextra -I. pci_handoff_test.c -o pci_handoff_test
@@ -240,10 +259,66 @@ pnp-semantic-test:
 	llvm-lib /def:ntoskrnl_pnp_test.def /machine:x64 /out:ntoskrnl_pnp_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_semantic_test.obj ntoskrnl_pnp_test.lib /out:pnp_semantic_test.sys
 
+.PHONY: pnp-unregister-ex-semantic-test delay-semantic-test
+pnp-unregister-ex-semantic-test: pnp-semantic-test
+	clang -target x86_64-pc-windows-msvc -DWHISKY_PNP_TEST_UNREGISTER_EX -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-jump-tables -c pnp_semantic_test.c -o pnp_unregister_ex_semantic_test.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_unregister_ex_semantic_test.obj ntoskrnl_pnp_test.lib /out:pnp_unregister_ex_semantic_test.sys
+
+delay-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c delay_semantic_test.c -o delay_semantic_test.obj
+	llvm-lib /def:ntoskrnl_delay_test.def /machine:x64 /out:ntoskrnl_delay_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 delay_semantic_test.obj ntoskrnl_delay_test.lib /out:delay_semantic_test.sys
+
 pnp-target-relation-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c pnp_target_relation_test.c -o pnp_target_relation_test.obj
 	llvm-lib /def:ntoskrnl_pnp_test.def /machine:x64 /out:ntoskrnl_pnp_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_target_relation_test.obj ntoskrnl_pnp_test.lib /out:pnp_target_relation_test.sys
+
+.PHONY: local-unwind-semantic-test chkstk-semantic-test audit-parameter-semantic-test driver-unload-semantic-test
+.PHONY: stack-capture-semantic-test
+.PHONY: rtl-crc32-semantic-test
+.PHONY: rundown-semantic-test queued-spin-lock-semantic-test
+queued-spin-lock-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c queued_spin_lock_semantic_test.c -o queued_spin_lock_semantic_test.obj
+	llvm-lib /def:ntoskrnl_queued_spin_lock_test.def /machine:x64 /out:ntoskrnl_queued_spin_lock_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 queued_spin_lock_semantic_test.obj ntoskrnl_queued_spin_lock_test.lib /out:queued_spin_lock_semantic_test.sys
+
+rundown-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c rundown_semantic_test.c -o rundown_semantic_test.obj
+	llvm-lib /def:ntoskrnl_rundown_test.def /machine:x64 /out:ntoskrnl_rundown_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 rundown_semantic_test.obj ntoskrnl_rundown_test.lib /out:rundown_semantic_test.sys
+
+rtl-crc32-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c rtl_crc32_semantic_test.c -o rtl_crc32_semantic_test.obj
+	llvm-lib /def:ntoskrnl_rtl_crc32_test.def /machine:x64 /out:ntoskrnl_rtl_crc32_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 rtl_crc32_semantic_test.obj ntoskrnl_rtl_crc32_test.lib /out:rtl_crc32_semantic_test.sys
+
+stack-capture-semantic-test:
+	clang -target x86_64-pc-windows-msvc -c stack_capture_semantic_test.S -o stack_capture_semantic_test.obj
+	llvm-lib /def:ntoskrnl_stack_capture_test.def /machine:x64 /out:ntoskrnl_stack_capture_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 stack_capture_semantic_test.obj ntoskrnl_stack_capture_test.lib /out:stack_capture_semantic_test.sys
+
+local-unwind-semantic-test:
+	clang -target x86_64-pc-windows-msvc -c local_unwind_semantic_test.S -o local_unwind_semantic_test.obj
+	llvm-lib /def:ntoskrnl_local_unwind_test.def /machine:x64 /out:ntoskrnl_local_unwind_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 local_unwind_semantic_test.obj ntoskrnl_local_unwind_test.lib /out:local_unwind_semantic_test.sys
+
+chkstk-semantic-test:
+	clang -target x86_64-pc-windows-msvc -c chkstk_semantic_test.S -o chkstk_semantic_test.obj
+	llvm-lib /def:ntoskrnl_chkstk_test.def /machine:x64 /out:ntoskrnl_chkstk_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 chkstk_semantic_test.obj ntoskrnl_chkstk_test.lib /out:chkstk_semantic_test.sys
+
+audit-parameter-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c audit_parameter_semantic_test.c -o audit_parameter_semantic_test.obj
+	llvm-lib /def:ntoskrnl_audit_parameter_test.def /machine:x64 /out:ntoskrnl_audit_parameter_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 audit_parameter_semantic_test.obj ntoskrnl_audit_parameter_test.lib /out:audit_parameter_semantic_test.sys
+
+driver-unload-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c driver_unload_semantic_test.c -o driver_unload_semantic_test.obj
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -DWHISKY_UNLOAD_TEST_PNP -c driver_unload_semantic_test.c -o driver_unload_pnp_fixture.obj
+	llvm-lib /def:ntoskrnl_driver_unload_test.def /machine:x64 /out:ntoskrnl_driver_unload_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_unload_semantic_test.obj ntoskrnl_driver_unload_test.lib /out:driver_unload_semantic_test.sys
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_unload_pnp_fixture.obj /out:driver_unload_pnp_fixture.sys
 
 seh-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fexceptions -fno-builtin -fno-stack-protector -fcf-protection=branch -c seh_semantic_test.c -o seh_semantic_test.obj
@@ -252,7 +327,7 @@ seh-semantic-test:
 	clang -target x86_64-pc-windows-msvc -c seh_raise_fixture.S -o seh_raise_fixture.obj
 	clang -target x86_64-pc-windows-msvc -c seh_hardware_fixture.S -o seh_hardware_fixture.obj
 	clang -target x86_64-pc-windows-msvc -c seh_collided_fixture.S -o seh_collided_fixture.obj
-	clang -target x86_64-pc-windows-msvc -c seh_gs_context_fixture.S -o seh_gs_context_fixture.obj
+	clang -target x86_64-pc-windows-msvc -DWHISKY_SEH_GS_PREFIX=$(WHISKY_SEH_GS_PREFIX) -c seh_gs_context_fixture.S -o seh_gs_context_fixture.obj
 	llvm-lib /def:ntoskrnl_seh_test.def /machine:x64 /out:ntoskrnl_seh_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 seh_semantic_test.obj seh_compiler_scope.obj seh_restore_fixture.obj seh_raise_fixture.obj seh_hardware_fixture.obj seh_collided_fixture.obj seh_gs_context_fixture.obj ntoskrnl_seh_test.lib /out:seh_semantic_test.sys
 
@@ -316,3 +391,49 @@ rtl-guid-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c rtl_guid_from_string_semantic_test.c -o rtl_guid_from_string_semantic_test.obj
 	llvm-lib /def:ntoskrnl_rtl_guid_test.def /machine:x64 /out:ntoskrnl_rtl_guid_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 rtl_guid_from_string_semantic_test.obj ntoskrnl_rtl_guid_test.lib /out:rtl_guid_from_string_semantic_test.sys
+
+.PHONY: audit-queue-semantic-test
+audit-queue-semantic-test:
+	$(MAKE) -C $(KDIR) M=$(CURDIR) WHISKY_AUDIT_QUEUE_TEST=1 whisky_audit_queue_test.ko
+
+.PHONY: wmi-trace-message-semantic-test
+wmi-trace-message-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c wmi_trace_message_semantic_test.c -o wmi_trace_message_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wmi_trace_message_test.def /machine:x64 /out:ntoskrnl_wmi_trace_message_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wmi_trace_message_semantic_test.obj ntoskrnl_wmi_trace_message_test.lib /out:wmi_trace_message_semantic_test.sys
+
+.PHONY: wer-capture-semantic-test
+wer-capture-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c wer_capture_semantic_test.c -o wer_capture_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wer_capture_test.def /machine:x64 /out:ntoskrnl_wer_capture_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wer_capture_semantic_test.obj ntoskrnl_wer_capture_test.lib /out:wer_capture_semantic_test.sys
+
+.PHONY: wdf-base-semantic-test
+wdf-base-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c wdf_base_semantic_test.c -o wdf_base_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wdf_base_test.def /machine:x64 /out:ntoskrnl_wdf_base_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wdf_base_semantic_test.obj ntoskrnl_wdf_base_test.lib /out:wdf_base_semantic_test.sys
+
+.PHONY: etw-activity-id-semantic-test
+etw-activity-id-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c etw_activity_id_semantic_test.c -o etw_activity_id_semantic_test.obj
+	llvm-lib /def:ntoskrnl_etw_activity_id_test.def /machine:x64 /out:ntoskrnl_etw_activity_id_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no etw_activity_id_semantic_test.obj ntoskrnl_etw_activity_id_test.lib /out:etw_activity_id_semantic_test.sys
+
+.PHONY: irp-activity-semantic-test
+irp-activity-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c irp_activity_semantic_test.c -o irp_activity_semantic_test.obj
+	llvm-lib /def:ntoskrnl_irp_activity_test.def /machine:x64 /out:ntoskrnl_irp_activity_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no irp_activity_semantic_test.obj ntoskrnl_irp_activity_test.lib /out:irp_activity_semantic_test.sys
+
+.PHONY: fast-mutex-semantic-test
+fast-mutex-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c fast_mutex_semantic_test.c -o fast_mutex_semantic_test.obj
+	llvm-lib /def:ntoskrnl_fast_mutex_test.def /machine:x64 /out:ntoskrnl_fast_mutex_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no fast_mutex_semantic_test.obj ntoskrnl_fast_mutex_test.lib /out:fast_mutex_semantic_test.sys
+
+.PHONY: power-legacy-semantic-test
+power-legacy-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c power_legacy_semantic_test.c -o power_legacy_semantic_test.obj
+	llvm-lib /def:ntoskrnl_power_legacy_test.def /machine:x64 /out:ntoskrnl_power_legacy_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no power_legacy_semantic_test.obj ntoskrnl_power_legacy_test.lib /out:power_legacy_semantic_test.sys
