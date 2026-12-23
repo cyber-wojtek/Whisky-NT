@@ -4,6 +4,12 @@ typedef int32_t NTSTATUS;
 __declspec(dllimport) uint64_t KeIpiGenericCall(uint64_t (*)(uint64_t), uint64_t);
 __declspec(dllimport) uint32_t KeGetCurrentProcessorNumberEx(void *);
 __declspec(dllimport) uint32_t KeQueryActiveProcessorCountEx(uint16_t);
+struct processor_number { uint16_t group; uint8_t number, reserved; };
+struct group_affinity { uint64_t mask; uint16_t group, reserved[3]; };
+__declspec(dllimport) NTSTATUS KeGetProcessorNumberFromIndex(uint32_t,struct processor_number *);
+__declspec(dllimport) uint32_t KeGetProcessorIndexFromNumber(const struct processor_number *);
+__declspec(dllimport) void KeProcessorGroupAffinity(struct group_affinity *,uint32_t);
+__declspec(dllimport) uint32_t KeQueryMaximumProcessorCountEx(uint16_t);
 __declspec(dllimport) uint8_t KeGetCurrentIrql(void);
 __declspec(dllimport) uint8_t KfRaiseIrql(uint8_t);
 __declspec(dllimport) void KeLowerIrql(uint8_t);
@@ -39,6 +45,35 @@ static struct {
 } state;
 static void unload(void *driver) { (void)driver; }
 static void (*volatile relocation_anchor)(void *) = unload;
+
+static NTSTATUS verify_processor_indexes(void)
+{
+    uint32_t maximum = KeQueryMaximumProcessorCountEx(0xffff);
+    struct processor_number number = {0x1234,0x56,0x78};
+
+    if (KeGetProcessorNumberFromIndex(0x500,&number) != (NTSTATUS)0xc000000d ||
+        number.group != 0x1234 || number.number != 0x56 || number.reserved != 0x78 ||
+        KeGetProcessorNumberFromIndex(UINT32_MAX,&number) != (NTSTATUS)0xc000000d ||
+        number.group != 0x1234 || number.number != 0x56 || number.reserved != 0x78)
+        return (NTSTATUS)0xc0020a20;
+    for (uint32_t index=0;index<maximum;++index) {
+        struct group_affinity affinity = {UINT64_MAX,0xffff,{1,2,3}};
+        uint32_t current;
+
+        if (KeGetProcessorNumberFromIndex(index,&number) || number.reserved ||
+            number.number >= 64 || KeGetProcessorIndexFromNumber(&number) != index)
+            return (NTSTATUS)0xc0020a21;
+        KeProcessorGroupAffinity(&affinity,index);
+        if (affinity.mask != (UINT64_C(1)<<number.number) ||
+            affinity.group != number.group || affinity.reserved[0] ||
+            affinity.reserved[1] || affinity.reserved[2])
+            return (NTSTATUS)0xc0020a22;
+        current=KeGetCurrentProcessorNumberEx(&number);
+        if (KeGetProcessorIndexFromNumber(&number) != current)
+            return (NTSTATUS)0xc0020a23;
+    }
+    return 0;
+}
 
 static uint64_t callback(uint64_t argument)
 {
@@ -111,6 +146,9 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     NTSTATUS status;
 
     (void)registry;
+    status = verify_processor_indexes();
+    if (status)
+        return status;
     *(void **)((uint8_t *)driver + 0x68) = (void *)unload;
     if (relocation_anchor != unload)
         return (NTSTATUS)0xc0020a00;

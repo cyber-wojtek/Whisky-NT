@@ -2,6 +2,7 @@
 #include <stdint.h>
 struct unicode_string {uint16_t length, maximum; uint32_t padding; uint16_t *buffer;};
 __declspec(dllimport) void KeInitializeDpc(void *, void *, void *);
+__declspec(dllimport) void KeSetImportanceDpc(void *,uint32_t);
 struct processor_number {uint16_t group; uint8_t number, reserved;};
 __declspec(dllimport) void KeSetTargetProcessorDpc(void *, int8_t);
 __declspec(dllimport) int32_t KeSetTargetProcessorDpcEx(
@@ -20,6 +21,8 @@ static _Alignas(16) uint8_t event[0x18];
 static _Alignas(16) uint8_t default_dpc[0x40];
 static _Alignas(16) uint8_t default_event[0x18];
 static _Alignas(16) uint8_t removed_dpc[0x40];
+static _Alignas(16) uint8_t priority_dpcs[3][0x40];
+static volatile uint32_t priority_count, priority_order[3];
 static volatile uint32_t ready, queued, calls, wrong_cpu;
 static volatile uint32_t default_cpu;
 static volatile uint32_t flush_started, flush_returned;
@@ -40,6 +43,12 @@ static void default_callback(void *object, void *context, void *a, void *b)
 static void removed_callback(void *object, void *context, void *a, void *b)
 {
     ++removed_calls;
+}
+static void priority_callback(void *object,void *context,void *a,void *b)
+{
+    uint32_t index=__atomic_fetch_add(&priority_count,1,__ATOMIC_RELAXED);
+    if (index<3)
+        priority_order[index]=(uint32_t)(uintptr_t)context;
 }
 static void unload(void *driver) {(void)driver;}
 static void (*volatile relocation_anchor)(void *) = unload;
@@ -64,6 +73,21 @@ int32_t DriverEntry(void *driver, struct unicode_string *path)
         KeInitializeDpc(dpc, (void *)callback, 0);
         KeInitializeDpc(default_dpc, (void *)default_callback, 0);
         KeInitializeDpc(removed_dpc, (void *)removed_callback, 0);
+        for (uint32_t index=0;index<3;++index) {
+            KeInitializeDpc(priority_dpcs[index],(void *)priority_callback,
+                            (void *)(uintptr_t)(index+1));
+            KeSetTargetProcessorDpc(priority_dpcs[index],0);
+            KeSetImportanceDpc(priority_dpcs[index],index);
+            if (priority_dpcs[index][1]!=index)
+                return (int32_t)0xc0020510;
+        }
+        {
+            uint8_t bytes[8]={0x13,1,2,3,4,5,6,7};
+            KeSetImportanceDpc(bytes,0x123456a5);
+            if (bytes[0]!=0x13 || bytes[1]!=0xa5 || bytes[2]!=2 || bytes[3]!=3 ||
+                bytes[4]!=4 || bytes[5]!=5 || bytes[6]!=6 || bytes[7]!=7)
+                return (int32_t)0xc0020511;
+        }
         KeSetTargetProcessorDpc(removed_dpc, 0);
         default_cpu = UINT32_MAX;
         if (KeSetTargetProcessorDpcEx(dpc, &invalid) != (int32_t)0xc000000d ||
@@ -126,12 +150,20 @@ int32_t DriverEntry(void *driver, struct unicode_string *path)
         if (!KeInsertQueueDpc(removed_dpc, 0, 0) ||
             !KeRemoveQueueDpc(removed_dpc) || KeRemoveQueueDpc(removed_dpc))
             status = (int32_t)0xc002050f;
+        for (uint32_t index=0;index<3;++index)
+            if (!KeInsertQueueDpc(priority_dpcs[index],0,0))
+                status=(int32_t)0xc0020512;
+        /* Updating a queued object's byte leaves its existing position. */
+        KeSetImportanceDpc(priority_dpcs[0],2);
         queued = 1;
         flush_started = 1;
         KeFlushQueuedDpcs();
         flush_returned = 1;
         if (status)
             return status;
+        if (priority_count!=3 || priority_order[0]!=3 ||
+            priority_order[1]!=1 || priority_order[2]!=2)
+            return (int32_t)0xc0020513;
         if (calls != 1 || wrong_cpu || removed_calls ||
             *(void **)(dpc + 0x38) || *(void **)(removed_dpc + 0x38))
             return (int32_t)0xc002050e;

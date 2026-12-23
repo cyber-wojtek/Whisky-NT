@@ -1,3 +1,22 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     KeInitializeGuardedMutex
+    KeAcquireGuardedMutex
+    KeReleaseGuardedMutex
+    KeAcquireGuardedMutexUnsafe
+    KeReleaseGuardedMutexUnsafe
+    KeTryToAcquireGuardedMutex
+    ExAcquireFastMutex
+    ExReleaseFastMutex
+    ExTryToAcquireFastMutex
+    KeEnterGuardedRegion
+    KeLeaveGuardedRegion
+    KeGetCurrentIrql
+    KeGetCurrentThread
+    KeAreAllApcsDisabled
+    KeDelayExecutionThread
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    ZwClose
+    memset

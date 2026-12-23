@@ -20,3 +20,7 @@ EXPORTS
     KeWaitForSingleObject
     ExAllocatePoolWithTag
     ExFreePoolWithTag
+    KeGetProcessorNumberFromIndex
+    KeGetProcessorIndexFromNumber
+    KeProcessorGroupAffinity
+    KeQueryMaximumProcessorCountEx

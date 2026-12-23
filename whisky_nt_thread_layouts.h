@@ -127,6 +127,8 @@ struct whisky_nt_guarded_mutex_layout {
     u32 contention;
     u32 reserved_14;
     struct whisky_nt_dispatcher_header_layout gate_header;
+    u32 old_irql;
+    u32 reserved_34;
 };
 
 union whisky_nt_kwait_status_register_layout {
@@ -1152,10 +1154,11 @@ struct whisky_nt_kpcr_storage_layout {
 /* Internal consistency checks for the declared layouts. These do not upgrade
  * fields sourced from the Age-mismatched PDB to exact-target evidence. */
 static_assert(sizeof(struct whisky_nt_dispatcher_header_layout) == 0x18);
-static_assert(sizeof(struct whisky_nt_guarded_mutex_layout) == 0x30);
+static_assert(sizeof(struct whisky_nt_guarded_mutex_layout) == 0x38);
 static_assert(offsetof(struct whisky_nt_guarded_mutex_layout, owner) == 0x8);
 static_assert(offsetof(struct whisky_nt_guarded_mutex_layout, contention) == 0x10);
 static_assert(offsetof(struct whisky_nt_guarded_mutex_layout, gate_header) == 0x18);
+static_assert(offsetof(struct whisky_nt_guarded_mutex_layout, old_irql) == 0x30);
 static_assert(sizeof(struct whisky_nt_kapc_state_layout) == 0x30);
 static_assert(sizeof(struct whisky_nt_kwait_block_layout) == 0x30);
 static_assert(sizeof(struct whisky_nt_kapc_layout) == 0x58);

@@ -12,3 +12,5 @@ EXPORTS
     KeRaiseIrql
     KeLowerIrql
     KeGetCurrentProcessorNumber
+    KeSetImportanceDpc
+    memset
