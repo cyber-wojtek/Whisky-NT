@@ -335,7 +335,7 @@ static bool whisky_standalone_fs(void)
 #define WHISKY_NT_MEM_RESERVE 0x00002000UL
 #define WHISKY_NT_VIEW_UNMAP 2UL
 #define WHISKY_NTMM_PE_MAX_SIZE (256UL * 1024UL * 1024UL)
-#define WHISKY_NT_NATIVE_IMPORT_RETURN_OFFSET 512U
+#define WHISKY_NT_NATIVE_IMPORT_RETURN_OFFSET 640U
 #define WHISKY_NT_IBT_LANDING_SIZE (512UL * 1024UL)
 #define WHISKY_NTMM_PE_MAX_SECTIONS 96U
 #define WHISKY_NTMM_PE_DIRECTORY_COUNT 16U
@@ -9714,6 +9714,8 @@ void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithTag_normal(
     u32 pool_type, size_t size, u32 tag);
 void whisky_nt_seh_use_import_caller(
     struct whisky_seh_context *context);
+void whisky_nt_seh_restore_import_caller(
+    struct whisky_seh_context *context);
 void whisky_nt_seh_exception_exit(void);
 void whisky_nt_seh_exception_resume(void);
 void whisky_nt_seh_exception_exit(void)
@@ -9777,7 +9779,7 @@ void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithTag_raise(
         whisky_nt_bugcheck(0x41, size);
     if (!(pool_type & WHISKY_NT_POOL_RAISE_IF_FAILURE))
         return NULL;
-    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_restore_import_caller(context);
     if (!context || !whisky_seh_raise_status_context(
                         WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES, context))
         panic("Whisky pool allocation exception lost");
@@ -17758,6 +17760,13 @@ static int WHISKY_NT_MS_ABI whisky_nt__stricmp(const char *left,
 static int WHISKY_NT_MS_ABI whisky_nt__strnicmp(const char *left,
                                                 const char *right,
                                                 size_t count);
+static char *WHISKY_NT_MS_ABI whisky_nt__strupr(char *string);
+static s32 WHISKY_NT_MS_ABI whisky_nt_strncpy_s(
+    char *destination, size_t capacity, const char *source, size_t count);
+static char *WHISKY_NT_MS_ABI whisky_nt_strtok_s(
+    char *string, const char *delimiters, char **context);
+static u64 WHISKY_NT_MS_ABI whisky_nt__strtoui64(
+    const char *string, char **end, s32 base);
 static char *WHISKY_NT_MS_ABI whisky_nt_strrchr(const char *string, int character);
 static char *WHISKY_NT_MS_ABI whisky_nt_strchr(const char *string, int character);
 static char *WHISKY_NT_MS_ABI whisky_nt_strstr(const char *string,
@@ -18150,6 +18159,10 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
       whisky_nt_ExInterlockedInsertTailList },
     { "ExInterlockedRemoveHeadList",
       whisky_nt_ExInterlockedRemoveHeadList },
+    { "_strupr", whisky_nt__strupr },
+    { "strncpy_s", whisky_nt_strncpy_s },
+    { "strtok_s", whisky_nt_strtok_s },
+    { "_strtoui64", whisky_nt__strtoui64 },
     { "_stricmp", whisky_nt__stricmp },
     { "_strnicmp", whisky_nt__strnicmp },
     { "strrchr", whisky_nt_strrchr },
@@ -20237,6 +20250,14 @@ static int whisky_nt_prepare_kpcr(struct whisky_task_context *context)
     context->kpcr = kzalloc(sizeof(*context->kpcr), GFP_KERNEL);
     if (!context->kpcr)
         return -ENOMEM;
+    context->kpcr->import_caller = kvcalloc(
+        ARRAY_SIZE(context->kpcr->import_return),
+        sizeof(*context->kpcr->import_caller), GFP_KERNEL);
+    if (!context->kpcr->import_caller) {
+        kfree(context->kpcr);
+        context->kpcr = NULL;
+        return -ENOMEM;
+    }
     context->kpcr_storage = context->kpcr;
     context->kpcr->kpcr.self = &context->kpcr->kpcr;
     context->kpcr->kpcr.current_prcb = &context->kpcr->kpcr.prcb;
@@ -20316,6 +20337,81 @@ void whisky_nt_seh_use_import_caller(struct whisky_seh_context *context)
 {
     if (context)
         whisky_nt_seh_read_import_caller(&context->rip, NULL);
+}
+
+/* A host C implementation may raise after creating its own stack frames.
+ * Reconstruct the PE import caller, including frame registers and floating
+ * state, before asking the Windows unwinder to interpret PE unwind data. */
+void whisky_nt_seh_restore_import_caller(struct whisky_seh_context *context)
+{
+    struct whisky_task_context *task_context;
+    struct whisky_nt_kpcr_storage_layout *kpcr;
+    const struct whisky_seh_context *saved;
+    u32 depth;
+
+    if (!context)
+        return;
+    rcu_read_lock();
+    task_context = this_cpu_read(whisky_nt_active_context);
+    if (!task_context || READ_ONCE(task_context->task) != current)
+        task_context = whisky_find_task_context_rcu(current);
+    kpcr = task_context ? READ_ONCE(task_context->kpcr) : NULL;
+    if (kpcr) {
+        depth = READ_ONCE(kpcr->import_depth);
+        if (depth && depth <= ARRAY_SIZE(kpcr->import_return)) {
+            --depth;
+            saved = &kpcr->import_caller[depth];
+            context->rip = kpcr->import_return[depth];
+            context->rsp = saved->rsp;
+            context->rbx = saved->rbx;
+            context->rbp = saved->rbp;
+            context->r13 = saved->r13;
+            context->r14 = saved->r14;
+            context->r15 = saved->r15;
+            context->rax = kpcr->import_saved_rax[depth];
+            context->rcx = kpcr->import_saved_rcx[depth];
+            context->rdx = kpcr->import_saved_rdx[depth];
+            context->r8 = kpcr->import_saved_r8[depth];
+            context->r9 = kpcr->import_saved_r9[depth];
+            context->rsi = kpcr->import_saved_rsi[depth];
+            context->rdi = kpcr->import_saved_rdi[depth];
+            context->r12 = kpcr->import_saved_r12[depth];
+            memcpy(context->floating_save, saved->floating_save,
+                   sizeof(context->floating_save));
+            context->mxcsr = get_unaligned_le32(saved->floating_save + 24);
+        }
+    }
+    rcu_read_unlock();
+}
+
+void whisky_nt_seh_retire_imports(const struct whisky_seh_context *context)
+{
+    struct whisky_task_context *task_context;
+    struct whisky_nt_kpcr_storage_layout *kpcr;
+    unsigned long low, high;
+    u32 depth;
+
+    if (!context || !whisky_nt_get_stack_limits(context->rsp, &low, &high))
+        return;
+    rcu_read_lock();
+    task_context = this_cpu_read(whisky_nt_active_context);
+    if (!task_context || READ_ONCE(task_context->task) != current)
+        task_context = whisky_find_task_context_rcu(current);
+    kpcr = task_context ? READ_ONCE(task_context->kpcr) : NULL;
+    if (kpcr) {
+        depth = READ_ONCE(kpcr->import_depth);
+        if (depth > ARRAY_SIZE(kpcr->import_return))
+            whisky_nt_bugcheck(0x139, (unsigned long)kpcr);
+        while (depth) {
+            u64 rsp = kpcr->import_caller[depth - 1].rsp;
+
+            if (rsp < low || rsp > high || rsp > context->rsp)
+                break;
+            --depth;
+        }
+        WRITE_ONCE(kpcr->import_depth, depth);
+    }
+    rcu_read_unlock();
 }
 
 u32 whisky_nt_native_import_return(void **kpcr_out,
@@ -20992,6 +21088,8 @@ static void whisky_context_destroy_work(struct work_struct *work)
     whisky_process_put(context->process);
     if (context->thread_object)
         whisky_object_put(context->thread_object);
+    if (context->kpcr_storage)
+        kvfree(context->kpcr_storage->import_caller);
     kfree(context->kpcr_storage);
     kfree(context);
 }
@@ -25793,6 +25891,7 @@ static bool whisky_nt_ms_va_slot(const u8 **arguments, u64 *value)
 }
 
 #include "whisky_nt_secure_printf.h"
+#include "whisky_nt_crt_strings.h"
 
 static bool whisky_nt_wide_string_length(const u16 *string, size_t limit,
                                          size_t *length)
@@ -37178,11 +37277,13 @@ static bool whisky_pe_target_is_executable_image(void *target)
     return found;
 }
 
+extern void whisky_nt_capture_import_caller(void);
+
 static int whisky_pe_create_import_thunk(struct whisky_nt_image *image,
                                          void *target, bool native_image_target,
                                          void **thunk_out)
 {
-    enum { thunk_size = 768 };
+    enum { thunk_size = 896 };
     size_t capacity;
     size_t offset;
     unsigned int index;
@@ -37306,6 +37407,10 @@ static int whisky_pe_create_import_thunk(struct whisky_nt_image *image,
         put_unaligned_le32(0xe098, p); p += 4; /* saved R8 */
         *p++ = 0x64; *p++ = 0x4e; *p++ = 0x89; *p++ = 0x0c; *p++ = 0xdd;
         put_unaligned_le32(0xe898, p); p += 4; /* saved R9 */
+        *p++ = 0x48; *p++ = 0xb8;
+        put_unaligned((u64)(unsigned long)whisky_nt_capture_import_caller,
+                      (u64 *)p); p += 8;
+        *p++ = 0xff; *p++ = 0xd0;
         *p++ = 0x41; *p++ = 0xff; *p++ = 0xc3; /* depth++ */
         *p++ = 0x64; *p++ = 0x44; *p++ = 0x89; *p++ = 0x1c; *p++ = 0x25;
         put_unaligned_le32(0xb088, p); p += 4;

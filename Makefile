@@ -467,3 +467,9 @@ interrupt-synchronization-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c interrupt_synchronization_semantic_test.c -o interrupt_synchronization_semantic_test.obj
 	llvm-lib /def:ntoskrnl_interrupt_synchronization_test.def /machine:x64 /out:ntoskrnl_interrupt_synchronization_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no interrupt_synchronization_semantic_test.obj ntoskrnl_interrupt_synchronization_test.lib /out:interrupt_synchronization_semantic_test.sys
+
+.PHONY: crt-string-semantic-test
+crt-string-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c crt_string_semantic_test.c -o crt_string_semantic_test.obj
+	llvm-lib /def:ntoskrnl_crt_string_test.def /machine:x64 /out:ntoskrnl_crt_string_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no crt_string_semantic_test.obj ntoskrnl_crt_string_test.lib /out:crt_string_semantic_test.sys

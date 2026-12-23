@@ -179,6 +179,15 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+The target CRT uppercase, secure-copy, tokenization and unsigned-conversion
+routines have focused normal and fault-path tests. Their access-fault tests
+exposed a shared import-boundary context defect. Caller snapshots now preserve
+PE stack/frame registers and floating state for host-raised exceptions, with
+abandoned-record retirement on unwind. Both modes pass repeated faults beyond
+256 records, nested-filter faults, migration, timer-interrupt and CPU hotplug
+profiles. In-routine fault retry remains unverified. Integrated regressions
+retain the recorded full-SEH TCG `0xe8044009` limitation.
+
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
 Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 10 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
@@ -189,7 +198,7 @@ Processor-index and group-affinity queries share persistent processor identities
 
 Power requests retain a reserved IRP stack slot through requester completion. The Executive serializes set and query requests per device, defers pageable dispatch at DISPATCH_LEVEL, and shares the normal IRP cancellation path. PoFx registrations own a reusable packet with two queued set-power requests. Both execution modes cover concurrent requests, wait-wake flags, cancellation, device removal, allocation failure, and Registry-backed watchdog timing. Platform suspend and resume integration and watchdog crash-dump delivery remain open.
 
-Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 48 unresolved imports.
+Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 44 unresolved imports.
 
 Earlier builds reached ACPI and PCI DriverEntry, PCI-root AddDevice and StartDevice, resource filtering and assigned-function enumeration. A relinquished guest display completed PCI's genuine synchronized configuration probe and received a native PDO with target-derived instance Registry state. Linux-owned PCI functions appear through separate native bridge PDOs with actual identity, topology and read-only physical configuration access. Explicit ownership gates physical writes. Focused handoff testing verifies bridge removal and Linux driver reattachment.
 

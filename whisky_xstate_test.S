@@ -162,6 +162,24 @@ SYM_FUNC_START(whisky_nt_fs_ensure)
 SYM_FUNC_END(whisky_nt_fs_ensure)
 STACK_FRAME_NON_STANDARD whisky_nt_fs_ensure
 
+/* Called after the import thunk has saved its argument registers and R12.
+ * R11 is the nesting index and R12 is KPCR. Keep R11 for the thunk's publish
+ * step. The PE caller's post-call RSP is above both return addresses. */
+SYM_FUNC_START(whisky_nt_capture_import_caller)
+	ENDBR
+	imulq $0x4d0, %r11, %rax
+	addq 0xf898(%r12), %rax
+	movq %rbx, 0x90(%rax)
+	leaq 16(%rsp), %r10
+	movq %r10, 0x98(%rax)
+	movq %rbp, 0xa0(%rax)
+	movq %r13, 0xe0(%rax)
+	movq %r14, 0xe8(%rax)
+	movq %r15, 0xf0(%rax)
+	fxsave64 0x100(%rax)
+	RET
+SYM_FUNC_END(whisky_nt_capture_import_caller)
+
 /* Transfer to a validated Windows target without requiring an ENDBR64 at
  * the unmodified PE entry point.  Leave the wrapper continuation as the
  * target's return address, exactly as the historical push/ret sequence did. */

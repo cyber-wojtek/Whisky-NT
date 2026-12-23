@@ -11,6 +11,7 @@
  * provisional until independently verified for the selected kernel build. */
 
 struct whisky_nt_context_layout;
+struct whisky_seh_context;
 struct whisky_nt_device_object_layout;
 struct whisky_nt_ejob_layout;
 struct whisky_nt_kdpc_layout;
@@ -1149,7 +1150,11 @@ struct whisky_nt_kpcr_storage_layout {
     u64 import_saved_r8[256];
     u64 import_saved_r9[256];
     u64 import_saved_r12[256];
+    struct whisky_seh_context *import_caller;
 };
+
+static_assert(offsetof(struct whisky_nt_kpcr_storage_layout, import_caller) == 0xf898);
+static_assert(sizeof(struct whisky_nt_kpcr_storage_layout) <= 0x10000);
 
 /* Internal consistency checks for the declared layouts. These do not upgrade
  * fields sourced from the Age-mismatched PDB to exact-target evidence. */

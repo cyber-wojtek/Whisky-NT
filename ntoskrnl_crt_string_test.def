@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    _strupr
+    strncpy_s
+    strtok_s
+    _strtoui64
+    memset
+    __C_specific_handler

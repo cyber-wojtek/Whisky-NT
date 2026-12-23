@@ -14,6 +14,10 @@
 
 extern void whisky_nt_seh_use_import_caller(
     struct whisky_seh_context *context);
+extern void whisky_nt_seh_restore_import_caller(
+    struct whisky_seh_context *context);
+extern void whisky_nt_seh_retire_imports(
+    const struct whisky_seh_context *context);
 extern void whisky_nt_seh_exception_exit(void);
 extern void whisky_nt_seh_exception_resume(void);
 
@@ -1248,6 +1252,7 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlRestoreContext(
         memcpy(context->floating_save + 24, &context->mxcsr,
                sizeof(context->mxcsr));
     }
+    whisky_nt_seh_retire_imports(context);
     whisky_nt_seh_exception_resume();
     whisky_seh_restore_context_asm(context, xsave_area, xstate_mask,
                                    allocation);
@@ -1788,7 +1793,7 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCapturedImpl(
     struct whisky_seh_context *context,
     struct whisky_seh_unwind_history_table *history)
 {
-    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_restore_import_caller(context);
     whisky_seh_RtlUnwindExImpl(target_frame, target_ip, record, return_value,
                                context, history);
 }
@@ -1825,7 +1830,7 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCallbackImpl(
 bool WHISKY_SEH_MS_ABI whisky_seh_raise_status_context(
     u32 status, struct whisky_seh_context *context)
 {
-    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_restore_import_caller(context);
     whisky_nt_seh_exception_exit();
     struct whisky_seh_exception_record record = {
         .code = status,
@@ -1847,7 +1852,7 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_ExRaiseExceptionImpl(
         whisky_seh_ExRaiseStatus(0xc000000dU);
     if (!context)
         panic("Whisky ExRaiseException received no caller context");
-    whisky_nt_seh_use_import_caller(context);
+    whisky_nt_seh_restore_import_caller(context);
     whisky_nt_seh_exception_exit();
     record->address = (void *)(unsigned long)context->rip;
     if (!whisky_seh_RtlDispatchException(record, context)) {
