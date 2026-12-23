@@ -326,6 +326,12 @@ breakpoint-semantic-test:
 	llvm-lib /def:ntoskrnl_breakpoint_test.def /machine:x64 /out:ntoskrnl_breakpoint_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 breakpoint_semantic_test.obj ntoskrnl_breakpoint_test.lib /out:breakpoint_semantic_test.sys
 
+.PHONY: secure-printf-semantic-test
+secure-printf-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c secure_printf_semantic_test.c -o secure_printf_semantic_test.obj
+	llvm-lib /def:ntoskrnl_secure_printf_test.def /machine:x64 /out:ntoskrnl_secure_printf_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 secure_printf_semantic_test.obj ntoskrnl_secure_printf_test.lib /out:secure_printf_semantic_test.sys
+
 seh-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fexceptions -fno-builtin -fno-stack-protector -fcf-protection=branch -c seh_semantic_test.c -o seh_semantic_test.obj
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -fno-stack-protector -fcf-protection=branch -O0 -c seh_compiler_scope.c -o seh_compiler_scope.obj

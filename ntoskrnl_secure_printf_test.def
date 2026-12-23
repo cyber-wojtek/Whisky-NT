@@ -1,0 +1,4 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    sprintf_s
+    vsprintf_s

@@ -6327,6 +6327,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlxAnsiStringToUnicodeSize(
     return (u32)source_length * sizeof(u16) + sizeof(u16);
 }
 
+#include "whisky_nt_cp1250.h"
+
 static u32 whisky_nt_RtlAnsiStringToUnicodeString_impl(
     struct whisky_nt_kernel_unicode_string *destination,
     const struct whisky_nt_kernel_unicode_string *source,
@@ -6335,24 +6337,6 @@ static u32 whisky_nt_RtlAnsiStringToUnicodeString_impl(
     /* The active SYSTEM hive selects Windows code page 1250. Its 0x80-0xff
      * translation table is the same NLS mapping used by
      * RtlMultiByteToUnicodeN on this target. */
-    static const u16 windows_cp1250_high[128] = {
-        0x20ac, 0x0081, 0x201a, 0x0083, 0x201e, 0x2026, 0x2020, 0x2021,
-        0x0088, 0x2030, 0x0160, 0x2039, 0x015a, 0x0164, 0x017d, 0x0179,
-        0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-        0x0098, 0x2122, 0x0161, 0x203a, 0x015b, 0x0165, 0x017e, 0x017a,
-        0x00a0, 0x02c7, 0x02d8, 0x0141, 0x00a4, 0x0104, 0x00a6, 0x00a7,
-        0x00a8, 0x00a9, 0x015e, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x017b,
-        0x00b0, 0x00b1, 0x02db, 0x0142, 0x00b4, 0x00b5, 0x00b6, 0x00b7,
-        0x00b8, 0x0105, 0x015f, 0x00bb, 0x013d, 0x02dd, 0x013e, 0x017c,
-        0x0154, 0x00c1, 0x00c2, 0x0102, 0x00c4, 0x0139, 0x0106, 0x00c7,
-        0x010c, 0x00c9, 0x0118, 0x00cb, 0x011a, 0x00cd, 0x00ce, 0x010e,
-        0x0110, 0x0143, 0x0147, 0x00d3, 0x00d4, 0x0150, 0x00d6, 0x00d7,
-        0x0158, 0x016e, 0x00da, 0x0170, 0x00dc, 0x00dd, 0x0162, 0x00df,
-        0x0155, 0x00e1, 0x00e2, 0x0103, 0x00e4, 0x013a, 0x0107, 0x00e7,
-        0x010d, 0x00e9, 0x0119, 0x00eb, 0x011b, 0x00ed, 0x00ee, 0x010f,
-        0x0111, 0x0144, 0x0148, 0x00f3, 0x00f4, 0x0151, 0x00f6, 0x00f7,
-        0x0159, 0x016f, 0x00fa, 0x0171, 0x00fc, 0x00fd, 0x0163, 0x02d9,
-    };
     struct whisky_nt_kernel_unicode_string source_copy;
     struct whisky_nt_kernel_unicode_string destination_copy;
     u16 *converted = NULL;
@@ -6404,7 +6388,7 @@ static u32 whisky_nt_RtlAnsiStringToUnicodeString_impl(
             goto conversion_failed;
         }
         converted[index] = character < 0x80 ? character :
-                            windows_cp1250_high[character - 0x80];
+                            whisky_nt_cp1250_high[character - 0x80];
     }
     converted[source_length] = 0;
     if (!destination_copy.buffer ||
@@ -6440,24 +6424,6 @@ static u32 whisky_nt_RtlUnicodeStringToAnsiString_impl(
     const struct whisky_nt_kernel_unicode_string *source,
     u8 allocate_destination)
 {
-    static const u16 windows_cp1250_high[128] = {
-        0x20ac, 0x0081, 0x201a, 0x0083, 0x201e, 0x2026, 0x2020, 0x2021,
-        0x0088, 0x2030, 0x0160, 0x2039, 0x015a, 0x0164, 0x017d, 0x0179,
-        0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-        0x0098, 0x2122, 0x0161, 0x203a, 0x015b, 0x0165, 0x017e, 0x017a,
-        0x00a0, 0x02c7, 0x02d8, 0x0141, 0x00a4, 0x0104, 0x00a6, 0x00a7,
-        0x00a8, 0x00a9, 0x015e, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x017b,
-        0x00b0, 0x00b1, 0x02db, 0x0142, 0x00b4, 0x00b5, 0x00b6, 0x00b7,
-        0x00b8, 0x0105, 0x015f, 0x00bb, 0x013d, 0x02dd, 0x013e, 0x017c,
-        0x0154, 0x00c1, 0x00c2, 0x0102, 0x00c4, 0x0139, 0x0106, 0x00c7,
-        0x010c, 0x00c9, 0x0118, 0x00cb, 0x011a, 0x00cd, 0x00ce, 0x010e,
-        0x0110, 0x0143, 0x0147, 0x00d3, 0x00d4, 0x0150, 0x00d6, 0x00d7,
-        0x0158, 0x016e, 0x00da, 0x0170, 0x00dc, 0x00dd, 0x0162, 0x00df,
-        0x0155, 0x00e1, 0x00e2, 0x0103, 0x00e4, 0x013a, 0x0107, 0x00e7,
-        0x010d, 0x00e9, 0x0119, 0x00eb, 0x011b, 0x00ed, 0x00ee, 0x010f,
-        0x0111, 0x0144, 0x0148, 0x00f3, 0x00f4, 0x0151, 0x00f6, 0x00f7,
-        0x0159, 0x016f, 0x00fa, 0x0171, 0x00fc, 0x00fd, 0x0163, 0x02d9,
-    };
     struct whisky_nt_kernel_unicode_string source_copy;
     struct whisky_nt_kernel_unicode_string destination_copy;
     u8 *converted = NULL;
@@ -6499,7 +6465,6 @@ static u32 whisky_nt_RtlUnicodeStringToAnsiString_impl(
     }
     for (u32 index = 0; index < source_length; ++index) {
         u16 character;
-        u8 encoded = '?';
 
         if (copy_from_kernel_nofault(&character,
                 (const u8 *)source_copy.buffer + index * sizeof(u16),
@@ -6507,17 +6472,7 @@ static u32 whisky_nt_RtlUnicodeStringToAnsiString_impl(
             status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
             goto conversion_failed;
         }
-        if (character < 0x80)
-            encoded = character;
-        else {
-            for (u32 candidate = 0; candidate < ARRAY_SIZE(windows_cp1250_high);
-                 ++candidate)
-                if (windows_cp1250_high[candidate] == character) {
-                    encoded = candidate + 0x80;
-                    break;
-                }
-        }
-        converted[index] = encoded;
+        converted[index] = whisky_nt_cp1250_encode(character);
     }
     converted[source_length] = 0;
     if (!destination_copy.buffer ||
@@ -6566,24 +6521,6 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlUnicodeStringToAnsiString(
 static u16 WHISKY_NT_MS_ABI whisky_nt_RtlAnsiCharToUnicodeChar(
     const char **source)
 {
-    static const u16 windows_cp1250_high[128] = {
-        0x20ac, 0x0081, 0x201a, 0x0083, 0x201e, 0x2026, 0x2020, 0x2021,
-        0x0088, 0x2030, 0x0160, 0x2039, 0x015a, 0x0164, 0x017d, 0x0179,
-        0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-        0x0098, 0x2122, 0x0161, 0x203a, 0x015b, 0x0165, 0x017e, 0x017a,
-        0x00a0, 0x02c7, 0x02d8, 0x0141, 0x00a4, 0x0104, 0x00a6, 0x00a7,
-        0x00a8, 0x00a9, 0x015e, 0x00ab, 0x00ac, 0x00ad, 0x00ae, 0x017b,
-        0x00b0, 0x00b1, 0x02db, 0x0142, 0x00b4, 0x00b5, 0x00b6, 0x00b7,
-        0x00b8, 0x0105, 0x015f, 0x00bb, 0x013d, 0x02dd, 0x013e, 0x017c,
-        0x0154, 0x00c1, 0x00c2, 0x0102, 0x00c4, 0x0139, 0x0106, 0x00c7,
-        0x010c, 0x00c9, 0x0118, 0x00cb, 0x011a, 0x00cd, 0x00ce, 0x010e,
-        0x0110, 0x0143, 0x0147, 0x00d3, 0x00d4, 0x0150, 0x00d6, 0x00d7,
-        0x0158, 0x016e, 0x00da, 0x0170, 0x00dc, 0x00dd, 0x0162, 0x00df,
-        0x0155, 0x00e1, 0x00e2, 0x0103, 0x00e4, 0x013a, 0x0107, 0x00e7,
-        0x010d, 0x00e9, 0x0119, 0x00eb, 0x011b, 0x00ed, 0x00ee, 0x010f,
-        0x0111, 0x0144, 0x0148, 0x00f3, 0x00f4, 0x0151, 0x00f6, 0x00f7,
-        0x0159, 0x016f, 0x00fa, 0x0171, 0x00fc, 0x00fd, 0x0163, 0x02d9,
-    };
     const char *input;
     u8 character;
 
@@ -6595,7 +6532,7 @@ static u16 WHISKY_NT_MS_ABI whisky_nt_RtlAnsiCharToUnicodeChar(
     if (whisky_copy_to_kernel_nofault(source, &input, sizeof(input)))
         whisky_nt_bugcheck(0xA, (unsigned long)source);
     return character < 0x80 ? character :
-                              windows_cp1250_high[character - 0x80];
+                              whisky_nt_cp1250_high[character - 0x80];
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlAnsiStringToUnicodeString(
@@ -17294,6 +17231,10 @@ static char *WHISKY_NT_MS_ABI whisky_nt_strstr(const char *string,
                                                const char *substring);
 static u32 WHISKY_NT_MS_ABI whisky_nt__vsnprintf(
     char *buffer, size_t count, const char *format, const char *arguments);
+static int WHISKY_NT_MS_ABI whisky_nt_sprintf_s(
+    char *buffer, size_t count, const char *format, ...);
+static int WHISKY_NT_MS_ABI whisky_nt_vsprintf_s(
+    char *buffer, size_t count, const char *format, const char *arguments);
 static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
     u16 *buffer, size_t count, const u16 *format, const char *arguments);
 static int WHISKY_NT_MS_ABI whisky_nt__snwprintf(
@@ -17691,6 +17632,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlComputeCrc32", whisky_nt_RtlComputeCrc32 },
     { "RtlCompareUnicodeString", whisky_nt_RtlCompareUnicodeString },
     { "_vsnprintf", whisky_nt__vsnprintf },
+    { "sprintf_s", whisky_nt_sprintf_s },
+    { "vsprintf_s", whisky_nt_vsprintf_s },
     { "_vsnwprintf", whisky_nt__vsnwprintf },
     { "_snwprintf", whisky_nt__snwprintf },
     { "DbgPrint", whisky_nt_DbgPrint },
@@ -25276,7 +25219,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt__vsnprintf(
     return WHISKY_NT_STATUS_SUCCESS;
 }
 
-static bool whisky_nt_wide_va_slot(const u8 **arguments, u64 *value)
+static bool whisky_nt_ms_va_slot(const u8 **arguments, u64 *value)
 {
     if (!arguments || !*arguments ||
         copy_from_kernel_nofault(value, *arguments, sizeof(*value)))
@@ -25284,6 +25227,8 @@ static bool whisky_nt_wide_va_slot(const u8 **arguments, u64 *value)
     *arguments += sizeof(*value);
     return true;
 }
+
+#include "whisky_nt_secure_printf.h"
 
 static bool whisky_nt_wide_string_length(const u16 *string, size_t limit,
                                          size_t *length)
@@ -25379,7 +25324,7 @@ static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
             u64 slot;
             char width_text[24];
 
-            if (!whisky_nt_wide_va_slot(&argument_cursor, &slot))
+            if (!whisky_nt_ms_va_slot(&argument_cursor, &slot))
                 return -1;
             width = (int)(s32)slot;
             if (width < 0) {
@@ -25432,7 +25377,7 @@ static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
             if (next == '*') {
                 u64 slot;
 
-                if (!whisky_nt_wide_va_slot(&argument_cursor, &slot))
+                if (!whisky_nt_ms_va_slot(&argument_cursor, &slot))
                     return -1;
                 precision = (int)(s32)slot;
                 if (precision < 0) {
@@ -25584,7 +25529,7 @@ static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
             bool use_wide = wide_string || conversion == 's';
             size_t string_length = 0;
 
-            if (!whisky_nt_wide_va_slot(&argument_cursor, &slot))
+            if (!whisky_nt_ms_va_slot(&argument_cursor, &slot))
                 return -1;
             use_wide = wide_string ||
                        (conversion == 's' && !short_value);
@@ -25662,7 +25607,7 @@ static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
         }
 
         u64 slot;
-        if (!whisky_nt_wide_va_slot(&argument_cursor, &slot))
+        if (!whisky_nt_ms_va_slot(&argument_cursor, &slot))
             return -1;
         char formatted[256];
         int formatted_length;
