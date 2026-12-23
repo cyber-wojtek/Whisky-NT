@@ -9856,6 +9856,19 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExFreePoolWithTag(
     whisky_nt_xstate_resume();
 }
 
+static void WHISKY_NT_MS_ABI whisky_nt_KeStallExecutionProcessor(u32 microseconds)
+{
+    /* Exact 0x288dae..0x288dd4 converts through a wrapping ULONG count
+     * of 100 ns units, rounds up to counter ticks and adds one tick. Our
+     * cross-CPU raw counter reports ns and is safe in IRQ/NMI contexts. */
+    u32 units_100ns = microseconds * 10U;
+    u64 duration = (u64)units_100ns * 100U + 1;
+    u64 start = ktime_get_raw_fast_ns();
+
+    while (ktime_get_raw_fast_ns() - start < duration)
+        cpu_relax();
+}
+
 static u64 WHISKY_NT_MS_ABI whisky_nt_KeQueryPerformanceCounter(
     u64 *performance_frequency)
 {
@@ -18220,6 +18233,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "HviIsHypervisorMicrosoftCompatible",
       whisky_nt_HviIsHypervisorMicrosoftCompatible },
     { "KeFlushWriteBuffer", whisky_nt_KeFlushWriteBuffer },
+    { "KeStallExecutionProcessor", whisky_nt_KeStallExecutionProcessor },
     { "KeQueryHighestNodeNumber", whisky_nt_KeQueryHighestNodeNumber },
     { "KeQueryNodeActiveAffinity", whisky_nt_KeQueryNodeActiveAffinity },
     { "RtlIntegerToUnicodeString", whisky_nt_RtlIntegerToUnicodeString },

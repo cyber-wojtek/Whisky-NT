@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeStallExecutionProcessor
+    KeQueryPerformanceCounter
+    KeGetCurrentIrql
+    KfRaiseIrql
+    KeLowerIrql
+    KeIpiGenericCall
+    KeQueryActiveProcessorCountEx
