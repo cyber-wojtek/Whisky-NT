@@ -1556,9 +1556,13 @@ static bool whisky_seh_unwind_context(
     u32 depth = 0;
     size_t context_size;
     u64 stack_top = (u64)(unsigned long)task_stack_page(current) + THREAD_SIZE;
+    unsigned long stack_low, stack_high;
 
     if (!context || !whisky_seh_context_size(context, &context_size))
         return false;
+    if (!target_frame && whisky_nt_get_stack_limits(
+            context->rsp, &stack_low, &stack_high))
+        stack_top = stack_high;
     if (record)
         record->flags |= WHISKY_SEH_EXCEPTION_UNWINDING;
     while (context->rip && (!target_frame || context->rsp < target_frame) &&

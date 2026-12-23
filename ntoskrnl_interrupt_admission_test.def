@@ -1,0 +1,7 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoConnectInterruptEx
+    IoDisconnectInterruptEx
+    IoReportDetectedDevice
+    IoDeleteDevice
+    memset

@@ -455,3 +455,15 @@ power-legacy-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c power_legacy_semantic_test.c -o power_legacy_semantic_test.obj
 	llvm-lib /def:ntoskrnl_power_legacy_test.def /machine:x64 /out:ntoskrnl_power_legacy_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no power_legacy_semantic_test.obj ntoskrnl_power_legacy_test.lib /out:power_legacy_semantic_test.sys
+
+.PHONY: interrupt-admission-semantic-test
+interrupt-admission-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c interrupt_admission_semantic_test.c -o interrupt_admission_semantic_test.obj
+	llvm-lib /def:ntoskrnl_interrupt_admission_test.def /machine:x64 /out:ntoskrnl_interrupt_admission_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no interrupt_admission_semantic_test.obj ntoskrnl_interrupt_admission_test.lib /out:interrupt_admission_semantic_test.sys
+
+.PHONY: interrupt-synchronization-semantic-test
+interrupt-synchronization-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c interrupt_synchronization_semantic_test.c -o interrupt_synchronization_semantic_test.obj
+	llvm-lib /def:ntoskrnl_interrupt_synchronization_test.def /machine:x64 /out:ntoskrnl_interrupt_synchronization_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no interrupt_synchronization_semantic_test.obj ntoskrnl_interrupt_synchronization_test.lib /out:interrupt_synchronization_semantic_test.sys

@@ -506,6 +506,32 @@ SYM_FUNC_START(whisky_call_nt_dispatch)
 SYM_FUNC_END(whisky_call_nt_dispatch)
 STACK_FRAME_NON_STANDARD whisky_call_nt_dispatch
 
+/* The caller publishes a preallocated interrupt frame before this bridge.
+ * Call the prepared ENDBR landing point with a real return address. */
+SYM_FUNC_START(whisky_call_nt_interrupt)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	movq %rdx, %r10
+	movq %r10, %rdx
+	WHISKY_NT_CALL_FRAME 0x20
+	subq $0x20, %rsp
+	call *%r11
+	addq $0x20, %rsp
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_interrupt)
+STACK_FRAME_NON_STANDARD whisky_call_nt_interrupt
+
+SYM_FUNC_START(whisky_call_nt_synchronize)
+	movq %rdi, %r11
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	subq $0x20, %rsp
+	call *%r11
+	addq $0x20, %rsp
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_synchronize)
+STACK_FRAME_NON_STANDARD whisky_call_nt_synchronize
+
 SYM_FUNC_START(whisky_call_nt_cancel)
 	movq %rdi, %r11
 	movq %rsi, %rcx

@@ -68,6 +68,7 @@
 #include <linux/syscall_user_dispatch_types.h>
 #include <asm/paravirt.h>
 #include <asm/fpu/api.h>
+#include <asm/irq_stack.h>
 #include <asm/hw_irq.h>
 #include <asm/cpufeature.h>
 #include <asm/archrandom.h>
@@ -3750,16 +3751,99 @@ static DEFINE_MUTEX(whisky_nt_entropy_timing_lock);
 static void *whisky_nt_entropy_routine;
 static struct whisky_nt_image *whisky_nt_entropy_routine_image;
 
+struct whisky_nt_isr_dpc_sequence {
+    u32 sequence_number;
+    u32 padding0;
+    u64 isr_time;
+    u64 isr_count;
+    u64 dpc_time;
+    u64 dpc_count;
+};
+
+struct whisky_nt_isr_dpc_stats {
+    u64 isr_time;
+    u64 isr_time_start;
+    u64 isr_count;
+    u64 dpc_time;
+    u64 dpc_time_start;
+    u64 dpc_count;
+    u8 isr_active;
+    u8 reserved[7];
+    struct whisky_nt_isr_dpc_sequence dpc_watchdog;
+};
+
+struct whisky_nt_kinterrupt_layout {
+    u16 type;
+    u16 size;
+    u32 padding0;
+    struct list_head interrupt_list_entry;
+    void *service_routine;
+    void *message_service_routine;
+    u32 message_index;
+    u32 padding1;
+    void *service_context;
+    u64 spin_lock;
+    u32 tick_count;
+    u32 padding2;
+    u64 *actual_lock;
+    void *dispatch_address;
+    u32 vector;
+    u8 irql;
+    u8 synchronize_irql;
+    u8 floating_save;
+    u8 connected;
+    u32 number;
+    u8 share_vector;
+    u8 emulate_active_both;
+    u16 active_count;
+    s32 internal_state;
+    u32 mode;
+    u32 polarity;
+    u32 service_count;
+    u32 dispatch_count;
+    u32 padding3;
+    void *passive_event;
+    void *trap_frame;
+    void *disconnect_data;
+    void *service_thread;
+    void *connection_data;
+    void *interrupt_track_entry;
+    struct whisky_nt_isr_dpc_stats isr_dpc_stats;
+    void *redirect_object;
+    void *physical_device_object;
+};
+static_assert(sizeof(struct whisky_nt_isr_dpc_sequence) == 0x28);
+static_assert(sizeof(struct whisky_nt_isr_dpc_stats) == 0x60);
+static_assert(sizeof(struct whisky_nt_kinterrupt_layout) == 0x120);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout,
+                       service_routine) == 0x18);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout, service_context) == 0x30);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout, actual_lock) == 0x48);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout, synchronize_irql) == 0x5d);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout,
+                       passive_event) == 0x80);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout,
+                       trap_frame) == 0x88);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout, physical_device_object) ==
+              0x118);
+
 struct whisky_nt_interrupt_connection {
+    struct whisky_nt_kinterrupt_layout interrupt;
     u32 version;
     u32 irq;
-    void *service_routine;
-    void *service_context;
+    void *service_target;
     struct whisky_nt_image *callback_image;
-    void **interrupt_out;
+    struct whisky_nt_pnp_device_node *device_node;
+    struct whisky_nt_object *device;
+    struct list_head link;
     bool connected;
 };
+static DEFINE_MUTEX(whisky_nt_interrupt_connections_lock);
+static LIST_HEAD(whisky_nt_interrupt_connections);
+
 void *whisky_nt_prepare_callback_target(void *target);
+static u8 whisky_nt_interrupt_invoke(
+    struct whisky_nt_interrupt_connection *connection);
 
 struct whisky_nt_work_item {
     struct work_struct work;
@@ -3820,18 +3904,13 @@ typedef u8 (*whisky_nt_interrupt_routine)(void *, void *)
 static irqreturn_t whisky_nt_host_interrupt(int irq, void *dev_id)
 {
     struct whisky_nt_interrupt_connection *connection = dev_id;
-    void *target;
-    u8 handled;
 
     if (!connection || !READ_ONCE(connection->connected) ||
+        !READ_ONCE(connection->interrupt.connected) ||
         irq != connection->irq)
         return IRQ_NONE;
-    target = whisky_nt_prepare_callback_target(connection->service_routine);
-    if (!target)
-        return IRQ_NONE;
-    handled = ((whisky_nt_interrupt_routine)target)(
-        connection, connection->service_context);
-    return handled ? IRQ_HANDLED : IRQ_NONE;
+    return whisky_nt_interrupt_invoke(connection) ?
+        IRQ_HANDLED : IRQ_NONE;
 }
 
 struct whisky_nt_device_queue {
@@ -6969,6 +7048,16 @@ struct whisky_nt_pnp_device_node {
     u32 boot_resources_size;
     bool resources_queried;
     bool resources_filtered;
+    /* The real firmware line, separate from the logical APIC inventory. */
+    unsigned int firmware_irq;
+    u32 firmware_vector;
+    u8 firmware_irql;
+    u16 firmware_group;
+    u64 firmware_affinity;
+    u8 firmware_mode;
+    u8 firmware_polarity;
+    bool firmware_share_vector;
+    bool firmware_irq_assigned;
     u32 resource_status;
     bool start_attempted;
     u32 start_status;
@@ -10854,13 +10943,61 @@ release_node:
     return result;
 }
 
-static u32 WHISKY_NT_MS_ABI whisky_nt_IoConnectInterruptEx(void *parameters)
+static void whisky_nt_interrupt_stop_locked(
+    struct whisky_nt_interrupt_connection *connection)
+{
+    lockdep_assert_held(&whisky_nt_interrupt_connections_lock);
+    WRITE_ONCE(connection->connected, false);
+    WRITE_ONCE(connection->interrupt.connected, 0);
+    free_irq(connection->irq, connection);
+    list_del_init(&connection->link);
+}
+
+static void whisky_nt_interrupt_release(
+    struct whisky_nt_interrupt_connection *connection)
+{
+    whisky_image_release_callback(connection->callback_image);
+    whisky_nt_pnp_node_put(connection->device_node);
+    whisky_object_put(connection->device);
+    kfree(connection);
+    module_put(THIS_MODULE);
+}
+
+static void whisky_nt_interrupt_retire_device(
+    struct whisky_nt_pnp_device_node *node, struct whisky_nt_image *image)
+{
+    struct whisky_nt_interrupt_connection *connection, *next;
+    LIST_HEAD(retired);
+
+    mutex_lock(&whisky_nt_interrupt_connections_lock);
+    if (node)
+        smp_store_release(&node->firmware_irq_assigned, false);
+    list_for_each_entry_safe(connection, next, &whisky_nt_interrupt_connections,
+                             link) {
+        if ((node && connection->device_node == node) ||
+            (image && connection->callback_image == image)) {
+            whisky_nt_interrupt_stop_locked(connection);
+            list_add_tail(&connection->link, &retired);
+        }
+    }
+    mutex_unlock(&whisky_nt_interrupt_connections_lock);
+    list_for_each_entry_safe(connection, next, &retired, link) {
+        list_del(&connection->link);
+        whisky_nt_interrupt_release(connection);
+    }
+}
+
+static u32 whisky_nt_IoConnectInterruptEx_impl(void *parameters)
 {
     u32 version;
     void *physical_device, *service_routine, *service_context;
+    void *spin_lock, *service_target;
     void **interrupt_out;
     struct whisky_nt_interrupt_connection *connection;
-    unsigned int irq;
+    struct whisky_nt_object *device;
+    void *empty = NULL;
+    u8 requested_synchronize_irql, synchronize_irql;
+    u32 status;
 
     if (!parameters || copy_from_kernel_nofault(&version, parameters,
                                                 sizeof(version)) ||
@@ -10873,63 +11010,163 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoConnectInterruptEx(void *parameters)
                                  sizeof(service_routine)) ||
         copy_from_kernel_nofault(&service_context, (u8 *)parameters + 32,
                                  sizeof(service_context)) ||
-        !physical_device || !interrupt_out || !service_routine)
+        copy_from_kernel_nofault(&spin_lock, (u8 *)parameters + 40,
+                                 sizeof(spin_lock)) ||
+        copy_from_kernel_nofault(&requested_synchronize_irql,
+                                 (u8 *)parameters + 48,
+                                 sizeof(requested_synchronize_irql)) ||
+        !interrupt_out)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (acpi_gsi_to_irq(acpi_gbl_FADT.sci_interrupt, &irq))
-        return WHISKY_NT_STATUS_NOT_FOUND;
+    if (whisky_copy_to_kernel_nofault(interrupt_out, &empty, sizeof(empty)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!physical_device || !service_routine)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
     connection = kzalloc(sizeof(*connection), GFP_KERNEL);
     if (!connection)
         return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    device = whisky_reference_native_body(physical_device,
+                                           WHISKY_NT_OBJECT_DEVICE);
+    if (device) {
+        connection->device = device;
+        connection->device_node = whisky_nt_pnp_node_from_device(physical_device);
+    }
+    if (!connection->device_node || !connection->device_node->is_pdo) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_connection;
+    }
+    if (!smp_load_acquire(&connection->device_node->firmware_irq_assigned)) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_connection;
+    }
+    if (requested_synchronize_irql > 15 ||
+        (requested_synchronize_irql &&
+         requested_synchronize_irql < connection->device_node->firmware_irql)) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_connection;
+    }
+    synchronize_irql = requested_synchronize_irql ? requested_synchronize_irql :
+                       connection->device_node->firmware_irql;
     connection->version = version;
-    connection->irq = irq;
-    connection->service_routine = service_routine;
-    connection->service_context = service_context;
-    connection->interrupt_out = interrupt_out;
     if (!whisky_image_claim_callback(service_routine,
                                      &connection->callback_image)) {
-        kfree(connection);
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_connection;
     }
-    connection->connected = true;
+    service_target = whisky_nt_prepare_callback_target(service_routine);
+    if (!service_target) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_connection;
+    }
+    connection->service_target = service_target;
+    connection->interrupt.type = 0x16;
+    connection->interrupt.size = sizeof(connection->interrupt);
+    INIT_LIST_HEAD(&connection->interrupt.interrupt_list_entry);
+    connection->interrupt.service_routine = service_routine;
+    connection->interrupt.service_context = service_context;
+    connection->interrupt.actual_lock = spin_lock ? spin_lock :
+        &connection->interrupt.spin_lock;
+    connection->interrupt.vector = connection->device_node->firmware_vector;
+    connection->interrupt.irql = connection->device_node->firmware_irql;
+    connection->interrupt.synchronize_irql = synchronize_irql;
+    /* Exact 19041.2965 line wrapper +0x633 consumes SynchronizeIrql only.
+     * AMD64 interrupt entry always preserves the SSE execution state. */
+    connection->interrupt.number =
+        __ffs64(connection->device_node->firmware_affinity);
+    connection->interrupt.share_vector =
+        connection->device_node->firmware_share_vector;
+    connection->interrupt.mode = connection->device_node->firmware_mode;
+    connection->interrupt.polarity = connection->device_node->firmware_polarity;
+    connection->interrupt.physical_device_object = physical_device;
+    if (!try_module_get(THIS_MODULE)) {
+        status = WHISKY_NT_STATUS_DELETE_PENDING;
+        goto release_connection;
+    }
+    mutex_lock(&whisky_nt_interrupt_connections_lock);
+    if (READ_ONCE(connection->device_node->removed) ||
+        !smp_load_acquire(&connection->device_node->firmware_irq_assigned)) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto release_module;
+    }
+    connection->irq = connection->device_node->firmware_irq;
+    connection->interrupt.connected = 1;
+    WRITE_ONCE(connection->connected, true);
     if (request_irq(connection->irq, whisky_nt_host_interrupt,
                     IRQF_SHARED, "whisky_ntmm", connection)) {
-        connection->connected = false;
-        whisky_image_release_callback(connection->callback_image);
-        kfree(connection);
-        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        WRITE_ONCE(connection->connected, false);
+        connection->interrupt.connected = 0;
+        goto release_module;
     }
-    if (whisky_copy_to_kernel_nofault(interrupt_out, &connection,
-                                      sizeof(connection))) {
-        whisky_image_release_callback(connection->callback_image);
-        kfree(connection);
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+
+    /* A caller may disconnect as soon as the output becomes visible. */
+    list_add_tail(&connection->link, &whisky_nt_interrupt_connections);
+    {
+        void *interrupt_object = &connection->interrupt;
+
+        if (!whisky_copy_to_kernel_nofault(interrupt_out, &interrupt_object,
+                                           sizeof(interrupt_object))) {
+            mutex_unlock(&whisky_nt_interrupt_connections_lock);
+            return WHISKY_NT_STATUS_SUCCESS;
+        }
     }
-    return WHISKY_NT_STATUS_SUCCESS;
+    whisky_nt_interrupt_stop_locked(connection);
+    mutex_unlock(&whisky_nt_interrupt_connections_lock);
+    whisky_nt_interrupt_release(connection);
+    return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+
+release_module:
+    mutex_unlock(&whisky_nt_interrupt_connections_lock);
+    module_put(THIS_MODULE);
+release_connection:
+    whisky_image_release_callback(connection->callback_image);
+    whisky_nt_pnp_node_put(connection->device_node);
+    whisky_object_put(connection->device);
+    kfree(connection);
+    return status;
 }
 
-static u32 WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters)
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoConnectInterruptEx(void *parameters)
 {
-    u32 version;
-    void **interrupt_out;
-    struct whisky_nt_interrupt_connection *connection;
-    void *empty = NULL;
+    u32 status;
 
-    if (!parameters || copy_from_kernel_nofault(&version, parameters,
-                                                sizeof(version)) ||
-        version != 2 || copy_from_kernel_nofault(&interrupt_out,
-            (u8 *)parameters + 16, sizeof(interrupt_out)) || !interrupt_out ||
-        copy_from_kernel_nofault(&connection, interrupt_out,
-                                 sizeof(connection)))
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (!connection || !connection->connected)
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    connection->connected = false;
-    synchronize_irq(connection->irq);
-    free_irq(connection->irq, connection);
-    whisky_image_release_callback(connection->callback_image);
-    kfree(connection);
-    return whisky_copy_to_kernel_nofault(interrupt_out, &empty, sizeof(empty)) ?
-        WHISKY_NT_STATUS_ACCESS_VIOLATION : WHISKY_NT_STATUS_SUCCESS;
+    if (whisky_nt_KeGetCurrentIrql() != 0)
+        whisky_nt_KeBugCheckEx(0x121, 1, whisky_nt_KeGetCurrentIrql(), 0, 0);
+    whisky_nt_xstate_suspend();
+    status = whisky_nt_IoConnectInterruptEx_impl(parameters);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters)
+{
+    struct {
+        u32 version;
+        void *connection_context;
+    } input;
+    struct whisky_nt_interrupt_connection *connection;
+    struct whisky_nt_interrupt_connection *owned = NULL;
+
+    whisky_nt_xstate_suspend();
+    if (copy_from_kernel_nofault(&input, parameters, sizeof(input))) {
+        whisky_nt_xstate_resume();
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
+    }
+    if (input.version < 1 || input.version > 5)
+        whisky_nt_KeBugCheckEx(0xca, 9, input.version, 0, 0);
+
+    mutex_lock(&whisky_nt_interrupt_connections_lock);
+    list_for_each_entry(connection, &whisky_nt_interrupt_connections, link) {
+        if (&connection->interrupt == input.connection_context &&
+            connection->version == input.version) {
+            whisky_nt_interrupt_stop_locked(connection);
+            owned = connection;
+            break;
+        }
+    }
+    mutex_unlock(&whisky_nt_interrupt_connections_lock);
+    if (owned)
+        whisky_nt_interrupt_release(owned);
+    whisky_nt_xstate_resume();
 }
 
 static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateWorkItem(void *device)
@@ -12320,6 +12557,7 @@ static void whisky_nt_pnp_node_remove(struct whisky_nt_pnp_device_node *node)
         list_add_tail(&entry->node, &retired);
     }
     mutex_unlock(&whisky_nt_pnp_lock);
+    whisky_nt_interrupt_retire_device(node, NULL);
     whisky_nt_power_retire_device(node);
     list_for_each_entry_safe(entry, next, &retired, node) {
         list_del_init(&entry->node);
@@ -15711,6 +15949,12 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeRaiseIrql(u8 new_irql,
                                                    u8 *old_irql);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KfRaiseIrql(u8 new_irql);
 static void WHISKY_NT_MS_ABI whisky_nt_KeLowerIrql(u8 new_irql);
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeAcquireInterruptSpinLock(
+    struct whisky_nt_kinterrupt_layout *interrupt);
+static void WHISKY_NT_MS_ABI whisky_nt_KeReleaseInterruptSpinLock(
+    struct whisky_nt_kinterrupt_layout *interrupt, u8 old_irql);
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeSynchronizeExecution(
+    struct whisky_nt_kinterrupt_layout *interrupt, void *routine, void *argument);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeRaiseIrqlToDpcLevel(void);
 static u64 WHISKY_NT_MS_ABI whisky_nt_KeIpiGenericCall(void *routine, u64 argument);
 static void *whisky_nt_IoBuildSynchronousFsdRequest_impl(
@@ -15745,7 +15989,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoReportTargetDeviceChange(
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoUnregisterPlugPlayNotification(
     void *notification_entry);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoConnectInterruptEx(void *parameters);
-static u32 WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters);
+static void WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoInvalidateDeviceRelations(
     void *physical_device, u32 relation_type);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
@@ -17632,6 +17876,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeReleaseInStackQueuedSpinLockFromDpcLevel",
       whisky_nt_KeReleaseInStackQueuedSpinLockFromDpcLevel },
     { "KeAcquireSpinLockAtDpcLevel", whisky_nt_KeAcquireSpinLockAtDpcLevel },
+    { "KeAcquireInterruptSpinLock", whisky_nt_KeAcquireInterruptSpinLock },
+    { "KeReleaseInterruptSpinLock", whisky_nt_KeReleaseInterruptSpinLock },
+    { "KeSynchronizeExecution", whisky_nt_KeSynchronizeExecution },
     { "KeReleaseSpinLock", whisky_nt_KeReleaseSpinLock },
     { "KeReleaseSpinLockFromDpcLevel", whisky_nt_KeReleaseSpinLockFromDpcLevel },
     { "ExInterlockedInsertTailList",
@@ -19345,6 +19592,8 @@ struct whisky_task_context {
     unsigned long gateway_end;
     struct mm_struct *gateway_mm;
     struct whisky_nt_xstate_frame *driver_xstate;
+    unsigned long interrupt_lock_irq_flags;
+    u32 interrupt_lock_depth;
     bool dispatch_handoff;
     u8 nt_irql;
     bool linked;
@@ -19362,8 +19611,6 @@ struct whisky_task_context {
     struct list_head apc_queue;
     struct list_head apc_entries;
     u8 apc_state_index;
-    s16 kernel_apc_disable;
-    s16 special_apc_disable;
     bool normal_apc_in_progress;
     bool apc_rundown;
     struct list_head pending_irps;
@@ -19374,6 +19621,8 @@ struct whisky_task_context {
 
 static DEFINE_PER_CPU(struct whisky_task_context *, whisky_nt_active_context);
 static DEFINE_PER_CPU(struct whisky_task_context *, whisky_nt_interrupt_context);
+static DEFINE_PER_CPU(unsigned long, whisky_nt_interrupt_stack_low);
+static DEFINE_PER_CPU(unsigned long, whisky_nt_interrupt_stack_high);
 static atomic_t whisky_nt_schedule_bug_probe_fired = ATOMIC_INIT(0);
 static struct kprobe whisky_nt_schedule_bug_probe = {
     .symbol_name = "__schedule_bug",
@@ -19883,25 +20132,36 @@ static void WHISKY_NT_MS_ABI whisky_nt_SeReleaseSubjectContext(void *value)
         whisky_object_put(primary->object);
 }
 
+static bool whisky_nt_context_apcs_disabled(
+    const struct whisky_task_context *context, bool special_only)
+{
+    struct whisky_nt_object *object = READ_ONCE(context->thread_object);
+    struct whisky_nt_ethread_layout *thread;
+
+    if (!object)
+        return false;
+    thread = object->native_body;
+    return READ_ONCE(thread->tcb.special_apc_disable) ||
+        (!special_only && READ_ONCE(thread->tcb.kernel_apc_disable));
+}
+
 static bool whisky_nt_adjust_apc_disable(s16 adjustment, bool special)
 {
     struct whisky_task_context *context;
-    s16 old_value;
-    s16 new_value;
+    struct whisky_nt_ethread_layout *thread;
+    s16 *field;
+    s16 old_value, new_value;
     bool reenabled;
 
     context = whisky_find_task_context_get(current);
-    if (!context)
+    if (!context || !context->thread_object)
         whisky_nt_bugcheck(0xA, (unsigned long)current);
-    if (special) {
-        old_value = READ_ONCE(context->special_apc_disable);
-        new_value = (s16)(old_value + adjustment);
-        WRITE_ONCE(context->special_apc_disable, new_value);
-    } else {
-        old_value = READ_ONCE(context->kernel_apc_disable);
-        new_value = (s16)(old_value + adjustment);
-        WRITE_ONCE(context->kernel_apc_disable, new_value);
-    }
+    thread = context->thread_object->native_body;
+    field = special ? &thread->tcb.special_apc_disable :
+                      &thread->tcb.kernel_apc_disable;
+    old_value = READ_ONCE(*field);
+    new_value = (s16)(old_value + adjustment);
+    WRITE_ONCE(*field, new_value);
     reenabled = old_value == -1 && new_value == 0;
     whisky_context_put(context);
     return reenabled;
@@ -19913,7 +20173,7 @@ static void whisky_nt_maybe_deliver_apcs(void)
 
     context = whisky_find_task_context_get(current);
     if (!context || READ_ONCE(context->nt_irql) || irqs_disabled() ||
-        READ_ONCE(context->special_apc_disable)) {
+        whisky_nt_context_apcs_disabled(context, true)) {
         if (context)
             whisky_context_put(context);
         return;
@@ -20711,7 +20971,7 @@ static void whisky_delete_file_in_caller_context(struct whisky_nt_object *object
     if (object->type == WHISKY_NT_OBJECT_FILE && object->native_destroy &&
         context && context->driver_xstate && context->driver_xstate->active &&
         !READ_ONCE(context->nt_irql) &&
-        !READ_ONCE(context->special_apc_disable) && !irqs_disabled())
+        !whisky_nt_context_apcs_disabled(context, true) && !irqs_disabled())
         delete_file_inline = true;
     rcu_read_unlock();
     if (delete_file_inline) {
@@ -31036,6 +31296,39 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_IoIsWdmVersionAvailable(
     return major < 6 || (major == 6 && minor == 0);
 }
 
+bool whisky_nt_get_stack_limits(unsigned long stack_pointer,
+                                 unsigned long *low_limit,
+                                 unsigned long *high_limit)
+{
+    struct whisky_task_context *interrupt_context;
+    unsigned long stack_low, stack_high;
+
+    preempt_disable();
+    interrupt_context = this_cpu_read(whisky_nt_interrupt_context);
+    if (interrupt_context && READ_ONCE(interrupt_context->task) == current) {
+        stack_low = this_cpu_read(whisky_nt_interrupt_stack_low);
+        stack_high = this_cpu_read(whisky_nt_interrupt_stack_high);
+        if (stack_low && stack_pointer >= stack_low &&
+            stack_pointer < stack_high) {
+            *low_limit = stack_low;
+            *high_limit = stack_high;
+            preempt_enable();
+            return true;
+        }
+    }
+    preempt_enable();
+    stack_low = (unsigned long)task_stack_page(current);
+    if (stack_low && stack_low <= ULONG_MAX - THREAD_SIZE &&
+        stack_pointer >= stack_low && stack_pointer < stack_low + THREAD_SIZE) {
+        *low_limit = stack_low;
+        *high_limit = stack_low + THREAD_SIZE;
+        return true;
+    }
+    *low_limit = 0;
+    *high_limit = 0;
+    return false;
+}
+
 static void WHISKY_NT_MS_ABI whisky_nt_IoGetStackLimits(
     unsigned long *low_limit, unsigned long *high_limit)
 {
@@ -31043,18 +31336,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_IoGetStackLimits(
 
     if (!low_limit || !high_limit)
         whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
-    stack_low = (unsigned long)task_stack_page(current);
-    if (!stack_low || stack_low > ULONG_MAX - THREAD_SIZE) {
-        stack_low = 0;
-        stack_high = 0;
-    } else {
-        stack_high = stack_low + THREAD_SIZE;
-        asm volatile("movq %%rsp, %0" : "=r"(stack_pointer) : : "memory");
-        if (stack_pointer < stack_low || stack_pointer >= stack_high) {
-            stack_low = 0;
-            stack_high = 0;
-        }
-    }
+    asm volatile("movq %%rsp, %0" : "=r"(stack_pointer) : : "memory");
+    whisky_nt_get_stack_limits(stack_pointer, &stack_low, &stack_high);
     if (whisky_copy_to_kernel_nofault(low_limit, &stack_low,
                                       sizeof(stack_low)) ||
         whisky_copy_to_kernel_nofault(high_limit, &stack_high,
@@ -41553,6 +41836,7 @@ static void whisky_discard_driver_object(struct whisky_nt_object *object,
                !atomic_read(&object->pnp_active_callbacks) &&
                !atomic_read(&object->active_dispatches));
     if (object->native_image) {
+        whisky_nt_interrupt_retire_device(NULL, object->native_image);
         whisky_nt_extension_cleanup(object->native_image);
         whisky_nt_silo_cleanup(object->native_image);
         whisky_nt_wnf_cleanup(object->native_image);
@@ -43262,7 +43546,7 @@ static void whisky_destroy_native_file(struct whisky_nt_object *object)
         caller_context = context && context->driver_xstate &&
                          context->driver_xstate->active &&
                          !READ_ONCE(context->nt_irql) &&
-                         !READ_ONCE(context->special_apc_disable);
+                         !whisky_nt_context_apcs_disabled(context, true);
         rcu_read_unlock();
         if (caller_context) {
             whisky_file_dispatch_irp(object, 2, 0x404, 0, 0, 0);
@@ -44116,7 +44400,7 @@ static void whisky_irp_rundown_requestor(struct whisky_task_context *context)
         wait_event_timeout(context->io_rundown_wait,
             whisky_irp_requestor_drained(context) ||
             (atomic_read(&context->io_completion_apcs) &&
-             !READ_ONCE(context->special_apc_disable)), deadline - now);
+             !whisky_nt_context_apcs_disabled(context, true)), deadline - now);
     }
     if (whisky_irp_requestor_drained(context))
         return;
@@ -47294,6 +47578,27 @@ static bool whisky_nt_pnp_root_requirement_match(
     u64 remainder;
     u32 shift = 0;
 
+    if (requirement->type == 2) {
+        const struct whisky_nt_cm_interrupt_resource *interrupt;
+        const struct whisky_nt_io_resource_descriptor *requested = requirement;
+
+        if (window->type != 2 || requested->u.interrupt.minimum_vector >
+                requested->u.interrupt.maximum_vector)
+            return false;
+        interrupt = &window->u.interrupt;
+        if (interrupt->vector < requested->u.interrupt.minimum_vector ||
+            interrupt->vector > requested->u.interrupt.maximum_vector ||
+            ((requested->flags & 4) &&
+             requested->u.interrupt.affinity_policy == 4 &&
+             (requested->u.interrupt.group != interrupt->group ||
+              !(requested->u.interrupt.targeted_processors &
+                interrupt->affinity))) ||
+            ((requirement->flags ^ window->flags) & 3))
+            return false;
+        *assignment = *window;
+        assignment->disposition = requirement->share_disposition;
+        return true;
+    }
     if (requirement->type == 6) {
         if (window->type != 6)
             return false;
@@ -47506,14 +47811,13 @@ static void *whisky_nt_firmware_resource_requirements(void)
     struct irq_data *data;
     struct irq_cfg *routing;
     unsigned int irq;
-    u32 vector;
+    u32 gsi = acpi_gbl_FADT.sci_interrupt;
 
     if (acpi_gsi_to_irq(acpi_gbl_FADT.sci_interrupt, &irq))
         return NULL;
     data = irq_get_irq_data(irq);
     routing = data ? irqd_cfg(data) : NULL;
-    vector = routing ? READ_ONCE(routing->vector) : 0;
-    if (!vector)
+    if (!routing || !READ_ONCE(routing->vector))
         return NULL;
     requirements = whisky_nt_pool_allocate(WHISKY_NT_POOL_PAGED,
         sizeof(*requirements), 0x5244415f);
@@ -47533,32 +47837,24 @@ static void *whisky_nt_firmware_resource_requirements(void)
     requirements->descriptor.share_disposition = 3;
     requirements->descriptor.flags =
         irqd_get_trigger_type(data) & IRQ_TYPE_EDGE_BOTH ? 1 : 0;
-    requirements->descriptor.u.interrupt.minimum_vector = vector;
-    requirements->descriptor.u.interrupt.maximum_vector = vector;
-    pr_emerg("whisky_ntmm: firmware QRR requirements base=%px size=%zu vector=%u\\n",
-             requirements, sizeof(*requirements), vector);
+    requirements->descriptor.u.interrupt.minimum_vector = gsi;
+    requirements->descriptor.u.interrupt.maximum_vector = gsi;
+    pr_info("whisky_ntmm: firmware QRR requests SCI GSI=%u translated-vector=%u\\n",
+            gsi, READ_ONCE(routing->vector));
     return requirements;
 }
 
-#define WHISKY_NT_APIC_VECTOR_FIRST 0x50U
-#define WHISKY_NT_APIC_VECTOR_LAST  0xbfU
-#define WHISKY_NT_APIC_VECTOR_COUNT \
-    (WHISKY_NT_APIC_VECTOR_LAST - WHISKY_NT_APIC_VECTOR_FIRST + 1)
-
-/* The target ACPI vector allocator uses the x64 APIC vector classes 0x50–0xBF.
- * Publish those logical NT vectors in the root resource inventory.  These are
- * NT vector identifiers, not Linux APIC vector numbers. */
 static u32 whisky_nt_firmware_interrupt_resources(
     struct whisky_nt_firmware_interrupt_resources **raw_out,
-    struct whisky_nt_firmware_interrupt_resources **translated_out)
+    struct whisky_nt_firmware_interrupt_resources **translated_out,
+    unsigned int *irq_out)
 {
     struct whisky_nt_firmware_interrupt_resources *raw;
     struct whisky_nt_firmware_interrupt_resources *translated;
     struct irq_data *data;
     struct irq_cfg *routing;
     size_t resource_size = sizeof(*raw) +
-        (WHISKY_NT_APIC_VECTOR_COUNT + 1) *
-            sizeof(struct whisky_nt_cm_resource_descriptor);
+        sizeof(struct whisky_nt_cm_resource_descriptor);
     unsigned int irq, cpu, group, vector;
     const struct cpumask *mask;
     u64 affinity = 0;
@@ -47593,7 +47889,7 @@ static u32 whisky_nt_firmware_interrupt_resources(
     raw->bus_number = U32_MAX;
     raw->version = 1;
     raw->revision = 1;
-    raw->partial_count = WHISKY_NT_APIC_VECTOR_COUNT + 1;
+    raw->partial_count = 1;
     raw->descriptors[0] = (struct whisky_nt_cm_resource_descriptor){
         .type = 2, /* CmResourceTypeInterrupt */
         .disposition = 3, /* CmResourceShareShared */
@@ -47608,25 +47904,190 @@ static u32 whisky_nt_firmware_interrupt_resources(
     translated->descriptors[0].u.interrupt.level = clamp_t(unsigned int, vector >> 4, 3, 12);
     translated->descriptors[0].u.interrupt.group = group;
     translated->descriptors[0].u.interrupt.vector = vector;
-    for (unsigned int index = 0; index < WHISKY_NT_APIC_VECTOR_COUNT; ++index) {
-        u32 available_vector = WHISKY_NT_APIC_VECTOR_FIRST + index;
-        struct whisky_nt_cm_resource_descriptor descriptor = {
-            .type = 2, /* CmResourceTypeInterrupt */
-            .disposition = 3, /* CmResourceShareShared */
-            .u.interrupt = {
-                .level = available_vector >> 4,
-                .group = group,
-                .vector = available_vector,
-                .affinity = affinity,
-            },
-        };
-
-        raw->descriptors[index + 1] = descriptor;
-        translated->descriptors[index + 1] = descriptor;
-    }
     *raw_out = raw;
     *translated_out = translated;
+    *irq_out = irq;
     return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static bool whisky_nt_pnp_has_firmware_interrupt(
+    struct whisky_nt_pnp_device_node *node,
+    const struct whisky_nt_firmware_interrupt_resources *firmware_raw,
+    const struct whisky_nt_firmware_interrupt_resources *firmware_translated,
+    unsigned int irq)
+{
+    const struct whisky_nt_firmware_interrupt_resources *assigned_raw =
+        node->native.resource_list;
+    const struct whisky_nt_firmware_interrupt_resources *assigned_translated =
+        node->native.resource_list_translated;
+    const struct whisky_nt_cm_resource_descriptor *expected_raw =
+        &firmware_raw->descriptors[0];
+    const struct whisky_nt_cm_resource_descriptor *expected_translated =
+        &firmware_translated->descriptors[0];
+    struct irq_data *data = irq_get_irq_data(irq);
+    struct irq_cfg *routing = data ? irqd_cfg(data) : NULL;
+
+    if (!node->resource_assigned || !assigned_raw || !assigned_translated ||
+        assigned_raw->partial_count != assigned_translated->partial_count ||
+        !routing)
+        return false;
+    for (u32 index = 0; index < assigned_raw->partial_count; ++index) {
+        const struct whisky_nt_cm_resource_descriptor *raw =
+            &assigned_raw->descriptors[index];
+        const struct whisky_nt_cm_resource_descriptor *translated =
+            &assigned_translated->descriptors[index];
+
+        if (raw->type != 2 || translated->type != 2 ||
+            raw->u.interrupt.vector != expected_raw->u.interrupt.vector ||
+            translated->u.interrupt.vector !=
+                expected_translated->u.interrupt.vector ||
+            translated->u.interrupt.group !=
+                expected_translated->u.interrupt.group)
+            continue;
+        node->firmware_irq = irq;
+        node->firmware_vector = translated->u.interrupt.vector;
+        node->firmware_irql = translated->u.interrupt.level;
+        node->firmware_group = translated->u.interrupt.group;
+        node->firmware_affinity = translated->u.interrupt.affinity;
+        node->firmware_mode = raw->flags & 1;
+        node->firmware_share_vector = raw->disposition == 3;
+        node->firmware_polarity = irqd_get_trigger_type(data) &
+            (IRQ_TYPE_LEVEL_LOW | IRQ_TYPE_EDGE_FALLING) ? 2 : 1;
+        return true;
+    }
+    return false;
+}
+
+static bool whisky_nt_pnp_firmware_requirements_match(
+    const struct whisky_nt_pnp_device_node *node,
+    const struct whisky_nt_cm_resource_descriptor *resource)
+{
+    const struct whisky_nt_io_resource_requirements *requirements =
+        node->resource_requirements;
+    size_t offset = 32;
+
+    if (!requirements || node->resource_requirements_size < offset)
+        return false;
+    for (u32 alternative = 0; alternative < requirements->alternative_lists;
+         ++alternative) {
+        const u8 *list;
+        const struct whisky_nt_io_resource_descriptor *descriptors;
+        u32 count;
+        bool matched = true;
+
+        if (offset > node->resource_requirements_size ||
+            node->resource_requirements_size - offset < 8)
+            return false;
+        list = (const u8 *)requirements + offset;
+        count = get_unaligned_le32(list + 4);
+        if (count > (node->resource_requirements_size - offset - 8) /
+                    sizeof(*descriptors))
+            return false;
+        descriptors = (const void *)(list + 8);
+        offset += 8 + count * sizeof(*descriptors);
+        for (u32 group = 0; group < count;) {
+            u32 end = group + 1;
+            bool group_matched = false;
+
+            while (end < count && (descriptors[end].option & 8))
+                ++end;
+            if (descriptors[group].type == 0x80 ||
+                descriptors[group].type == 0x81 ||
+                descriptors[group].type == 0) {
+                group = end;
+                continue;
+            }
+            for (u32 choice = group; choice < end; ++choice) {
+                struct whisky_nt_cm_resource_descriptor assignment;
+
+                if (whisky_nt_pnp_root_requirement_match(&descriptors[choice],
+                                                        resource,
+                                                        &assignment)) {
+                    group_matched = true;
+                    break;
+                }
+            }
+            if (!group_matched) {
+                matched = false;
+                break;
+            }
+            group = end;
+        }
+        if (matched)
+            return true;
+    }
+    return false;
+}
+
+static u32 whisky_nt_pnp_assign_firmware_interrupt(
+    struct whisky_nt_pnp_device_node *node,
+    const struct whisky_nt_firmware_interrupt_resources *raw,
+    const struct whisky_nt_firmware_interrupt_resources *translated,
+    unsigned int irq)
+{
+    struct whisky_nt_firmware_interrupt_resources *raw_copy;
+    struct whisky_nt_firmware_interrupt_resources *translated_copy;
+    u32 status = WHISKY_NT_STATUS_NO_SUCH_DEVICE;
+
+    raw_copy = kmemdup(raw, struct_size(raw, descriptors,
+                                        raw->partial_count), GFP_KERNEL);
+    translated_copy = kmemdup(translated, struct_size(translated, descriptors,
+                                            translated->partial_count), GFP_KERNEL);
+    if (!raw_copy || !translated_copy) {
+        kfree(raw_copy);
+        kfree(translated_copy);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (!whisky_nt_pnp_firmware_requirements_match(
+            node, &raw->descriptors[0])) {
+        kfree(raw_copy);
+        kfree(translated_copy);
+        return WHISKY_NT_STATUS_CONFLICTING_ADDRESSES;
+    }
+    mutex_lock(&whisky_nt_pnp_lock);
+    if (node->removed || !node->present || node->removal_pending) {
+        goto unlock_pnp;
+    }
+    if (node->native.resource_list || node->native.resource_list_translated) {
+        status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+        goto unlock_pnp;
+    }
+    node->native.resource_list = raw_copy;
+    node->native.resource_list_translated = translated_copy;
+    node->resource_assigned = true;
+    if (whisky_nt_pnp_has_firmware_interrupt(node, raw, translated, irq)) {
+        smp_store_release(&node->firmware_irq_assigned, true);
+        status = WHISKY_NT_STATUS_SUCCESS;
+        raw_copy = NULL;
+        translated_copy = NULL;
+    } else {
+        node->native.resource_list = NULL;
+        node->native.resource_list_translated = NULL;
+        node->resource_assigned = false;
+    }
+unlock_pnp:
+    mutex_unlock(&whisky_nt_pnp_lock);
+    kfree(raw_copy);
+    kfree(translated_copy);
+    return status;
+}
+
+static void whisky_nt_pnp_release_firmware_resources(
+    struct whisky_nt_pnp_device_node *node)
+{
+    struct whisky_nt_firmware_interrupt_resources *raw;
+    struct whisky_nt_firmware_interrupt_resources *translated;
+
+    whisky_nt_interrupt_retire_device(node, NULL);
+    mutex_lock(&whisky_nt_pnp_lock);
+    raw = node->native.resource_list;
+    translated = node->native.resource_list_translated;
+    node->native.resource_list = NULL;
+    node->native.resource_list_translated = NULL;
+    node->resource_assigned = false;
+    mutex_unlock(&whisky_nt_pnp_lock);
+    kfree(raw);
+    kfree(translated);
 }
 
 static u32 whisky_nt_firmware_acpi_query_id(
@@ -47907,6 +48368,7 @@ static u32 whisky_nt_pnp_create_firmware_pdo(
     node->bus_number = U32_MAX;
     node->is_pdo = true;
     node->firmware_root = true;
+    node->present = true;
     extension = pdo->device_object_extension;
     mutex_lock(&whisky_nt_pnp_lock);
     WRITE_ONCE(pdo->flags, (pdo->flags | 0x1000) & ~WHISKY_NT_DO_DEVICE_INITIALIZING);
@@ -48679,15 +49141,18 @@ static u32 whisky_nt_pnp_bind_firmware(struct whisky_task_context *context,
     if (range_count) {
         struct whisky_nt_firmware_interrupt_resources *raw = NULL;
         struct whisky_nt_firmware_interrupt_resources *translated = NULL;
+        struct whisky_nt_pnp_device_node *node = NULL;
         struct whisky_nt_device_object_layout *top;
         void *packet;
         u8 *stack;
+        unsigned int irq;
+        bool resources_published = false;
 
         *start_status = whisky_nt_hal_publish_acpi_bios(ranges, range_count);
         if (*start_status)
             goto free_interrupt_resources;
         *start_status = whisky_nt_firmware_interrupt_resources(
-            &raw, &translated);
+            &raw, &translated, &irq);
         if (*start_status)
             goto free_interrupt_resources;
         top = whisky_nt_IoGetAttachedDeviceReference(pdo);
@@ -48695,32 +49160,23 @@ static u32 whisky_nt_pnp_bind_firmware(struct whisky_task_context *context,
             *start_status = WHISKY_NT_STATUS_NO_SUCH_DEVICE;
             goto free_interrupt_resources;
         }
-        {
-            struct whisky_nt_pnp_device_node *node =
-                whisky_nt_pnp_node_from_device(pdo);
-
-            *start_status = node ? whisky_nt_pnp_query_target_relation(top) :
-                                   WHISKY_NT_STATUS_NO_SUCH_DEVICE;
-            if ((s32)*start_status >= 0)
-                *start_status = whisky_nt_pnp_query_resource_requirements(
-                    top, node);
-            if ((s32)*start_status >= 0 && node)
-                *start_status = whisky_nt_pnp_filter_resource_requirements(
-                    top, node);
-            whisky_nt_pnp_node_put(node);
-            if ((s32)*start_status < 0)
-                goto put_top;
-        }
-        {
-            struct whisky_nt_pnp_device_node *node = whisky_nt_pnp_node_from_device(pdo);
-
-            if (node) {
-                mutex_lock(&whisky_nt_pnp_lock);
-                whisky_nt_pnp_prepare_power(node);
-                mutex_unlock(&whisky_nt_pnp_lock);
-                whisky_nt_pnp_node_put(node);
-            }
-        }
+        node = whisky_nt_pnp_node_from_device(pdo);
+        *start_status = node ? whisky_nt_pnp_query_target_relation(top) :
+                               WHISKY_NT_STATUS_NO_SUCH_DEVICE;
+        if ((s32)*start_status >= 0)
+            *start_status = whisky_nt_pnp_query_resource_requirements(top, node);
+        if ((s32)*start_status >= 0)
+            *start_status = whisky_nt_pnp_filter_resource_requirements(top, node);
+        if ((s32)*start_status >= 0)
+            *start_status = whisky_nt_pnp_assign_firmware_interrupt(
+                node, raw, translated, irq);
+        if ((s32)*start_status >= 0)
+            resources_published = true;
+        if ((s32)*start_status < 0)
+            goto put_top;
+        mutex_lock(&whisky_nt_pnp_lock);
+        whisky_nt_pnp_prepare_power(node);
+        mutex_unlock(&whisky_nt_pnp_lock);
         packet = whisky_nt_IoAllocateIrp(top->stack_size, 0);
         if (!packet) {
             *start_status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
@@ -48739,23 +49195,23 @@ static u32 whisky_nt_pnp_bind_firmware(struct whisky_task_context *context,
         }
         whisky_nt_IoFreeIrp(packet);
         if ((s32)*start_status >= 0) {
-            struct whisky_nt_pnp_device_node *node = whisky_nt_pnp_node_from_device(pdo);
-
-            if (node) {
-                mutex_lock(&whisky_nt_pnp_lock);
+            mutex_lock(&whisky_nt_pnp_lock);
+            if (!node->removed) {
                 node->started = true;
                 whisky_nt_pnp_native_set_state(node, 0x308);
-                mutex_unlock(&whisky_nt_pnp_lock);
-                whisky_nt_pnp_node_put(node);
-                pr_info("whisky_ntmm: PnP scheduling BusRelations after StartDevice pdo=%px\n",
-                        pdo);
-                whisky_nt_IoInvalidateDeviceRelations(pdo, 0);
             }
+            mutex_unlock(&whisky_nt_pnp_lock);
+            pr_info("whisky_ntmm: PnP scheduling BusRelations after StartDevice pdo=%px\n",
+                    pdo);
+            whisky_nt_IoInvalidateDeviceRelations(pdo, 0);
         }
 put_top:
+        if (resources_published && (s32)*start_status < 0)
+            whisky_nt_pnp_release_firmware_resources(node);
         if (top)
             whisky_nt_ObfDereferenceObject(top);
 free_interrupt_resources:
+        whisky_nt_pnp_node_put(node);
         kfree(translated);
         kfree(raw);
     }
@@ -48957,6 +49413,87 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeLowerIrql(u8 new_irql)
         preempt_enable();
     if (previous && !new_irql)
         whisky_nt_maybe_deliver_apcs();
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeAcquireInterruptSpinLock(
+    struct whisky_nt_kinterrupt_layout *interrupt)
+{
+    struct whisky_task_context *context;
+    unsigned long flags;
+    u8 old_irql;
+
+    if (!interrupt->synchronize_irql)
+        whisky_nt_KeBugCheckEx(0x13b, 1, (unsigned long)interrupt, 0, 0);
+    local_irq_save(flags);
+    rcu_read_lock();
+    context = whisky_find_task_context_rcu(current);
+    if (!context || context->interrupt_lock_depth == U32_MAX) {
+        rcu_read_unlock();
+        whisky_nt_bugcheck(0xA, (unsigned long)interrupt);
+    }
+    if (!context->interrupt_lock_depth)
+        context->interrupt_lock_irq_flags = flags;
+    ++context->interrupt_lock_depth;
+    rcu_read_unlock();
+    old_irql = whisky_nt_KfRaiseIrql(interrupt->synchronize_irql);
+    while (test_and_set_bit_lock(0, (unsigned long *)interrupt->actual_lock))
+        cpu_relax();
+    return old_irql;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeReleaseInterruptSpinLock(
+    struct whisky_nt_kinterrupt_layout *interrupt, u8 old_irql)
+{
+    struct whisky_task_context *context;
+    unsigned long flags;
+    bool restore_flags;
+
+    if (!interrupt->synchronize_irql)
+        whisky_nt_KeBugCheckEx(0x13b, 1, (unsigned long)interrupt, 0, 0);
+    rcu_read_lock();
+    context = whisky_find_task_context_rcu(current);
+    if (!context || !context->interrupt_lock_depth) {
+        rcu_read_unlock();
+        whisky_nt_bugcheck(0xA, (unsigned long)interrupt);
+    }
+    flags = context->interrupt_lock_irq_flags;
+    restore_flags = !--context->interrupt_lock_depth;
+    clear_bit_unlock(0, (unsigned long *)interrupt->actual_lock);
+    rcu_read_unlock();
+    if (restore_flags)
+        local_irq_restore(flags);
+    whisky_nt_KeLowerIrql(old_irql);
+}
+
+extern u8 whisky_call_nt_synchronize(void *target, void *context);
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeSynchronizeExecution(
+    struct whisky_nt_kinterrupt_layout *interrupt, void *routine, void *argument)
+{
+    struct whisky_nt_image *image = NULL;
+    void *target;
+    u8 result, old_irql;
+
+    whisky_nt_xstate_suspend();
+    if (!routine || !whisky_image_claim_callback(routine, &image)) {
+        whisky_nt_xstate_resume();
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
+    }
+    target = whisky_nt_prepare_callback_target(routine);
+    whisky_nt_xstate_resume();
+    if (interrupt->synchronize_irql) {
+        old_irql = whisky_nt_KeAcquireInterruptSpinLock(interrupt);
+        result = whisky_call_nt_synchronize(target, argument);
+        whisky_nt_KeReleaseInterruptSpinLock(interrupt, old_irql);
+    } else {
+        whisky_nt_KeEnterCriticalRegion();
+        whisky_nt_KeWaitForSingleObject(interrupt->passive_event, 0, 0, 0, NULL);
+        result = whisky_call_nt_synchronize(target, argument);
+        whisky_nt_KeSetEvent(interrupt->passive_event, 0, 0);
+        whisky_nt_KeLeaveCriticalRegion();
+    }
+    whisky_image_release_callback(image);
+    return result;
 }
 
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeRaiseIrqlToDpcLevel(void)
@@ -50186,7 +50723,7 @@ static void whisky_nt_complete_request(void *irp, u8 priority_boost,
         defer = publish_result &&
                 (requestor->task != current ||
                  READ_ONCE(requestor->nt_irql) ||
-                 READ_ONCE(requestor->special_apc_disable));
+                 whisky_nt_context_apcs_disabled(requestor, true));
         if (defer && whisky_irp_queue_completion_locked(meta, requestor, priority_boost)) {
             spin_unlock_irqrestore(&whisky_nt_irp_lock, meta_flags);
             return;
@@ -54606,7 +55143,7 @@ static bool whisky_nt_deliver_apc(struct whisky_task_context *context, u8 mode)
 
     if (!context || mode != 0 || context->task != current ||
         READ_ONCE(context->nt_irql) ||
-        READ_ONCE(context->special_apc_disable))
+        whisky_nt_context_apcs_disabled(context, true))
         return false;
     spin_lock_irqsave(&context->apc_lock, flags);
     list_for_each_entry(entry, &context->apc_entries, node) {
@@ -54615,7 +55152,7 @@ static bool whisky_nt_deliver_apc(struct whisky_task_context *context, u8 mode)
         if (READ_ONCE(candidate[0x51]) != mode)
             continue;
         if (READ_ONCE(*(void **)(candidate + 0x30)) &&
-            (READ_ONCE(context->kernel_apc_disable) ||
+            (whisky_nt_context_apcs_disabled(context, false) ||
              context->normal_apc_in_progress))
             continue;
         apc = candidate;
@@ -55198,8 +55735,7 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeAreApcsDisabled(void)
 
     if (!context)
         whisky_nt_bugcheck(0xA, (unsigned long)current);
-    disabled = READ_ONCE(context->kernel_apc_disable) != 0 ||
-               READ_ONCE(context->special_apc_disable) != 0;
+    disabled = whisky_nt_context_apcs_disabled(context, false);
     whisky_context_put(context);
     return disabled;
 }
@@ -55212,7 +55748,7 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeAreAllApcsDisabled(void)
 
     if (!context)
         whisky_nt_bugcheck(0xA, (unsigned long)current);
-    disabled = READ_ONCE(context->special_apc_disable) != 0 ||
+    disabled = whisky_nt_context_apcs_disabled(context, true) ||
                READ_ONCE(context->nt_irql) != 0 || irqs_disabled();
     whisky_context_put(context);
     return disabled;
@@ -57243,8 +57779,6 @@ static struct whisky_task_context *whisky_alloc_task_context(void)
     INIT_LIST_HEAD(&context->pending_irps);
     init_waitqueue_head(&context->io_rundown_wait);
     context->apc_state_index = 0;
-    context->kernel_apc_disable = 0;
-    context->special_apc_disable = 0;
     context->apc_rundown = false;
     atomic_set(&context->in_flight, 0);
     refcount_set(&context->refs, 1);
@@ -59795,14 +60329,190 @@ struct whisky_nt_ipi_cpu {
     struct whisky_task_context *context;
     struct whisky_nt_object *idle_thread;
     struct whisky_nt_xstate_frame frame;
+    struct whisky_task_context *interrupt_context;
+    struct whisky_nt_object *interrupt_idle_thread;
+    struct whisky_nt_xstate_frame interrupt_frame;
     void *allocation;
     void *host_area;
+    void *interrupt_host_area;
+    void *interrupt_stack;
+    u32 interrupt_stack_order;
     u64 result;
 };
+
+#define WHISKY_NT_INTERRUPT_STACK_SIZE 0x8000U
 
 static DEFINE_PER_CPU(struct whisky_nt_ipi_cpu *, whisky_nt_ipi_cpu);
 static DEFINE_RAW_SPINLOCK(whisky_nt_ipi_lock);
 static struct whisky_nt_ipi_operation whisky_nt_ipi_operation;
+
+static int whisky_nt_ipi_idle_context_initialize(
+    struct whisky_task_context **context_out,
+    struct whisky_nt_object **thread_out)
+{
+    struct whisky_task_context *context;
+    struct whisky_nt_system_thread *thread;
+    struct whisky_nt_object *object;
+
+    context = whisky_alloc_task_context();
+    if (!context)
+        return -ENOMEM;
+    context->process = whisky_process_get_for_task(&init_task);
+    if (!context->process)
+        goto fail_context;
+    thread = kzalloc(sizeof(*thread), GFP_KERNEL);
+    if (!thread)
+        goto fail_context;
+    INIT_LIST_HEAD(&thread->exit_node);
+    if (whisky_initialize_target_thread(thread, &init_task)) {
+        kfree(thread);
+        goto fail_context;
+    }
+    object = whisky_alloc_native_object(WHISKY_NT_OBJECT_THREAD,
+                                         thread, sizeof(*thread), NULL);
+    if (!object) {
+        whisky_process_put(thread->owning_process);
+        kfree(thread);
+        goto fail_context;
+    }
+    thread->object = object;
+    object->native_destroy = whisky_nt_system_thread_destroy;
+    whisky_nt_process_link_thread(thread->owning_process, thread);
+    context->thread_object = object;
+    if (whisky_nt_prepare_kpcr(context))
+        goto fail_context;
+    *context_out = context;
+    *thread_out = object;
+    return 0;
+
+fail_context:
+    whisky_context_put(context);
+    return -ENOMEM;
+}
+
+extern u8 whisky_call_nt_interrupt(void *target, void *interrupt, void *context);
+
+struct whisky_nt_interrupt_invocation {
+    struct whisky_nt_interrupt_connection *connection;
+    u8 handled;
+};
+
+static noinline void whisky_nt_interrupt_on_stack(
+    struct whisky_nt_interrupt_invocation *invocation)
+{
+    struct whisky_nt_interrupt_connection *connection = invocation->connection;
+    struct whisky_nt_kinterrupt_layout *interrupt = &connection->interrupt;
+    struct whisky_nt_ipi_cpu *cpu = this_cpu_read(whisky_nt_ipi_cpu);
+    struct whisky_task_context *context = cpu->interrupt_context;
+    struct whisky_nt_xstate_frame *frame = &cpu->interrupt_frame;
+    struct whisky_task_context *previous_interrupt =
+        this_cpu_read(whisky_nt_interrupt_context);
+    struct whisky_task_context *interrupted;
+    struct whisky_nt_process *idle_process = context->process;
+    unsigned long original_fs, host_fs;
+    bool held_fpu;
+
+    lockdep_assert_irqs_disabled();
+    if (WARN_ON_ONCE(READ_ONCE(frame->active)))
+        whisky_nt_bugcheck(0x139, (unsigned long)frame);
+    rdmsrq(MSR_FS_BASE, original_fs);
+    frame->host_cr8 = whisky_nt_read_cr8();
+    frame->previous_context = this_cpu_read(whisky_nt_active_context);
+    rcu_read_lock();
+    interrupted = whisky_find_task_context_rcu(current);
+    if (interrupted && interrupted->thread_object) {
+        context->thread_object = interrupted->thread_object;
+        context->process = interrupted->process;
+    }
+    rcu_read_unlock();
+    host_fs = original_fs;
+    if (interrupted && interrupted->kpcr &&
+        original_fs == (unsigned long)interrupted->kpcr)
+        host_fs = READ_ONCE(interrupted->kpcr->saved_fs_base);
+    if (host_fs != original_fs)
+        wrmsrq(MSR_FS_BASE, host_fs);
+
+    whisky_xstate_save_mask(cpu->interrupt_host_area, frame->mask);
+    held_fpu = irq_fpu_usable();
+    if (held_fpu)
+        kernel_fpu_begin_mask(KFPU_MXCSR);
+    if (frame->previous_context && frame->previous_context->driver_xstate &&
+        !frame->previous_context->driver_xstate->suspended)
+        whisky_nt_prcb_save_cpu_state(frame->previous_context);
+    context->task = current;
+    context->nt_irql = interrupt->synchronize_irql;
+    context->driver_xstate = frame;
+    context->kpcr->kpcr.prcb.current_thread = context->thread_object->native_body;
+    frame->image = connection->callback_image;
+    frame->suspend_depth = 0;
+    frame->suspended = false;
+    frame->active = true;
+    frame->interrupt_frame = true;
+    frame->fpu_hold_active = held_fpu;
+    frame->cr8_saved = true;
+    this_cpu_write(whisky_nt_interrupt_context, context);
+    this_cpu_write(whisky_nt_active_context, context);
+    whisky_nt_prcb_load_cpu_state(context);
+    whisky_xstate_restore_mask(frame->area, frame->mask);
+    whisky_nt_write_cr8(interrupt->synchronize_irql);
+
+    while (test_and_set_bit_lock(0, (unsigned long *)interrupt->actual_lock))
+        cpu_relax();
+    if (READ_ONCE(interrupt->connected)) {
+        ++interrupt->active_count;
+        ++interrupt->dispatch_count;
+        invocation->handled = whisky_call_nt_interrupt(
+            connection->service_target, interrupt, interrupt->service_context);
+        interrupt->service_count += !!invocation->handled;
+        --interrupt->active_count;
+    }
+    clear_bit_unlock(0, (unsigned long *)interrupt->actual_lock);
+    if (READ_ONCE(context->nt_irql) != interrupt->synchronize_irql ||
+        frame->suspended || frame->suspend_depth)
+        whisky_nt_bugcheck(0xA, (unsigned long)interrupt);
+
+    whisky_nt_prcb_save_cpu_state(context);
+    whisky_nt_write_cr8(frame->host_cr8);
+    this_cpu_write(whisky_nt_interrupt_context, previous_interrupt);
+    this_cpu_write(whisky_nt_active_context, frame->previous_context);
+    if (frame->previous_context && frame->previous_context->driver_xstate &&
+        !frame->previous_context->driver_xstate->suspended)
+        whisky_nt_prcb_load_cpu_state(frame->previous_context);
+    context->thread_object = cpu->interrupt_idle_thread;
+    context->process = idle_process;
+    context->driver_xstate = NULL;
+    context->task = NULL;
+    frame->active = false;
+    frame->image = NULL;
+    wrmsrq(MSR_FS_BASE, original_fs);
+    whisky_xstate_restore_mask(cpu->interrupt_host_area, frame->mask);
+    if (held_fpu)
+        kernel_fpu_end();
+}
+
+static u8 whisky_nt_interrupt_invoke(
+    struct whisky_nt_interrupt_connection *connection)
+{
+    struct whisky_nt_interrupt_invocation invocation = {
+        .connection = connection,
+    };
+    struct whisky_nt_ipi_cpu *cpu;
+    unsigned long flags, stack_top;
+
+    local_irq_save(flags);
+    cpu = this_cpu_read(whisky_nt_ipi_cpu);
+    if (WARN_ON_ONCE(!cpu || !cpu->interrupt_stack)) {
+        local_irq_restore(flags);
+        return 0;
+    }
+    stack_top = this_cpu_read(whisky_nt_interrupt_stack_high) - sizeof(u64);
+    /* A stack-local argument must be materialized before RSP changes.
+     * A generic register constraint lets GCC select RSP itself here. */
+    call_on_stack((void *)stack_top, whisky_nt_interrupt_on_stack,
+                  ASM_CALL_ARG1, , [arg1] "b" (&invocation));
+    local_irq_restore(flags);
+    return invocation.handled;
+}
 
 static void whisky_nt_ipi_invoke(void *opaque)
 {
@@ -59810,6 +60520,8 @@ static void whisky_nt_ipi_invoke(void *opaque)
     struct whisky_nt_ipi_cpu *cpu = this_cpu_read(whisky_nt_ipi_cpu);
     struct whisky_task_context *context = cpu->context;
     struct whisky_nt_xstate_frame *frame = &cpu->frame;
+    struct whisky_task_context *previous_interrupt =
+        this_cpu_read(whisky_nt_interrupt_context);
     struct whisky_task_context *interrupted;
     struct whisky_nt_object *idle_thread = cpu->idle_thread;
     struct whisky_nt_process *idle_process = context->process;
@@ -59862,7 +60574,7 @@ static void whisky_nt_ipi_invoke(void *opaque)
                                                       (void *)operation->argument);
     whisky_nt_prcb_save_cpu_state(context);
     whisky_nt_write_cr8(frame->host_cr8);
-    this_cpu_write(whisky_nt_interrupt_context, NULL);
+    this_cpu_write(whisky_nt_interrupt_context, previous_interrupt);
     this_cpu_write(whisky_nt_active_context, frame->previous_context);
     if (frame->previous_context && frame->previous_context->driver_xstate &&
         !frame->previous_context->driver_xstate->suspended)
@@ -59966,6 +60678,13 @@ static void whisky_nt_ipi_cleanup(void)
         per_cpu(whisky_nt_ipi_cpu, cpu) = NULL;
         if (state->context)
             whisky_context_put(state->context);
+        if (state->interrupt_context)
+            whisky_context_put(state->interrupt_context);
+        per_cpu(whisky_nt_interrupt_stack_low, cpu) = 0;
+        per_cpu(whisky_nt_interrupt_stack_high, cpu) = 0;
+        if (state->interrupt_stack)
+            free_pages((unsigned long)state->interrupt_stack,
+                       state->interrupt_stack_order);
         kfree(state->allocation);
         kfree(state);
     }
@@ -59998,13 +60717,18 @@ static int whisky_nt_ipi_initialize(void)
         if (!state->context)
             goto fail;
         state->context->process = whisky_process_get_for_task(&init_task);
-        state->allocation = kzalloc(2 * size + 63, GFP_KERNEL);
+        state->allocation = kzalloc(4 * size + 63, GFP_KERNEL);
         if (!state->context->process || !state->allocation)
             goto fail;
         state->host_area = PTR_ALIGN(state->allocation, 64);
         state->frame.area = (u8 *)state->host_area + size;
         state->frame.mask = mask;
         state->frame.size = size;
+        state->interrupt_host_area = (u8 *)state->host_area + 2 * size;
+        state->interrupt_frame.area =
+            (u8 *)state->host_area + 3 * size;
+        state->interrupt_frame.mask = mask;
+        state->interrupt_frame.size = size;
         thread = kzalloc(sizeof(*thread), GFP_KERNEL);
         if (!thread)
             goto fail;
@@ -60027,6 +60751,20 @@ static int whisky_nt_ipi_initialize(void)
         state->idle_thread = object;
         if (whisky_nt_prepare_kpcr(state->context))
             goto fail;
+        if (whisky_nt_ipi_idle_context_initialize(
+                &state->interrupt_context, &state->interrupt_idle_thread))
+            goto fail;
+        state->interrupt_stack_order =
+            get_order(WHISKY_NT_INTERRUPT_STACK_SIZE);
+        state->interrupt_stack = (void *)__get_free_pages(
+            GFP_KERNEL | __GFP_ZERO, state->interrupt_stack_order);
+        if (!state->interrupt_stack)
+            goto fail;
+        per_cpu(whisky_nt_interrupt_stack_low, cpu) =
+            (unsigned long)state->interrupt_stack;
+        per_cpu(whisky_nt_interrupt_stack_high, cpu) =
+            (unsigned long)state->interrupt_stack +
+            (PAGE_SIZE << state->interrupt_stack_order);
         INIT_CSD(&state->csd, whisky_nt_ipi_remote, &whisky_nt_ipi_operation);
     }
     return 0;

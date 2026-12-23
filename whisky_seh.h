@@ -220,4 +220,8 @@ void whisky_seh_log_unwind_raise(
 u64 whisky_seh_call_consolidation(void *target,
                                   struct whisky_seh_exception_record *record);
 
+bool whisky_nt_get_stack_limits(unsigned long stack_pointer,
+                                 unsigned long *low_limit,
+                                 unsigned long *high_limit);
+
 #endif

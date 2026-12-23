@@ -1,0 +1,21 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeAcquireInterruptSpinLock
+    KeReleaseInterruptSpinLock
+    KeSynchronizeExecution
+    KeGetCurrentIrql
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    KeGetCurrentThread
+    KeEnterCriticalRegion
+    KeLeaveCriticalRegion
+    KeEnterGuardedRegion
+    KeLeaveGuardedRegion
+    KeAreApcsDisabled
+    KeAreAllApcsDisabled
+    ZwWaitForSingleObject
+    ZwClose
+    memset
