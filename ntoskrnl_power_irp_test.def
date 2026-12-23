@@ -1,0 +1,27 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoReportDetectedDevice
+    IoCreateDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IoDeleteDevice
+    PoRequestPowerIrp
+    IofCompleteRequest
+    IoCancelIrp
+    IoAcquireCancelSpinLock
+    IoReleaseCancelSpinLock
+    KeRaiseIrqlToDpcLevel
+    KeGetCurrentIrql
+    KeLowerIrql
+    KeInitializeEvent
+    KeWaitForSingleObject
+    KeSetEvent
+    KeGetCurrentThread
+    memset
+    PoGetSystemWake
+    PoSetSystemWake
+    PsCreateSystemThread
+    ZwWaitForSingleObject
+    ZwClose
+    PoFxRegisterDevice
+    PoFxUnregisterDevice

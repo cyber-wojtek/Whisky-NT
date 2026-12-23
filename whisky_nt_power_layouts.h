@@ -214,6 +214,51 @@ struct whisky_nt_pop_fx_device {
     struct whisky_nt_kernel_unicode_string friendly_name;
 };
 
+/* _POP_IRP_DATA, corroborated by the 19041.2965 allocation, dispatch,
+ * completion and wake access paths. PowerState is a 32-bit union. */
+struct whisky_nt_pop_irp_data {
+    struct whisky_nt_list_entry_layout link;
+    void *irp;
+    struct whisky_nt_device_object_layout *pdo;
+    struct whisky_nt_device_object_layout *target_device;
+    struct whisky_nt_device_object_layout *current_device;
+    u64 watchdog_start;
+    struct whisky_nt_ktimer_layout watchdog_timer;
+    struct whisky_nt_power_kdpc_layout watchdog_dpc;
+    u8 minor_function;
+    u32 power_state_type;
+    u32 power_state;
+    u8 watchdog_enabled;
+    struct whisky_nt_pop_fx_device *fx_device;
+    u8 system_transition;
+    u8 notify_pep;
+    s32 irp_sequence_id;
+    union {
+        struct {
+            void *caller_completion;
+            void *caller_context;
+            struct whisky_nt_device_object_layout *caller_device;
+            u8 system_wake;
+        } device;
+        struct {
+            struct whisky_nt_po_device_notify_layout *notify_device;
+            u8 fx_device_activated;
+        } system;
+    };
+    u32 dstate_reason;
+};
+
+static_assert(sizeof(struct whisky_nt_pop_irp_data) == 0x100);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, watchdog_timer) == 0x38);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, watchdog_dpc) == 0x78);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, minor_function) == 0xb8);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, power_state_type) == 0xbc);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, power_state) == 0xc0);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, fx_device) == 0xc8);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, device) == 0xd8);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, device.system_wake) == 0xf0);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, dstate_reason) == 0xf8);
+
 struct whisky_nt_pop_fx_provider { u32 index; u8 activating; };
 struct whisky_nt_pop_fx_dependent { u32 index; u32 provider_index; };
 struct whisky_nt_pop_fx_component {

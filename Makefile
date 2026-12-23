@@ -326,6 +326,12 @@ breakpoint-semantic-test:
 	llvm-lib /def:ntoskrnl_breakpoint_test.def /machine:x64 /out:ntoskrnl_breakpoint_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 breakpoint_semantic_test.obj ntoskrnl_breakpoint_test.lib /out:breakpoint_semantic_test.sys
 
+.PHONY: power-irp-semantic-test
+power-irp-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c power_irp_semantic_test.c -o power_irp_semantic_test.obj
+	llvm-lib /def:ntoskrnl_power_irp_test.def /machine:x64 /out:ntoskrnl_power_irp_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 power_irp_semantic_test.obj ntoskrnl_power_irp_test.lib /out:power_irp_semantic_test.sys
+
 .PHONY: secure-printf-semantic-test
 secure-printf-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c secure_printf_semantic_test.c -o secure_printf_semantic_test.obj

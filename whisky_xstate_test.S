@@ -373,6 +373,23 @@ SYM_FUNC_START(whisky_call_nt_power_setting_callback)
 SYM_FUNC_END(whisky_call_nt_power_setting_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_power_setting_callback
 
+/* (DeviceObject, MinorFunction, PowerState, Context, IoStatus). */
+SYM_FUNC_START(whisky_call_nt_power_completion)
+	movq %rdi, %r11
+	movq %r9, %r10
+	movq %r8, %r9
+	movl %ecx, %r8d
+	movzbl %dl, %edx
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x30
+	subq $0x30, %rsp
+	movq %r10, 0x20(%rsp)
+	call *%r11
+	addq $0x30, %rsp
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_power_completion)
+STACK_FRAME_NON_STANDARD whisky_call_nt_power_completion
+
 /* Invoke the four-argument IO_PRIORITY_CALLBACK routine. */
 SYM_FUNC_START(whisky_call_nt_priority_callback)
 	movq %rdi, %r11

@@ -181,9 +181,11 @@ The table describes the design scope. See [Current development status](#current-
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 22 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 10 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 19 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 10 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
+
+Power requests retain a reserved IRP stack slot through requester completion. The Executive serializes set and query requests per device, defers pageable dispatch at DISPATCH_LEVEL, and shares the normal IRP cancellation path. PoFx registrations own a reusable packet with two queued set-power requests. Both execution modes cover concurrent requests, wait-wake flags, cancellation, device removal, allocation failure, and Registry-backed watchdog timing. Platform suspend and resume integration and watchdog crash-dump delivery remain open.
 
 Earlier builds reached ACPI and PCI DriverEntry, PCI-root AddDevice and StartDevice, resource filtering and assigned-function enumeration. A relinquished guest display completed PCI's genuine synchronized configuration probe and received a native PDO with target-derived instance Registry state. Linux-owned PCI functions appear through separate native bridge PDOs with actual identity, topology and read-only physical configuration access. Explicit ownership gates physical writes. Focused handoff testing verifies bridge removal and Linux driver reattachment.
 
