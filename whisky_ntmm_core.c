@@ -2120,6 +2120,8 @@ extern long whisky_copy_to_kernel_nofault_raw(void *destination,
                                               const void *source,
                                               size_t length);
 extern void whisky_nt_chkstk(void);
+extern void WHISKY_NT_MS_ABI whisky_nt_dbg_breakpoint(void);
+extern const u8 whisky_nt_dbg_breakpoint_resume[];
 const u32 whisky_nt_task_stack_offset = offsetof(struct task_struct, stack);
 __noreturn void whisky_nt_stack_probe_failure(unsigned long caller_rsp,
                                               unsigned long size);
@@ -2774,10 +2776,15 @@ struct whisky_nt_type_info {
     u8 flags2;
     u32 object_type_code;
     u32 invalid_attributes;
-    u32 generic_read;
-    u32 generic_write;
-    u32 generic_execute;
-    u32 generic_all;
+    union {
+        struct {
+            u32 generic_read;
+            u32 generic_write;
+            u32 generic_execute;
+            u32 generic_all;
+        };
+        u32 generic_mapping[4];
+    };
     u32 valid_access;
     u32 retain_access;
     u32 pool_type;
@@ -3012,6 +3019,7 @@ static struct whisky_nt_type_descriptor *whisky_ps_job_type =
 static struct whisky_nt_type_descriptor *whisky_ps_process_type =
     &whisky_type_process;
 static_assert(offsetof(struct whisky_nt_type_info, generic_read) == 0x0c);
+static_assert(offsetof(struct whisky_nt_type_info, generic_mapping) == 0x0c);
 static_assert(offsetof(struct whisky_nt_type_info, valid_access) == 0x1c);
 static_assert(offsetof(struct whisky_nt_type_info, open_procedure) == 0x38);
 static_assert(sizeof(struct whisky_nt_type_info) == 0x78);
@@ -3838,10 +3846,31 @@ struct whisky_nt_vpb {
     u16 volume_label[32];
 };
 
-struct whisky_nt_file_extension_layout {
-    u8 reserved[0x10];
-    struct whisky_nt_device_object_layout **target_device;
+struct whisky_nt_file_open_extension_layout {
+    struct whisky_nt_device_object_layout *target_device;
+    void *initiator_process;
+    struct whisky_nt_single_list_entry_layout *auxiliary_list;
+    void *auxiliary_context;
 };
+
+struct whisky_nt_file_extension_layout {
+    u32 flags;
+    u32 padding;
+    union {
+        void *extensions[9];
+        struct {
+            void *slot0;
+            struct whisky_nt_file_open_extension_layout *open;
+        };
+    };
+    u32 io_priority_hint;
+    u32 trailing_padding;
+};
+
+static_assert(offsetof(struct whisky_nt_file_extension_layout, open) == 0x10);
+static_assert(offsetof(struct whisky_nt_file_extension_layout, io_priority_hint) == 0x50);
+static_assert(sizeof(struct whisky_nt_file_extension_layout) == 0x58);
+static_assert(sizeof(struct whisky_nt_file_open_extension_layout) == 0x20);
 
 struct whisky_nt_file_object_layout {
     u16 type;
@@ -15434,6 +15463,10 @@ static void WHISKY_NT_MS_ABI whisky_nt_IoDetachDevice(void *target);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetAttachedDevice(void *device);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetRelatedDeviceObject(
     struct whisky_nt_file_object_layout *file);
+static u8 WHISKY_NT_MS_ABI whisky_nt_IoIsFileOriginRemote(
+    const struct whisky_nt_file_object_layout *file);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetFileOrigin(
+    struct whisky_nt_file_object_layout *file, u8 remote);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceObjectPointer(
     struct whisky_nt_kernel_unicode_string *name, u32 desired_access,
     struct whisky_nt_file_object_layout **file_out,
@@ -16626,12 +16659,12 @@ struct whisky_nt_file_share_fields {
     u8 shared_write;
     u8 shared_delete;
     u8 reserved[0xd0 - 0x50];
-    const u32 *extension_flags;
+    const struct whisky_nt_file_extension_layout *extension;
 };
 
 static_assert(sizeof(struct whisky_nt_share_access) == 0x1c);
 static_assert(sizeof(struct whisky_nt_link_share_access) == 0xc);
-static_assert(offsetof(struct whisky_nt_file_share_fields, extension_flags) == 0xd0);
+static_assert(offsetof(struct whisky_nt_file_share_fields, extension) == 0xd0);
 
 #define WHISKY_NT_SHARE_UPDATE 0x01U
 #define WHISKY_NT_SHARE_PRESERVE_FILE_FIELDS 0x02U
@@ -16646,7 +16679,10 @@ static_assert(offsetof(struct whisky_nt_file_share_fields, extension_flags) == 0
 static bool whisky_nt_file_ignores_sharing(
     const struct whisky_nt_file_share_fields *file)
 {
-    return file && file->extension_flags && (*file->extension_flags & 1);
+    const struct whisky_nt_file_extension_layout *extension =
+        file ? READ_ONCE(file->extension) : NULL;
+
+    return extension && (READ_ONCE(extension->flags) & 1);
 }
 
 /* The file system serializes access to its share record. */
@@ -17659,6 +17695,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "_snwprintf", whisky_nt__snwprintf },
     { "DbgPrint", whisky_nt_DbgPrint },
     { "DbgPrintEx", whisky_nt_DbgPrintEx },
+    { "DbgBreakPoint", whisky_nt_dbg_breakpoint },
     { "vDbgPrintEx", whisky_nt_vDbgPrintEx },
     { "HviGetHypervisorFeatures", whisky_nt_HviGetHypervisorFeatures },
     { "KeQueryHighestNodeNumber", whisky_nt_KeQueryHighestNodeNumber },
@@ -17804,6 +17841,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoDetachDevice", whisky_nt_IoDetachDevice },
     { "IoGetAttachedDevice", whisky_nt_IoGetAttachedDevice },
     { "IoGetRelatedDeviceObject", whisky_nt_IoGetRelatedDeviceObject },
+    { "IoIsFileOriginRemote", whisky_nt_IoIsFileOriginRemote },
+    { "IoSetFileOrigin", whisky_nt_IoSetFileOrigin },
     { "IoGetDeviceObjectPointer", whisky_nt_IoGetDeviceObjectPointer },
     { "IoGetFileObjectGenericMapping", whisky_nt_IoGetFileObjectGenericMapping },
     { "IoGetDeviceProperty", whisky_nt_IoGetDeviceProperty },
@@ -36970,9 +37009,10 @@ static int whisky_pe_bind_imports(struct whisky_nt_image *image,
                                        "RtlNtStatusToDosError")))
                 pr_info("whisky_ntmm: CNG import %.*s target=%px\n",
                         (int)import_name_length, import_name, target);
-            /* The compiler's stack probe consumes RAX and preserves every
-             * argument register. This leaf uses the host GS base directly. */
-            if (!data_import && target != (void *)whisky_nt_chkstk) {
+            /* The stack probe consumes the guest RAX. The breakpoint leaf
+             * needs the original guest registers and NT execution frame. */
+            if (!data_import && target != (void *)whisky_nt_chkstk &&
+                target != (void *)whisky_nt_dbg_breakpoint) {
                 void *call_thunk;
                 bool native_image_target =
                     whisky_pe_target_is_executable_image(target) ||
@@ -40045,8 +40085,11 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
     size_t context_allocation_size;
     size_t xstate_length = 0;
     u8 *xstate_area = NULL;
+    unsigned long exception_ip;
     unsigned long fault_address = 0;
     u32 exception_code;
+    bool breakpoint_export = false;
+    bool active_nt_frame;
     bool xmm_exception = false;
     u32 live_mxcsr = 0;
     u16 live_fp_control = 0;
@@ -40057,6 +40100,7 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
     if (!args || !args->regs || user_mode(args->regs))
         return NOTIFY_DONE;
     regs = args->regs;
+    exception_ip = instruction_pointer(regs);
     if (event == DIE_DEBUG) {
         exception_code = WHISKY_NT_STATUS_SINGLE_STEP;
     } else if (event == DIE_PAGE_FAULT || event == DIE_GPF ||
@@ -40079,6 +40123,12 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
         break;
     case 3: /* #BP */
         exception_code = WHISKY_NT_STATUS_BREAKPOINT;
+        breakpoint_export = exception_ip ==
+                            (unsigned long)whisky_nt_dbg_breakpoint_resume;
+        /* KiBreakpointTrap supplies the INT3 address and one zero argument.
+         * KiDispatchException adjusts the saved ContextRecord RIP as well. */
+        exception_ip--;
+        record.parameter_count = 1;
         break;
     case 4: /* #OF */
         exception_code = 0xc0000095; /* STATUS_INTEGER_OVERFLOW */
@@ -40128,8 +40178,8 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
                      (void *)stack_words[4], (void *)stack_words[5]);
     }
 
-    image = whisky_nt_get_kernel_image_for_ip(instruction_pointer(regs));
-    if (!image && !whisky_nt_dynamic_exec_ip(instruction_pointer(regs)))
+    image = whisky_nt_get_kernel_image_for_ip(exception_ip);
+    if (!image && !breakpoint_export && !whisky_nt_dynamic_exec_ip(exception_ip))
         return NOTIFY_DONE;
     if (event == DIE_PAGE_FAULT &&
         image &&
@@ -40163,7 +40213,9 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
         task_context = whisky_find_task_context_rcu(current);
     if (task_context)
         xstate_frame = READ_ONCE(task_context->driver_xstate);
-    if (xstate_frame && xstate_frame->active && !xstate_frame->suspended &&
+    active_nt_frame = xstate_frame && xstate_frame->active &&
+                      !xstate_frame->suspended;
+    if (active_nt_frame &&
         xstate_frame->size >= 576 && xstate_frame->area) {
         xstate_mask = xstate_frame->mask;
         xstate_area = xstate_frame->area;
@@ -40172,6 +40224,10 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
         xstate_frame = NULL;
     }
     rcu_read_unlock();
+    if (breakpoint_export && !active_nt_frame) {
+        whisky_image_put(image);
+        return NOTIFY_DONE;
+    }
 
     if (!exception_code) {
         u32 pending = xmm_exception
@@ -40217,7 +40273,7 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
     context->rsi = regs->si;
     context->rdi = regs->di;
     context->rsp = regs->sp;
-    context->rip = regs->ip;
+    context->rip = exception_ip;
     asm volatile("stmxcsr %0" : "=m"(context->mxcsr));
     if (xstate_frame) {
         whisky_xstate_save_mask(xstate_area, xstate_mask);
@@ -40239,10 +40295,12 @@ static int whisky_nt_die_notifier(struct notifier_block *block,
     }
 
     record.code = exception_code;
-    record.address = (void *)instruction_pointer(regs);
+    record.address = (void *)exception_ip;
     if (!whisky_seh_RtlDispatchException(&record, context)) {
         kfree(context_allocation);
         whisky_image_put(image);
+        if (breakpoint_export)
+            whisky_nt_KeBugCheckEx(0x1e, exception_code, exception_ip, 0, 0);
         return NOTIFY_DONE;
     }
     regs->r15 = context->r15;
@@ -42529,15 +42587,10 @@ static struct whisky_nt_type_descriptor *whisky_type_descriptor(unsigned int typ
 static u32 whisky_object_map_generic_access(unsigned int type, u32 access)
 {
     struct whisky_nt_type_descriptor *descriptor = whisky_type_descriptor(type);
-    u32 mapping[4];
 
     if (!descriptor)
         return access;
-    mapping[0] = descriptor->type_info.generic_read;
-    mapping[1] = descriptor->type_info.generic_write;
-    mapping[2] = descriptor->type_info.generic_execute;
-    mapping[3] = descriptor->type_info.generic_all;
-    return whisky_map_generic_mask(access, mapping);
+    return whisky_map_generic_mask(access, descriptor->type_info.generic_mapping);
 }
 
 static u32 whisky_object_maximum_access(unsigned int type)
@@ -42796,19 +42849,37 @@ static void *WHISKY_NT_MS_ABI whisky_nt_IoGetRelatedDeviceObject(
     spin_lock_irqsave(&whisky_nt_device_lock, flags);
     device = whisky_file_volume_device(file);
     if (device->attached_device) {
-        extension = READ_ONCE(file->extension);
-        if (extension) {
-            struct whisky_nt_device_object_layout **target =
-                READ_ONCE(extension->target_device);
+        struct whisky_nt_file_open_extension_layout *open;
 
-            if (target)
-                hint = READ_ONCE(*target);
-        }
+        extension = READ_ONCE(file->extension);
+        open = extension ? READ_ONCE(extension->open) : NULL;
+        if (open)
+            hint = READ_ONCE(open->target_device);
         while (device != hint && device->attached_device)
             device = device->attached_device;
     }
     spin_unlock_irqrestore(&whisky_nt_device_lock, flags);
     return device;
+}
+
+#define WHISKY_NT_FO_REMOTE_ORIGIN BIT(24)
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_IoIsFileOriginRemote(
+    const struct whisky_nt_file_object_layout *file)
+{
+    return !!(READ_ONCE(file->flags) & WHISKY_NT_FO_REMOTE_ORIGIN);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetFileOrigin(
+    struct whisky_nt_file_object_layout *file, u8 remote)
+{
+    u32 flags = READ_ONCE(file->flags);
+
+    if (!!(flags & WHISKY_NT_FO_REMOTE_ORIGIN) == !!remote)
+        return 0xc0000030U; /* STATUS_INVALID_PARAMETER_MIX */
+    flags ^= WHISKY_NT_FO_REMOTE_ORIGIN;
+    WRITE_ONCE(file->flags, flags);
+    return WHISKY_NT_STATUS_SUCCESS;
 }
 
 static bool whisky_finish_device_delete_locked(struct whisky_nt_object *object)

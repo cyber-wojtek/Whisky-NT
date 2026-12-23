@@ -209,6 +209,9 @@ static unsigned char __attribute__((aligned(4))) collided_unwind[0x28];
 static ULONG handler_call_count;
 static ULONG target_unwind_handler_count;
 static ULONG handler_dispositions[2];
+static ULONG64 handler_exception_rip[2];
+static ULONG64 handler_control_pc[2];
+static ULONG64 handler_walk_rip[2];
 static ULONG nested_flags_seen;
 
 static volatile ULONG64 observed_restore_rax;
@@ -364,6 +367,13 @@ static long __attribute__((ms_abi)) seh_continue_handler(
     void *dispatcher_context)
 {
     ULONG call_index = handler_call_count++;
+    struct seh_dispatcher_context *dispatcher = dispatcher_context;
+
+    if (context && dispatcher && dispatcher->context_record && call_index < 2) {
+        handler_exception_rip[call_index] = context->rip;
+        handler_control_pc[call_index] = dispatcher->control_pc;
+        handler_walk_rip[call_index] = dispatcher->context_record->rip;
+    }
 
     if (record && ((struct exception_record *)record)->code != 0xc000009a &&
         ((struct exception_record *)record)->code != 0xc0000005 &&
@@ -402,6 +412,7 @@ static ULONG hardware_xmm_divide_mxcsr;
 static ULONG hardware_x87_enabled;
 static ULONG hardware_x87_fpu_state;
 static ULONG hardware_xstate_bv;
+static ULONG hardware_breakpoint_verified;
 
 static long __attribute__((ms_abi)) seh_hardware_continue_handler(
     struct exception_record *record, ULONG64 establisher_frame,
@@ -447,7 +458,13 @@ static long __attribute__((ms_abi)) seh_hardware_continue_handler(
     }
     else if (record->code == 0x80000004)
         context->eflags &= ~0x100U;
-    else if (record->code != 0x80000003) {
+    else if (record->code == 0x80000003) {
+        hardware_breakpoint_verified = context->rip ==
+            (ULONG64)(void *)seh_hardware_int3 + 4 &&
+            (ULONG64)record->address == context->rip &&
+            record->parameter_count == 1 && !record->information[0];
+        context->rip++;
+    } else {
         if (record->code == 0xc0000005 &&
             record->parameter_count == 2 && record->information[1] == 0 &&
             record->information[0] == 0)
@@ -499,6 +516,7 @@ static NTSTATUS seh_run_hardware_fixture(void)
         (ULONG)((ULONG64)(void *)&seh_hardware_fixture_end - image_base);
     dynamic_table[0].unwind_info_address = 0x10000;
     hardware_handler_count = 0;
+    hardware_breakpoint_verified = 0;
     if (!RtlAddFunctionTable(dynamic_table, 1, image_base))
         return (NTSTATUS)0xc0020030;
     ULONG ud2_result = seh_hardware_ud2();
@@ -531,7 +549,8 @@ static NTSTATUS seh_run_hardware_fixture(void)
         failures |= 1U << 20;
     if (hardware_handler_count != 10) failures |= 1U << 6;
     if (hardware_handler_codes[0] != 0xc000001d) failures |= 1U << 6;
-    if (hardware_handler_codes[1] != 0x80000003) failures |= 1U << 7;
+    if (hardware_handler_codes[1] != 0x80000003 || !hardware_breakpoint_verified)
+        failures |= 1U << 7;
     if (hardware_handler_codes[2] != 0xc0000094) failures |= 1U << 8;
     if (hardware_handler_codes[3] != 0xc0000005) failures |= 1U << 9;
     if (hardware_handler_codes[4] != 0xc0000005) failures |= 1U << 10;
@@ -2183,8 +2202,15 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             return (NTSTATUS)(0xc0021200 | handler_call_count);
         if (handler_call_count != 2)
             return (NTSTATUS)0xc0020013;
-        if (context.rip != dynamic_base + 0x34)
-            return (NTSTATUS)0xc0020014;
+        if (context.rip != dynamic_base + 0x14 ||
+            context.rsp != (ULONG64)(void *)&frames[0] ||
+            handler_exception_rip[0] != dynamic_base + 0x14 ||
+            handler_exception_rip[1] != dynamic_base + 0x14 ||
+            handler_control_pc[0] != dynamic_base + 0x14 ||
+            handler_control_pc[1] != dynamic_base + 0x34 ||
+            handler_walk_rip[0] != dynamic_base + 0x24 ||
+            handler_walk_rip[1] != frames[2])
+            return (NTSTATUS)0xc0020234;
         if (!RtlDeleteFunctionTable(dynamic_table))
             return (NTSTATUS)0xc0020011;
     }
@@ -2212,7 +2238,11 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         context.rip = dynamic_base + 0x14;
         if (!RtlDispatchException(&record, &context) ||
             handler_call_count != 2 || nested_flags_seen != 1 ||
-            context.rip != dynamic_base + 0x34)
+            context.rip != dynamic_base + 0x14 ||
+            context.rsp != (ULONG64)(void *)&frames[0] ||
+            handler_exception_rip[1] != dynamic_base + 0x14 ||
+            handler_control_pc[1] != dynamic_base + 0x34 ||
+            handler_walk_rip[1] != frames[2])
             return (NTSTATUS)0xc0020024;
         if (!RtlDeleteFunctionTable(dynamic_table))
             return (NTSTATUS)0xc0020025;

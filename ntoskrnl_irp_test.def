@@ -16,6 +16,8 @@ EXPORTS
     IoGetLowerDeviceObject
     IoGetDeviceAttachmentBaseRef
     IoGetRelatedDeviceObject
+    IoIsFileOriginRemote
+    IoSetFileOrigin
     IoGetDeviceObjectPointer
     IofCompleteRequest
     ObGetObjectType

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #include <linux/linkage.h>
+#include <linux/objtool.h>
 #include <asm/asm.h>
 #include <asm/page_types.h>
 #include <asm/percpu.h>
@@ -28,6 +29,16 @@ SYM_FUNC_START(whisky_copy_to_kernel_nofault_raw)
         _ASM_EXTABLE(1b, .Lfault)
         _ASM_EXTABLE(2b, .Lfault)
 SYM_FUNC_END(whisky_copy_to_kernel_nofault_raw)
+
+/* Exact NT breakpoint leaf. The die notifier accepts this trap only from
+ * an active NT execution frame. Linux retains its IDT and #BP entry. */
+SYM_FUNC_START(whisky_nt_dbg_breakpoint)
+        endbr64
+        int3
+SYM_INNER_LABEL(whisky_nt_dbg_breakpoint_resume, SYM_L_GLOBAL)
+        ANNOTATE_NOENDBR
+        RET
+SYM_FUNC_END(whisky_nt_dbg_breakpoint)
 
 /* The PE compiler passes the allocation size in RAX and allocates its
  * frame after return. Preserve the argument registers and caller's RSP. */

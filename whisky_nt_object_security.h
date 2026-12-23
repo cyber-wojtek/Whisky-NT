@@ -435,7 +435,7 @@ static u32 whisky_nt_security_initial_device(
         status = whisky_nt_RtlAbsoluteToSelfRelativeSD(&absolute, *descriptor, &size);
         whisky_nt_security_map_acl((void *)((u8 *)*descriptor +
             ((struct whisky_nt_security_descriptor_relative *)*descriptor)->dacl),
-            &whisky_type_device.type_info.generic_read);
+            whisky_type_device.type_info.generic_mapping);
         *length = size;
     }
     whisky_nt_SeReleaseSubjectContext(&subject);
@@ -460,7 +460,7 @@ static u32 whisky_nt_security_replace_object(
     down_write(&object->security_lock);
     status = whisky_nt_security_merge_descriptor(
         object->security_descriptor, captured, information,
-        &type->type_info.generic_read, &replacement, &replacement_length);
+        type->type_info.generic_mapping, &replacement, &replacement_length);
     if (!status) {
         retired = object->security_descriptor;
         retired_snapshot = object->security_snapshot;
@@ -515,7 +515,7 @@ static u32 whisky_nt_security_call_method(
     arguments[4] = (unsigned long)length;
     arguments[5] = (unsigned long)&object->security_descriptor;
     arguments[6] = type->type_info.pool_type;
-    arguments[7] = (unsigned long)&type->type_info.generic_read;
+    arguments[7] = (unsigned long)type->type_info.generic_mapping;
     arguments[8] = mode;
     depth = whisky_nt_callback_enter();
     status = whisky_call_nt_security_method(type->type_info.security_procedure, arguments);

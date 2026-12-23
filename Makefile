@@ -320,6 +320,12 @@ driver-unload-semantic-test:
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_unload_semantic_test.obj ntoskrnl_driver_unload_test.lib /out:driver_unload_semantic_test.sys
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_unload_pnp_fixture.obj /out:driver_unload_pnp_fixture.sys
 
+.PHONY: breakpoint-semantic-test
+breakpoint-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fasync-exceptions -fno-stack-protector -fcf-protection=branch -c breakpoint_semantic_test.c -o breakpoint_semantic_test.obj
+	llvm-lib /def:ntoskrnl_breakpoint_test.def /machine:x64 /out:ntoskrnl_breakpoint_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 breakpoint_semantic_test.obj ntoskrnl_breakpoint_test.lib /out:breakpoint_semantic_test.sys
+
 seh-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fexceptions -fno-builtin -fno-stack-protector -fcf-protection=branch -c seh_semantic_test.c -o seh_semantic_test.obj
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -fno-stack-protector -fcf-protection=branch -O0 -c seh_compiler_scope.c -o seh_compiler_scope.obj

@@ -102,7 +102,10 @@ struct whisky_seh_dispatcher_context {
     struct whisky_seh_unwind_history_table *history_table;
     u32 scope_index;
     u32 fill0;
+    /* Private to native dispatch. The guest ABI ends at Fill0. */
+    struct whisky_seh_context *exception_context;
 };
+static_assert(offsetof(struct whisky_seh_dispatcher_context, exception_context) == 0x50);
 
 struct whisky_seh_exception_pointers {
     struct whisky_seh_exception_record *exception_record;
@@ -1295,8 +1298,10 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(
 {
     struct whisky_seh_unwind_history_table *history;
     struct whisky_seh_context local;
+    struct whisky_seh_context *walk_context;
     size_t context_size;
     u32 depth = 0;
+    bool handled = false;
 
     if (!record)
         return false;
@@ -1312,106 +1317,75 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(
         kfree(history);
         return false;
     }
+    walk_context = kmemdup(context, context_size, whisky_seh_allocation_flags());
+    if (!walk_context) {
+        kfree(history);
+        return false;
+    }
+
+    /* The language handler receives the faulting context independently of
+     * the virtual unwind context carried in the dispatcher record. */
     record->flags &= ~WHISKY_SEH_EXCEPTION_NESTED_CALL;
-    while (context->rip && depth++ < 128) {
+    while (walk_context->rip && depth++ < 128) {
+        u64 control_pc = walk_context->rip;
         u64 base = 0;
         u64 frame = 0;
         void *handler = NULL;
         void *handler_data = NULL;
-        struct whisky_seh_context *walk_context = kmemdup(
-            context, context_size, whisky_seh_allocation_flags());
         struct whisky_seh_runtime_function *entry =
-            whisky_seh_RtlLookupFunctionEntry(context->rip, &base, history);
+            whisky_seh_RtlLookupFunctionEntry(control_pc, &base, history);
         u32 disposition;
-        int unwind_result;
 
-        if (!walk_context) {
-            kfree(history);
-            return false;
-        }
-        unwind_result = whisky_seh_virtual_unwind(
-            WHISKY_SEH_UNW_FLAG_EHANDLER, base, context->rip, entry,
-            walk_context, &handler, &handler_data, &frame, NULL, 0);
-        if (unwind_result) {
-            kfree(walk_context);
-            kfree(history);
-            return false;
-        }
-        if (handler) {
-            struct whisky_seh_context *handler_context = kmemdup(
-                context, context_size, whisky_seh_allocation_flags());
+        if (whisky_seh_virtual_unwind(
+                WHISKY_SEH_UNW_FLAG_EHANDLER, base, control_pc, entry,
+                walk_context, &handler, &handler_data, &frame, NULL, 0))
+            break;
+        if (!handler)
+            continue;
+        {
             struct whisky_seh_dispatcher_context dispatcher = {
-                .control_pc = context->rip,
+                .control_pc = control_pc,
                 .image_base = base,
                 .function_entry = entry,
                 .establisher_frame = frame,
-                .context_record = handler_context,
+                .context_record = walk_context,
                 .language_handler = handler,
                 .handler_data = handler_data,
                 .history_table = history,
                 .fill0 = WHISKY_SEH_DISPATCH_CONTEXT,
+                .exception_context = context,
             };
 
-            if (!handler_context) {
-                kfree(walk_context);
-                kfree(history);
-                return false;
-            }
-
-            dispatcher.context_record = handler_context;
             disposition = whisky_seh_call_handler(handler, record, frame,
-                                                  handler_context, &dispatcher);
+                                                  context, &dispatcher);
             if (dispatcher.fill0 & WHISKY_SEH_DISPATCH_UNWOUND)
                 disposition = WHISKY_SEH_DISPOSITION_UNWOUND;
-            if (disposition == 0) {
-                memcpy(context, handler_context, context_size);
-                kfree(handler_context);
-                kfree(walk_context);
-                kfree(history);
-                if (record->flags & WHISKY_SEH_EXCEPTION_NONCONTINUABLE) {
-                    struct whisky_seh_exception_record nested = {
-                        .code = 0xc0000025,
-                        .flags = WHISKY_SEH_EXCEPTION_NONCONTINUABLE,
-                        .nested_record = record,
-                        .address = (void *)(unsigned long)context->rip,
-                    };
+        }
+        if (disposition == 0 &&
+            (record->flags & WHISKY_SEH_EXCEPTION_NONCONTINUABLE)) {
+            struct whisky_seh_exception_record nested = {
+                .code = 0xc0000025,
+                .flags = WHISKY_SEH_EXCEPTION_NONCONTINUABLE,
+                .nested_record = record,
+                .address = (void *)(unsigned long)context->rip,
+            };
 
-                    return whisky_seh_RtlDispatchException(&nested, context);
-                }
-                return true;
-            }
-            if (disposition == WHISKY_SEH_DISPOSITION_UNWOUND) {
-                memcpy(context, handler_context, context_size);
-                kfree(handler_context);
-                kfree(walk_context);
-                kfree(history);
-                return true;
-            }
-            if (disposition == 1) {
-                memcpy(context, walk_context, context_size);
-                kfree(handler_context);
-                kfree(walk_context);
-                continue;
-            }
-            if (disposition == 2) {
-                record->flags |= WHISKY_SEH_EXCEPTION_NESTED_CALL;
-                memcpy(context, walk_context, context_size);
-                kfree(handler_context);
-                kfree(walk_context);
-                continue;
-            }
-            kfree(handler_context);
             kfree(walk_context);
             kfree(history);
-            return false;
+            return whisky_seh_RtlDispatchException(&nested, context);
         }
-        memcpy(context, walk_context, context_size);
-        kfree(walk_context);
-        if (context->rip == 0)
-            break;
+        if (disposition == 1)
+            continue;
+        if (disposition == 2) {
+            record->flags |= WHISKY_SEH_EXCEPTION_NESTED_CALL;
+            continue;
+        }
+        handled = disposition == 0 || disposition == WHISKY_SEH_DISPOSITION_UNWOUND;
+        break;
     }
+    kfree(walk_context);
     kfree(history);
-    return false;
+    return handled;
 }
 
 static bool whisky_seh_scope_value(const void *scope_table, u32 index,
@@ -1480,21 +1454,26 @@ u32 WHISKY_SEH_MS_ABI whisky_seh_C_specific_handler(
                     continue;
             }
             if (dispatcher->fill0 & WHISKY_SEH_DISPATCH_CONTEXT) {
-                struct whisky_seh_context *unwind_context =
-                    dispatcher->context_record ?: context;
+                struct whisky_seh_context *unwind_context;
+                size_t context_size;
+                bool unwound;
                 u32 saved_flags = record->flags;
 
-                if (!whisky_seh_unwind_context(
-                        establisher_frame,
-                        dispatcher->image_base + jump_rva, record,
-                        (u64)(s64)(s32)record->code, unwind_context,
-                        dispatcher->history_table,
-                        dispatcher->scope_index)) {
-                    record->flags = saved_flags;
+                if (!whisky_seh_context_size(context, &context_size))
                     return 1;
-                }
+                unwind_context = kmemdup(context, context_size,
+                                         whisky_seh_allocation_flags());
+                if (!unwind_context)
+                    return 1;
+                unwound = whisky_seh_unwind_context(
+                    establisher_frame, dispatcher->image_base + jump_rva,
+                    record, (u64)(s64)(s32)record->code, unwind_context,
+                    dispatcher->history_table, dispatcher->scope_index);
+                if (unwound)
+                    memcpy(context, unwind_context, context_size);
+                kfree(unwind_context);
                 record->flags = saved_flags;
-                return WHISKY_SEH_DISPOSITION_UNWOUND;
+                return unwound ? WHISKY_SEH_DISPOSITION_UNWOUND : 1;
             }
             whisky_seh_RtlUnwindExFromContext(
                 establisher_frame, dispatcher->image_base + jump_rva,
@@ -1818,11 +1797,23 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlUnwindExCallbackImpl(
     void *dispatcher_context)
 {
     struct whisky_seh_dispatcher_context *dispatcher = dispatcher_context;
+    struct whisky_seh_context *exception_context = NULL;
+    size_t context_size = 0, exception_size;
 
-    if (!dispatcher || !context ||
-        !whisky_seh_RtlUnwindExCore(target_frame, target_ip, record,
+    if (!dispatcher || !context)
+        return false;
+    if (dispatcher->fill0 & WHISKY_SEH_DISPATCH_CONTEXT)
+        exception_context = dispatcher->exception_context;
+    if (exception_context && exception_context != context &&
+        (!whisky_seh_context_size(context, &context_size) ||
+         !whisky_seh_context_size(exception_context, &exception_size) ||
+         context_size != exception_size))
+        return false;
+    if (!whisky_seh_RtlUnwindExCore(target_frame, target_ip, record,
                                     return_value, context, history))
         return false;
+    if (context_size)
+        memcpy(exception_context, context, context_size);
     dispatcher->fill0 |= WHISKY_SEH_DISPATCH_UNWOUND;
     return true;
 }

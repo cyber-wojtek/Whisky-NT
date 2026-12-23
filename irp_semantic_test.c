@@ -45,6 +45,8 @@ __declspec(dllimport) void *IoGetAttachedDeviceReference(void *device);
 __declspec(dllimport) void *IoGetLowerDeviceObject(void *device);
 __declspec(dllimport) void *IoGetDeviceAttachmentBaseRef(void *device);
 __declspec(dllimport) void *IoGetRelatedDeviceObject(void *file);
+__declspec(dllimport) UCHAR IoIsFileOriginRemote(const void *file);
+__declspec(dllimport) NTSTATUS IoSetFileOrigin(void *file, UCHAR remote);
 __declspec(dllimport) NTSTATUS IoGetDeviceObjectPointer(
     UNICODE_STRING *name, ULONG desired_access, void **file, void **device);
 __declspec(dllimport) void IofCompleteRequest(void *irp, UCHAR priority_boost);
@@ -65,6 +67,11 @@ __declspec(dllimport) NTSTATUS KeWaitForSingleObject(
 
 static void *volatile force_base_relocation =
     (void *)&force_base_relocation;
+
+static void unload(DRIVER_OBJECT *driver)
+{
+    (void)driver;
+}
 
 static UNICODE_STRING expected_file_name;
 static NTSTATUS expected_create_status;
@@ -353,9 +360,25 @@ struct related_device_vpb {
     unsigned char reserved[0x60 - 0x10];
 };
 
+struct related_device_open_extension {
+    void *top_device_hint;
+    void *initiator_process;
+    void *auxiliary_list;
+    void *auxiliary_context;
+};
+
 struct related_device_file_extension {
-    unsigned char reserved[0x10];
-    void **top_device_hint;
+    ULONG flags;
+    ULONG padding;
+    union {
+        void *extensions[9];
+        struct {
+            void *slot0;
+            struct related_device_open_extension *open;
+        };
+    };
+    ULONG io_priority_hint;
+    ULONG trailing_padding;
 };
 
 struct related_device_file {
@@ -375,8 +398,10 @@ _Static_assert(__builtin_offsetof(struct related_device_file, flags) == 0x50,
                "FILE_OBJECT.Flags offset");
 _Static_assert(__builtin_offsetof(struct related_device_file, extension) == 0xd0,
                "FILE_OBJECT.FileObjectExtension offset");
-_Static_assert(__builtin_offsetof(struct related_device_file_extension, top_device_hint) == 0x10,
-               "FILE_OBJECT_EXTENSION top-device hint offset");
+_Static_assert(__builtin_offsetof(struct related_device_file_extension, open) == 0x10,
+               "FILE_OBJECT_EXTENSION open slot offset");
+_Static_assert(sizeof(struct related_device_file_extension) == 0x58,
+               "FILE_OBJECT_EXTENSION size");
 _Static_assert(__builtin_offsetof(struct related_device_vpb, volume_device) == 8,
                "VPB.DeviceObject offset");
 
@@ -384,12 +409,15 @@ static NTSTATUS test_related_device(DRIVER_OBJECT *driver, unsigned char *base,
                                     void *middle, void *top)
 {
     const ULONG direct_device_open = 0x800;
+    const ULONG remote_origin = 0x01000000;
+    const NTSTATUS invalid_parameter_mix = (NTSTATUS)0xc0000030U;
     struct related_device_vpb **device_vpb = (void *)(base + 0x38);
     struct related_device_vpb *previous_vpb = *device_vpb;
     struct related_device_vpb base_vpb, file_vpb;
     struct related_device_file_extension extension;
+    struct related_device_open_extension open_extension;
     struct related_device_file file;
-    void *unrelated, *hint;
+    void *unrelated;
     NTSTATUS status;
 
     if (IoCreateDevice(driver, 0, 0, 0x22, 0, 0, &unrelated) < 0)
@@ -398,8 +426,20 @@ static NTSTATUS test_related_device(DRIVER_OBJECT *driver, unsigned char *base,
     file.size = sizeof(file);
     file.device = base;
     file.vpb = 0;
-    file.flags = 0;
     file.extension = 0;
+    file.flags = direct_device_open;
+    status = (NTSTATUS)0xc0010089;
+    if (IoIsFileOriginRemote(&file) ||
+        IoSetFileOrigin(&file, 0) != invalid_parameter_mix ||
+        IoSetFileOrigin(&file, 2) ||
+        !IoIsFileOriginRemote(&file) ||
+        file.flags != (direct_device_open | remote_origin) ||
+        IoSetFileOrigin(&file, 1) != invalid_parameter_mix ||
+        IoSetFileOrigin(&file, 0) ||
+        IoIsFileOriginRemote(&file) ||
+        file.flags != direct_device_open)
+        goto out;
+    file.flags = 0;
     status = (NTSTATUS)0xc001007e;
     if (IoGetRelatedDeviceObject(&file) != top)
         goto out;
@@ -435,22 +475,22 @@ static NTSTATUS test_related_device(DRIVER_OBJECT *driver, unsigned char *base,
 
     file.vpb = 0;
     file.extension = &extension;
-    extension.top_device_hint = &hint;
-    hint = middle;
+    extension.open = &open_extension;
+    open_extension.top_device_hint = middle;
     status = (NTSTATUS)0xc0010084;
     if (IoGetRelatedDeviceObject(&file) != middle)
         goto out;
-    hint = unrelated;
+    open_extension.top_device_hint = unrelated;
     status = (NTSTATUS)0xc0010085;
     if (IoGetRelatedDeviceObject(&file) != top)
         goto out;
     file_vpb.volume_device = middle;
     file.vpb = &file_vpb;
-    hint = base;
+    open_extension.top_device_hint = base;
     status = (NTSTATUS)0xc0010086;
     if (IoGetRelatedDeviceObject(&file) != top)
         goto out;
-    hint = middle;
+    open_extension.top_device_hint = middle;
     status = (NTSTATUS)0xc0010087;
     if (IoGetRelatedDeviceObject(&file) != middle)
         goto out;
@@ -533,6 +573,7 @@ NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, UNICODE_STRING *RegistryPath)
     unsigned char padded_irp[0xd0 + 2 * 0x48 + 16]
         __attribute__((aligned(16)));
     IRP_HEADER *initialized = (IRP_HEADER *)external_irp;
+    NTSTATUS status;
 
     (void)RegistryPath;
     if (!force_base_relocation)
@@ -584,5 +625,8 @@ NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, UNICODE_STRING *RegistryPath)
         padded_irp[0x47] != 0x6d || *(USHORT *)(padded_irp + 4) != 0x5678 ||
         *(ULONG *)(padded_irp + 0x30) != 0x81234569)
         return (NTSTATUS)0xc0010061;
-    return test_device_stack(DriverObject);
+    status = test_device_stack(DriverObject);
+    if (!status)
+        *(void **)((unsigned char *)DriverObject + 0x68) = unload;
+    return status;
 }

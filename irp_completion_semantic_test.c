@@ -419,7 +419,8 @@ static NTSTATUS test_share_access(void)
 {
     const NTSTATUS sharing_violation = (NTSTATUS)0xc0000043L;
     const UCHAR read_only = 0;
-    ULONG ignore_sharing = 1;
+    static ULONG ignore_sharing[0x58 / sizeof(ULONG)]
+        __attribute__((aligned(8))) = { 1 };
     static UCHAR reader[0xd8] __attribute__((aligned(8)));
     static UCHAR candidate[0xd8] __attribute__((aligned(8)));
     ULONG share[7], link[3];
@@ -448,7 +449,7 @@ static NTSTATUS test_share_access(void)
         share[0] != 1 || candidate[0x4a] || candidate[0x4b] ||
         candidate[0x4c] || candidate[0x4d] != 0x7f)
         return (NTSTATUS)0xc0010067L;
-    *(ULONG **)(candidate + 0xd0) = &ignore_sharing;
+    *(ULONG **)(candidate + 0xd0) = ignore_sharing;
     if (IoCheckShareAccess(0x10000, 0, candidate, share, 1) ||
         candidate[0x4c] != 1 || share[0] != 1)
         return (NTSTATUS)0xc0010068L;
