@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    HviIsAnyHypervisorPresent
+    HviIsHypervisorMicrosoftCompatible
+    HviGetHypervisorInterface
+    HviGetHypervisorFeatures
+    KeFlushWriteBuffer
+    __C_specific_handler
+    memset

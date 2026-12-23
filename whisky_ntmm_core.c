@@ -9734,6 +9734,18 @@ void whisky_nt_seh_exception_resume(void)
     whisky_nt_xstate_resume();
 }
 
+static __noreturn void whisky_nt_raise_access_violation(
+    const void *address, bool write)
+{
+    struct whisky_seh_exception_record record = {
+        .code = WHISKY_NT_STATUS_ACCESS_VIOLATION,
+        .parameter_count = 2,
+        .information = {write, (unsigned long)address},
+    };
+
+    whisky_seh_ExRaiseException(&record);
+}
+
 void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithTag_raise(
     u32 pool_type, size_t size, u32 tag,
     struct whisky_seh_context *context);
@@ -17787,7 +17799,20 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_DbgPrintEx(
 static u32 WHISKY_NT_MS_ABI whisky_nt_vDbgPrintEx(
     u32 component_id, u32 level, const char *format,
     const void *windows_arguments);
-static u8 WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorFeatures(u64 *features);
+struct whisky_nt_hypervisor_cpuid_result {
+    u32 eax;
+    u32 ebx;
+    u32 ecx;
+    u32 edx;
+};
+static_assert(sizeof(struct whisky_nt_hypervisor_cpuid_result) == 0x10);
+static u8 WHISKY_NT_MS_ABI whisky_nt_HviIsAnyHypervisorPresent(void);
+static u8 WHISKY_NT_MS_ABI whisky_nt_HviIsHypervisorMicrosoftCompatible(void);
+static void WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorInterface(
+    struct whisky_nt_hypervisor_cpuid_result *interface);
+static void WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorFeatures(
+    struct whisky_nt_hypervisor_cpuid_result *features);
+static void WHISKY_NT_MS_ABI whisky_nt_KeFlushWriteBuffer(void);
 static u16 WHISKY_NT_MS_ABI whisky_nt_KeQueryHighestNodeNumber(void);
 static void WHISKY_NT_MS_ABI whisky_nt_KeQueryNodeActiveAffinity(
     u16 node_number, void *affinity, u16 *processor_count);
@@ -18190,6 +18215,11 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "DbgBreakPoint", whisky_nt_dbg_breakpoint },
     { "vDbgPrintEx", whisky_nt_vDbgPrintEx },
     { "HviGetHypervisorFeatures", whisky_nt_HviGetHypervisorFeatures },
+    { "HviGetHypervisorInterface", whisky_nt_HviGetHypervisorInterface },
+    { "HviIsAnyHypervisorPresent", whisky_nt_HviIsAnyHypervisorPresent },
+    { "HviIsHypervisorMicrosoftCompatible",
+      whisky_nt_HviIsHypervisorMicrosoftCompatible },
+    { "KeFlushWriteBuffer", whisky_nt_KeFlushWriteBuffer },
     { "KeQueryHighestNodeNumber", whisky_nt_KeQueryHighestNodeNumber },
     { "KeQueryNodeActiveAffinity", whisky_nt_KeQueryNodeActiveAffinity },
     { "RtlIntegerToUnicodeString", whisky_nt_RtlIntegerToUnicodeString },
@@ -25770,36 +25800,78 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_DbgPrint(const char *format, ...)
     return result;
 }
 
-static bool whisky_nt_hypervisor_is_microsoft_compatible(void)
+/* Exact 0x3a5150 tests CPUID.1:ECX[31] and excludes the Xen interface
+ * signature at 0x4a33e2. No vendor-string or maximum-leaf test is made. */
+static u8 WHISKY_NT_MS_ABI whisky_nt_HviIsAnyHypervisorPresent(void)
 {
     u32 eax, ebx, ecx, edx;
-    u32 maximum_leaf;
 
-    asm volatile("cpuid"
-                 : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                 : "a"(1), "c"(0));
+    cpuid_count(1, 0, &eax, &ebx, &ecx, &edx);
     if (!(ecx & BIT(31)))
         return false;
-    asm volatile("cpuid"
-                 : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-                 : "a"(0x40000000), "c"(0));
-    maximum_leaf = eax;
-    if (maximum_leaf < 0x40000001)
-        return false;
-    return ebx == 0x7263694dU && ecx == 0x666f736fU &&
-           edx == 0x76482074U;
+    cpuid_count(0x40000001, 0, &eax, &ebx, &ecx, &edx);
+    return eax != 0x766e6258U;
 }
 
-static u8 WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorFeatures(u64 *features)
+static void whisky_nt_hypervisor_cpuid(
+    u32 leaf, struct whisky_nt_hypervisor_cpuid_result *result)
 {
-    u64 empty_features[2] = {};
+    cpuid_count(leaf, 0, &result->eax, &result->ebx,
+                &result->ecx, &result->edx);
+}
 
-    if (whisky_nt_hypervisor_is_microsoft_compatible())
-        return 0;
-    if (!features || whisky_copy_to_kernel_nofault(
-            features, empty_features, sizeof(empty_features)))
-        return 0;
-    return 0;
+/* The disabled path stores two QWORDs. The enabled path stores EAX, EBX,
+ * ECX and EDX in that order, including on a partially writable output. */
+static void whisky_nt_publish_hypervisor_cpuid(
+    struct whisky_nt_hypervisor_cpuid_result *output, u32 leaf, bool available)
+{
+    struct whisky_nt_hypervisor_cpuid_result result = {};
+    size_t width = available ? sizeof(u32) : sizeof(u64);
+    size_t offset;
+
+    if (available)
+        whisky_nt_hypervisor_cpuid(leaf, &result);
+    for (offset = 0; offset < sizeof(result); offset += width) {
+        void *destination = (void *)((unsigned long)output + offset);
+
+        if (whisky_copy_to_kernel_nofault(
+                destination, (const u8 *)&result + offset, width))
+            whisky_nt_raise_access_violation(destination, true);
+    }
+}
+
+/* Exact 0x3a85b0 and its cold block at 0x47d782. */
+static void WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorInterface(
+    struct whisky_nt_hypervisor_cpuid_result *interface)
+{
+    whisky_nt_publish_hypervisor_cpuid(interface, 0x40000001,
+                                      whisky_nt_HviIsAnyHypervisorPresent());
+}
+
+/* Exact 0x3a8560 accepts any vendor implementing the Hv#1 interface. */
+static u8 WHISKY_NT_MS_ABI whisky_nt_HviIsHypervisorMicrosoftCompatible(void)
+{
+    struct whisky_nt_hypervisor_cpuid_result interface = {};
+
+    if (whisky_nt_HviIsAnyHypervisorPresent())
+        whisky_nt_hypervisor_cpuid(0x40000001, &interface);
+    return interface.eax == 0x31237648U;
+}
+
+/* This output-only export has no Boolean return contract. Exact 0x3a8520
+ * reads the feature leaf at 0x47d76a when the Hv#1 interface is available. */
+static void WHISKY_NT_MS_ABI whisky_nt_HviGetHypervisorFeatures(
+    struct whisky_nt_hypervisor_cpuid_result *features)
+{
+    whisky_nt_publish_hypervisor_cpuid(
+        features, 0x40000003,
+        whisky_nt_HviIsHypervisorMicrosoftCompatible());
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeFlushWriteBuffer(void)
+{
+    /* The exact AMD64 export is RET 0 at 0x39a580. */
+    barrier();
 }
 
 static u16 WHISKY_NT_MS_ABI whisky_nt_KeQueryHighestNodeNumber(void)

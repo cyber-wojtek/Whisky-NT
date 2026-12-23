@@ -6,36 +6,25 @@
  * Exact unsigned-conversion overflow stores ERANGE at RVA 0xc13048. */
 static s32 whisky_nt_crt_errno;
 
-static __noreturn void whisky_nt_crt_access_fault(const void *address, bool write)
-{
-    struct whisky_seh_exception_record record = {
-        .code = WHISKY_NT_STATUS_ACCESS_VIOLATION,
-        .parameter_count = 2,
-        .information = {write, (unsigned long)address},
-    };
-
-    whisky_seh_ExRaiseException(&record);
-}
-
 static u8 whisky_nt_crt_read_byte(const char *address)
 {
     u8 value;
 
     if (copy_from_kernel_nofault(&value, address, sizeof(value)))
-        whisky_nt_crt_access_fault(address, false);
+        whisky_nt_raise_access_violation(address, false);
     return value;
 }
 
 static void whisky_nt_crt_write_byte(char *address, u8 value)
 {
     if (whisky_copy_to_kernel_nofault(address, &value, sizeof(value)))
-        whisky_nt_crt_access_fault(address, true);
+        whisky_nt_raise_access_violation(address, true);
 }
 
 static void whisky_nt_crt_write_pointer(char **address, const char *value)
 {
     if (whisky_copy_to_kernel_nofault(address, &value, sizeof(value)))
-        whisky_nt_crt_access_fault(address, true);
+        whisky_nt_raise_access_violation(address, true);
 }
 
 /* Exact kernel _strupr (0x3d06b0) performs ASCII conversion only. */
@@ -111,7 +100,7 @@ static char *WHISKY_NT_MS_ABI whisky_nt_strtok_s(
     cursor = string;
     if (!cursor) {
         if (copy_from_kernel_nofault(&cursor, context, sizeof(cursor)))
-            whisky_nt_crt_access_fault(context, false);
+            whisky_nt_raise_access_violation(context, false);
         if (!cursor)
             return NULL;
     }

@@ -473,3 +473,9 @@ crt-string-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c crt_string_semantic_test.c -o crt_string_semantic_test.obj
 	llvm-lib /def:ntoskrnl_crt_string_test.def /machine:x64 /out:ntoskrnl_crt_string_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no crt_string_semantic_test.obj ntoskrnl_crt_string_test.lib /out:crt_string_semantic_test.sys
+
+.PHONY: hypervisor-semantic-test
+hypervisor-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c hypervisor_semantic_test.c -o hypervisor_semantic_test.obj
+	llvm-lib /def:ntoskrnl_hypervisor_test.def /machine:x64 /out:ntoskrnl_hypervisor_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no hypervisor_semantic_test.obj ntoskrnl_hypervisor_test.lib /out:hypervisor_semantic_test.sys
