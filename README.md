@@ -209,7 +209,16 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-Current strict pre-entry gates are ACPI 18, Wdf01000 15 and partmgr 6 imports.
+Current strict pre-entry gates are ACPI 16, Wdf01000 13 and partmgr 4 imports.
+
+`IoAllocateErrorLogEntry` and `IoWriteErrorLogEntry` implement the measured
+19041.2965 header, quota, reference and queue ownership contract. The staged
+Registry `Services\\EventLog\\Start` value controls the cached disabled state.
+Only a DWORD whose first value is 4 disables logging. Missing and malformed
+values leave it enabled. When no `Eventlog-System` NT trace session exists,
+records remain queued for retry and are released during module teardown.
+Focused native/translated cases cover enabled, disabled, missing and extended
+DWORD values. Trace-session lifecycle and real event delivery remain open.
 
 
 `NtClose` selects the native thread's PreviousMode. Public Nt/Zw closes

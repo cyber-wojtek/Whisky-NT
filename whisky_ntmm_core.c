@@ -9879,6 +9879,264 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExFreePool(void *allocation)
     whisky_nt_xstate_resume();
 }
 
+static long WHISKY_NT_MS_ABI whisky_nt_ObfDereferenceObject(void *body);
+
+struct whisky_nt_io_error_log_header {
+    u16 type;
+    u16 size;
+    struct list_head queue_entry;
+    struct whisky_nt_device_object_layout *device_object;
+    struct whisky_nt_driver_object_layout *driver_object;
+    u64 timestamp;
+};
+
+static __noreturn void whisky_nt_raise_access_violation(
+    const void *address, bool write);
+
+static_assert(sizeof(struct whisky_nt_io_error_log_header) == 0x30);
+static_assert(offsetof(struct whisky_nt_io_error_log_header, queue_entry) == 0x8);
+static_assert(offsetof(struct whisky_nt_io_error_log_header, device_object) == 0x18);
+static_assert(offsetof(struct whisky_nt_io_error_log_header, driver_object) == 0x20);
+static_assert(offsetof(struct whisky_nt_io_error_log_header, timestamp) == 0x28);
+
+static atomic_t whisky_nt_io_error_log_bytes = ATOMIC_INIT(0);
+static atomic_t whisky_nt_io_error_log_disabled = ATOMIC_INIT(0);
+static atomic_t whisky_nt_io_error_log_configuration_seen = ATOMIC_INIT(0);
+static LIST_HEAD(whisky_nt_io_error_log_queue);
+static DEFINE_SPINLOCK(whisky_nt_io_error_log_lock);
+static bool whisky_nt_io_error_log_stopping;
+static void whisky_nt_io_error_log_worker(struct work_struct *work);
+static void whisky_nt_io_error_log_retry(struct work_struct *work);
+static DECLARE_WORK(whisky_nt_io_error_log_work,
+                    whisky_nt_io_error_log_worker);
+static DECLARE_DELAYED_WORK(whisky_nt_io_error_log_retry_work,
+                            whisky_nt_io_error_log_retry);
+
+static void whisky_nt_io_error_log_release(
+    struct whisky_nt_io_error_log_header *header)
+{
+    u16 allocation_size = READ_ONCE(header->size);
+
+    if (header->device_object)
+        whisky_nt_ObfDereferenceObject(header->device_object);
+    if (header->driver_object)
+        whisky_nt_ObfDereferenceObject(header->driver_object);
+    atomic_sub(allocation_size, &whisky_nt_io_error_log_bytes);
+    whisky_nt_xstate_suspend();
+    whisky_nt_pool_free(header, 0, false,
+                        (unsigned long)__builtin_return_address(0));
+    whisky_nt_xstate_resume();
+}
+
+static void whisky_nt_io_error_log_capture_service_start(
+    const u16 *key_path, u16 key_path_length,
+    const u16 *value_name, u16 value_name_length,
+    u32 type, const void *data, u32 data_length)
+{
+    static const u16 event_log_path[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\EventLog";
+    static const u16 start_name[] = u"Start";
+    u32 start_value;
+
+    if (!whisky_registry_unicode_equal(
+            key_path, key_path_length, event_log_path,
+            (ARRAY_SIZE(event_log_path) - 1) * sizeof(event_log_path[0])) ||
+        !whisky_registry_unicode_equal(
+            value_name, value_name_length, start_name,
+            (ARRAY_SIZE(start_name) - 1) * sizeof(start_name[0])) ||
+        atomic_cmpxchg(&whisky_nt_io_error_log_configuration_seen, 0, 1))
+        return;
+
+    if (type != WHISKY_NT_REG_DWORD ||
+        data_length < sizeof(start_value) || !data) {
+        atomic_set(&whisky_nt_io_error_log_disabled, 0);
+        return;
+    }
+
+    start_value = get_unaligned_le32(data);
+    /* The target sets this cache only for a valid DWORD Start value of 4.
+     * Registry open/query failures and malformed values leave it clear. */
+    atomic_set(&whisky_nt_io_error_log_disabled, start_value == 4);
+}
+
+/* The current boot has no Eventlog-System NT trace session. Preserve queued
+ * entries until the shared trace-session subsystem can deliver them. */
+static bool whisky_nt_error_log_trace_session_available(void)
+{
+    return false;
+}
+
+static void whisky_nt_io_error_log_worker(struct work_struct *work)
+{
+    LIST_HEAD(retired);
+    unsigned long flags;
+    bool disabled;
+
+    (void)work;
+    disabled = atomic_read(&whisky_nt_io_error_log_disabled);
+    spin_lock_irqsave(&whisky_nt_io_error_log_lock, flags);
+    if (whisky_nt_io_error_log_stopping) {
+        list_splice_init(&whisky_nt_io_error_log_queue, &retired);
+    } else if (disabled) {
+        list_splice_init(&whisky_nt_io_error_log_queue, &retired);
+    }
+    spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+
+    while (!list_empty(&retired)) {
+        struct whisky_nt_io_error_log_header *header = list_first_entry(
+            &retired, struct whisky_nt_io_error_log_header, queue_entry);
+
+        list_del_init(&header->queue_entry);
+        whisky_nt_io_error_log_release(header);
+    }
+
+    spin_lock_irqsave(&whisky_nt_io_error_log_lock, flags);
+    disabled = whisky_nt_io_error_log_stopping ||
+               atomic_read(&whisky_nt_io_error_log_disabled) ||
+               list_empty(&whisky_nt_io_error_log_queue);
+    spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+    if (!disabled && !whisky_nt_error_log_trace_session_available())
+        schedule_delayed_work(&whisky_nt_io_error_log_retry_work,
+                              msecs_to_jiffies(2000));
+}
+
+static void whisky_nt_io_error_log_retry(struct work_struct *work)
+{
+    (void)work;
+    if (!READ_ONCE(whisky_nt_io_error_log_stopping))
+        queue_work(system_unbound_wq, &whisky_nt_io_error_log_work);
+}
+
+static void whisky_nt_io_error_log_shutdown(void)
+{
+    LIST_HEAD(retired);
+    unsigned long flags;
+
+    spin_lock_irqsave(&whisky_nt_io_error_log_lock, flags);
+    whisky_nt_io_error_log_stopping = true;
+    spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+    cancel_delayed_work_sync(&whisky_nt_io_error_log_retry_work);
+    cancel_work_sync(&whisky_nt_io_error_log_work);
+    spin_lock_irqsave(&whisky_nt_io_error_log_lock, flags);
+    list_splice_init(&whisky_nt_io_error_log_queue, &retired);
+    spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+    while (!list_empty(&retired)) {
+        struct whisky_nt_io_error_log_header *header = list_first_entry(
+            &retired, struct whisky_nt_io_error_log_header, queue_entry);
+
+        list_del_init(&header->queue_entry);
+        whisky_nt_io_error_log_release(header);
+    }
+}
+
+/* Exact 19041.2965 front end and allocator, RVAs 0x37fd70/0x37fdac. */
+static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateErrorLogEntry(
+    void *object_body, u8 entry_size)
+{
+    struct whisky_nt_object *device_reference = NULL;
+    struct whisky_nt_object *driver_reference = NULL;
+    struct whisky_nt_device_object_layout *device_body = NULL;
+    struct whisky_nt_driver_object_layout *driver_body = NULL;
+    struct whisky_nt_io_error_log_header *header;
+    u16 object_type;
+    u8 size_delta;
+    u32 allocation_size;
+    u32 previous_bytes;
+    void *allocation;
+
+    if (!object_body)
+        return NULL;
+    if (copy_from_kernel_nofault(&object_type, object_body,
+                                 sizeof(object_type)))
+        whisky_nt_raise_access_violation(object_body, false);
+    if (object_type == 3) {
+        device_body = object_body;
+        if (copy_from_kernel_nofault(&driver_body, &device_body->driver_object,
+                                     sizeof(driver_body)))
+            whisky_nt_raise_access_violation(&device_body->driver_object, false);
+    } else if (object_type == 4) {
+        driver_body = object_body;
+    } else {
+        return NULL;
+    }
+
+    size_delta = (u8)(entry_size - 0x30);
+    if (size_delta >= 0xc1)
+        return NULL;
+    allocation_size = ((u32)entry_size + 7U) & ~7U;
+    allocation_size += sizeof(*header);
+    previous_bytes = atomic_fetch_add(allocation_size,
+                                      &whisky_nt_io_error_log_bytes);
+    if (previous_bytes >= 0x64001U) {
+        atomic_sub(allocation_size, &whisky_nt_io_error_log_bytes);
+        return NULL;
+    }
+
+    whisky_nt_xstate_suspend();
+    allocation = whisky_nt_pool_allocate(0x200, allocation_size, 0x72456f49);
+    whisky_nt_xstate_resume();
+    if (!allocation) {
+        atomic_sub(allocation_size, &whisky_nt_io_error_log_bytes);
+        return NULL;
+    }
+
+    if (device_body) {
+        device_reference = whisky_reference_native_body_state(
+            device_body, WHISKY_NT_OBJECT_DEVICE, true);
+        if (!device_reference)
+            goto reference_failed;
+    }
+    if (driver_body) {
+        driver_reference = whisky_reference_native_body_state(
+            driver_body, WHISKY_NT_OBJECT_DRIVER, true);
+        if (!driver_reference)
+            goto reference_failed;
+    }
+
+    memset(allocation, 0, allocation_size);
+    header = allocation;
+    header->type = 0x0b;
+    header->size = allocation_size;
+    header->device_object = device_body;
+    header->driver_object = driver_body;
+    return header + 1;
+
+reference_failed:
+    whisky_object_put(driver_reference);
+    whisky_object_put(device_reference);
+    whisky_nt_xstate_suspend();
+    whisky_nt_pool_free(allocation, 0, false,
+                        (unsigned long)__builtin_return_address(0));
+    whisky_nt_xstate_resume();
+    atomic_sub(allocation_size, &whisky_nt_io_error_log_bytes);
+    return NULL;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoWriteErrorLogEntry(void *entry)
+{
+    struct whisky_nt_io_error_log_header *header =
+        (struct whisky_nt_io_error_log_header *)entry - 1;
+    unsigned long flags;
+    u64 timestamp = READ_ONCE(*(const u64 *)(
+        &whisky_nt_kuser_shared_data.system_time.low_part));
+
+    WRITE_ONCE(header->timestamp, timestamp);
+    if (atomic_read(&whisky_nt_io_error_log_disabled)) {
+        whisky_nt_io_error_log_release(header);
+        return;
+    }
+
+    spin_lock_irqsave(&whisky_nt_io_error_log_lock, flags);
+    if (whisky_nt_io_error_log_stopping) {
+        spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+        whisky_nt_io_error_log_release(header);
+        return;
+    }
+    list_add_tail(&header->queue_entry, &whisky_nt_io_error_log_queue);
+    spin_unlock_irqrestore(&whisky_nt_io_error_log_lock, flags);
+    queue_work(system_unbound_wq, &whisky_nt_io_error_log_work);
+}
+
 void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithTag_normal(
     u32 pool_type, size_t size, u32 tag);
 void whisky_nt_seh_use_import_caller(
@@ -16129,6 +16387,9 @@ static int whisky_registry_set_value(const u16 *key_path, u16 key_path_length,
         *key_out = key_object;
     else
         whisky_object_put(key_object);
+    whisky_nt_io_error_log_capture_service_start(
+        key_path, key_path_length, value_name, value_name_length,
+        type, data, data_length);
     return whisky_registry_maybe_publish_current_control_set(
         key_path, key_path_length, value_name, value_name_length,
         type, data, data_length);
@@ -19453,6 +19714,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "ZwAdjustPrivilegesToken", whisky_nt_ZwAdjustPrivilegesToken },
     { "ExIsSoftBoot", whisky_nt_ExIsSoftBoot },
     { "IoGetBootDiskInformationLite", whisky_nt_IoGetBootDiskInformationLite_trace },
+    { "IoAllocateErrorLogEntry", whisky_nt_IoAllocateErrorLogEntry },
+    { "IoWriteErrorLogEntry", whisky_nt_IoWriteErrorLogEntry },
     { "ExFreePool", whisky_nt_ExFreePool },
     { "ExAllocatePoolWithTag", whisky_nt_ExAllocatePoolWithTag },
     { "ExAllocatePoolWithTagPriority",
@@ -66819,6 +67082,7 @@ static void __exit whisky_ntmm_exit(void)
 
     whisky_nt_schedule_bug_probe_cleanup();
     misc_deregister(&whisky_ntmm_device);
+    whisky_nt_io_error_log_shutdown();
     cpuhp_remove_state(whisky_nt_cache_hotplug_state);
     whisky_nt_cache_hotplug_state = -1;
     spin_lock_irq(&whisky_nt_pnp_state_action_lock);

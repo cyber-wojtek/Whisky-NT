@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateErrorLogEntry
+    IoWriteErrorLogEntry
+    IoCreateDevice
+    IoDeleteDevice
+    ObfDereferenceObject
+    ExFreePool
