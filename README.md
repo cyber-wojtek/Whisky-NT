@@ -179,6 +179,29 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+`NtClose` selects the native thread's PreviousMode. Public Nt/Zw closes
+honor handle protection, and `ObSetHandleAttributes` publishes shared inheritance
+and protection flags. Private rollback and process rundown retire their owned
+handles. Focused tests cover pseudo handles, kernel-handle decoding, tagged
+handles, Boolean normalization, access-fault recovery and mode preservation.
+Protected KernelMode closes produce the target `0x93` bugcheck.
+
+Executive and I/O work items share priority queues and persistent NT worker
+contexts. `ExTryQueueWorkItem` reserves preallocated admission storage for an
+available worker and preserves both caller links on direct handoff. Rejection
+preserves caller ownership. Ordinary dequeue clears Flink. Callback and device
+references survive self-free, and blocked callbacks can trigger additional
+prepared workers to deliver queued work. PnP and power producers stop before
+shared-pool draining and namespace teardown.
+
+The `ex-work-item-semantic-test` fixture covers detailed access faults and
+validation precedence, stale Blink, read-only direct handoff at DISPATCH_LEVEL,
+shared Executive/I/O backlog delivery, self-requeue, both I/O callback forms,
+self-free and identity across waits. Its `EX_WORK_ITEM_TEST_CFLAGS` accepts
+`-DWHISKY_TEST_WORKER_EXIT_IRQL` and `-DWHISKY_TEST_WORKER_EXIT_APC` for
+intentional worker-exit bugchecks. Worker retirement timing and per-NUMA pool
+placement remain unverified.
+
 The target CRT uppercase, secure-copy, tokenization and unsigned-conversion
 routines have focused normal and fault-path tests. Their access-fault tests
 exposed a shared import-boundary context defect. Caller snapshots now preserve
@@ -238,7 +261,7 @@ Processor-index and group-affinity queries share persistent processor identities
 
 Power requests retain a reserved IRP stack slot through requester completion. The Executive serializes set and query requests per device, defers pageable dispatch at DISPATCH_LEVEL, and shares the normal IRP cancellation path. PoFx registrations own a reusable packet with two queued set-power requests. Both execution modes cover concurrent requests, wait-wake flags, cancellation, device removal, allocation failure, and Registry-backed watchdog timing. Platform suspend and resume integration and watchdog crash-dump delivery remain open.
 
-Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 38 unresolved imports.
+Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 36 unresolved imports.
 
 Earlier builds reached ACPI and PCI DriverEntry, PCI-root AddDevice and StartDevice, resource filtering and assigned-function enumeration. A relinquished guest display completed PCI's genuine synchronized configuration probe and received a native PDO with target-derived instance Registry state. Linux-owned PCI functions appear through separate native bridge PDOs with actual identity, topology and read-only physical configuration access. Explicit ownership gates physical writes. Focused handoff testing verifies bridge removal and Linux driver reattachment.
 
@@ -466,6 +489,8 @@ The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These
 ```sh
 make seh-semantic-test
 make rtl-bitmap-semantic-test
+make handle-close-semantic-test
+make ex-work-item-semantic-test
 ```
 
 The fixture recipes invoke `clang`, `lld-link`, and `llvm-lib` from `PATH` and target `x86_64-pc-windows-msvc`.
@@ -491,6 +516,8 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 | `hal_query_semantic_test.sys` | HAL information classes, power-memory storage, SleepStudy helper, and TTM terminal and queue contracts |
 | `pnp_target_relation_test.sys` | Target-device relation IRP dispatch, callback delivery, unregister, and teardown |
 | `rtl_bitmap_semantic_test.sys` | Rtl bitmap hint/wrap semantics, range lists, RunOnce, and extended system information queries; loaded by `nt_dispatch_test` |
+| `handle_close_semantic_test.sys` | PreviousMode-sensitive close, kernel and pseudo handles, shared protection/inheritance flags, and fault recovery |
+| `ex_work_item_semantic_test.sys` | Worker admission, priority-queue ownership, blocked-backlog delivery, I/O callback self-free, and worker-exit invariants |
 
 Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, and selected Windows drivers. The combined driver graph requires an exported Registry snapshot. The standalone PCI and `partmgr.sys` forms accept it as an optional input. The test accepts `WHR2` and legacy `WHRG` snapshots.
 

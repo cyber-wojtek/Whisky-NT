@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExTryQueueWorkItem
+    ExQueueWorkItem
+    KeDelayExecutionThread
+    KeGetCurrentThread
+    KeGetCurrentIrql
+    IoCreateDevice
+    IoDeleteDevice
+    IoAllocateWorkItem
+    IoQueueWorkItem
+    IoFreeWorkItem
+    __C_specific_handler
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
+    KeEnterCriticalRegion
+    IoQueueWorkItemEx

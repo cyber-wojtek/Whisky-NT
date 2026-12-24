@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeGetCurrentThread
+    NtClose
+    ZwClose
+    ObSetHandleAttributes
+    ZwCreateDirectoryObject
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    MmGetSystemRoutineAddress
+    __C_specific_handler
+    memset

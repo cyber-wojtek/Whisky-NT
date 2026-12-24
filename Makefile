@@ -14,7 +14,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test
+.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test ex-work-item-semantic-test
 
 probe-test:
 	$(CC) -O2 -Wall -Wextra -I. probe_test.c -o probe_test
@@ -504,3 +504,14 @@ service-context-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(SERVICE_CONTEXT_TEST_CFLAGS) -c service_context_semantic_test.c -o service_context_semantic_test.obj
 	llvm-lib /def:ntoskrnl_service_context_test.def /machine:x64 /out:ntoskrnl_service_context_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no service_context_semantic_test.obj ntoskrnl_service_context_test.lib /out:service_context_semantic_test.sys
+
+.PHONY: handle-close-semantic-test
+handle-close-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(HANDLE_CLOSE_TEST_CFLAGS) -c handle_close_semantic_test.c -o handle_close_semantic_test.obj
+	llvm-lib /def:ntoskrnl_handle_close_test.def /machine:x64 /out:ntoskrnl_handle_close_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no handle_close_semantic_test.obj ntoskrnl_handle_close_test.lib /out:handle_close_semantic_test.sys
+
+ex-work-item-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(EX_WORK_ITEM_TEST_CFLAGS) -c ex_work_item_semantic_test.c -o ex_work_item_semantic_test.obj
+	llvm-lib /def:ntoskrnl_ex_work_item_test.def /machine:x64 /out:ntoskrnl_ex_work_item_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no ex_work_item_semantic_test.obj ntoskrnl_ex_work_item_test.lib /out:ex_work_item_semantic_test.sys

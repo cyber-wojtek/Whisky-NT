@@ -1176,6 +1176,7 @@ static_assert(sizeof(struct whisky_nt_rtl_balanced_node_layout) == 0x18);
 static_assert(sizeof(struct whisky_nt_rtl_rb_tree_layout) == 0x10);
 static_assert(sizeof(struct whisky_nt_klock_entry_layout) == 0x60);
 static_assert(sizeof(struct whisky_nt_kthread_layout) == 0x430);
+static_assert(offsetof(struct whisky_nt_kthread_layout, previous_mode) == 0x232);
 static_assert(offsetof(struct whisky_nt_kthread_layout, kernel_apc_disable) == 0x1e4);
 static_assert(offsetof(struct whisky_nt_kthread_layout, special_apc_disable) == 0x1e6);
 static_assert(sizeof(struct whisky_nt_ethread_layout) == 0x898);
