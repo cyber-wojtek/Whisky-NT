@@ -515,3 +515,9 @@ ex-work-item-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(EX_WORK_ITEM_TEST_CFLAGS) -c ex_work_item_semantic_test.c -o ex_work_item_semantic_test.obj
 	llvm-lib /def:ntoskrnl_ex_work_item_test.def /machine:x64 /out:ntoskrnl_ex_work_item_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no ex_work_item_semantic_test.obj ntoskrnl_ex_work_item_test.lib /out:ex_work_item_semantic_test.sys
+
+.PHONY: feature-notification-semantic-test
+feature-notification-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c feature_notification_semantic_test.c -o feature_notification_semantic_test.obj
+	llvm-lib /def:ntoskrnl_feature_notification_test.def /machine:x64 /out:ntoskrnl_feature_notification_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no feature_notification_semantic_test.obj ntoskrnl_feature_notification_test.lib /out:feature_notification_semantic_test.sys

@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlRegisterFeatureConfigurationChangeNotification
+    RtlUnregisterFeatureConfigurationChangeNotification
+    RtlQueryFeatureConfigurationChangeStamp
+    KeDelayExecutionThread
+    KeGetCurrentIrql
+    KeGetCurrentThread
+    ExGetPreviousMode
+    __C_specific_handler
+    memset

@@ -202,6 +202,14 @@ self-free and identity across waits. Its `EX_WORK_ITEM_TEST_CFLAGS` accepts
 intentional worker-exit bugchecks. Worker retirement timing and per-NUMA pool
 placement remain unverified.
 
+Feature-configuration change registrations use complete target subscription
+layouts, asynchronous shared workers, optional change-stamp comparison and
+rundown through queued and active callbacks. Image teardown retires retained
+registrations. Both-mode tests cover callback context, nested registration,
+immediate unregister, output faults and canonical `ExGetPreviousMode` reads.
+Runtime feature-configuration update services and session-mapped callback images
+remain outside the verified feature scope.
+
 The target CRT uppercase, secure-copy, tokenization and unsigned-conversion
 routines have focused normal and fault-path tests. Their access-fault tests
 exposed a shared import-boundary context defect. Caller snapshots now preserve
@@ -253,7 +261,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 10 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 8 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -491,6 +499,7 @@ make seh-semantic-test
 make rtl-bitmap-semantic-test
 make handle-close-semantic-test
 make ex-work-item-semantic-test
+make feature-notification-semantic-test
 ```
 
 The fixture recipes invoke `clang`, `lld-link`, and `llvm-lib` from `PATH` and target `x86_64-pc-windows-msvc`.
@@ -517,6 +526,7 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 | `pnp_target_relation_test.sys` | Target-device relation IRP dispatch, callback delivery, unregister, and teardown |
 | `rtl_bitmap_semantic_test.sys` | Rtl bitmap hint/wrap semantics, range lists, RunOnce, and extended system information queries; loaded by `nt_dispatch_test` |
 | `handle_close_semantic_test.sys` | PreviousMode-sensitive close, kernel and pseudo handles, shared protection/inheritance flags, and fault recovery |
+| `feature_notification_semantic_test.sys` | Feature callback context, queued/active rundown, faults and PreviousMode |
 | `ex_work_item_semantic_test.sys` | Worker admission, priority-queue ownership, blocked-backlog delivery, I/O callback self-free, and worker-exit invariants |
 
 Some tests require genuine Windows system files, including `ntoskrnl.exe`, `hal.dll`, `ntdll.dll`, `PSHED.DLL`, and selected Windows drivers. The combined driver graph requires an exported Registry snapshot. The standalone PCI and `partmgr.sys` forms accept it as an optional input. The test accepts `WHR2` and legacy `WHRG` snapshots.

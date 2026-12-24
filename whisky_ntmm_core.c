@@ -17700,6 +17700,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlQueryFeatureConfiguration(
     struct whisky_feature_configuration *configuration);
 static u64 WHISKY_NT_MS_ABI
 whisky_nt_RtlQueryFeatureConfigurationChangeStamp(void);
+static u8 WHISKY_NT_MS_ABI whisky_nt_ExGetPreviousMode(void);
+static u32 WHISKY_NT_MS_ABI
+whisky_nt_RtlRegisterFeatureConfigurationChangeNotification(
+    void *callback, void *context, const u64 *change_stamp, void **handle);
+static void WHISKY_NT_MS_ABI
+whisky_nt_RtlUnregisterFeatureConfigurationChangeNotification(void *handle);
+
 typedef int (WHISKY_NT_MS_ABI_TYPE *whisky_rtl_compare)(void *, const void *,
                                                     const void *);
 typedef void *(WHISKY_NT_MS_ABI_TYPE *whisky_rtl_allocate)(void *, size_t);
@@ -19252,6 +19259,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
       whisky_nt_RtlGetPersistedStateLocation },
     { "RtlQueryFeatureConfiguration", whisky_nt_RtlQueryFeatureConfiguration },
     { "RtlQueryFeatureConfigurationChangeStamp", whisky_nt_RtlQueryFeatureConfigurationChangeStamp },
+    { "ExGetPreviousMode", whisky_nt_ExGetPreviousMode },
+    { "RtlRegisterFeatureConfigurationChangeNotification", whisky_nt_RtlRegisterFeatureConfigurationChangeNotification },
+    { "RtlUnregisterFeatureConfigurationChangeNotification", whisky_nt_RtlUnregisterFeatureConfigurationChangeNotification },
     { "KeInitializeMutex", whisky_nt_KeInitializeMutex },
     { "KeGetCurrentThread", whisky_nt_KeGetCurrentThread },
     { "KeSaveExtendedProcessorState", whisky_nt_KeSaveExtendedProcessorState },
@@ -29789,6 +29799,255 @@ static struct whisky_feature_buffer whisky_feature_buffers[3];
 static atomic64_t whisky_feature_configuration_change_stamp = ATOMIC64_INIT(0);
 static void whisky_nt_kuser_update_shared_data(void);
 
+
+/* 19041.2965 CmFcpInitializeChangeSubscription and CmFcpWorkItemInitialize. */
+struct whisky_feature_change_work {
+    struct whisky_nt_work_queue_item_layout item;
+    u64 rundown;
+    u32 state;
+    u32 queue_type;
+    void *routine;
+    void *context;
+};
+
+struct whisky_feature_change_subscription {
+    struct list_head list;
+    struct whisky_feature_change_work work;
+    void *callback;
+    u32 flags;
+    u32 session_id;
+};
+
+static_assert(sizeof(struct whisky_feature_change_work) == 0x40);
+static_assert(offsetof(struct whisky_feature_change_work, rundown) == 0x20);
+static_assert(offsetof(struct whisky_feature_change_work, state) == 0x28);
+static_assert(offsetof(struct whisky_feature_change_work, routine) == 0x30);
+static_assert(offsetof(struct whisky_feature_change_work, context) == 0x38);
+static_assert(sizeof(struct whisky_feature_change_subscription) == 0x60);
+static_assert(offsetof(struct whisky_feature_change_subscription, work) == 0x10);
+static_assert(offsetof(struct whisky_feature_change_subscription, callback) == 0x50);
+static_assert(offsetof(struct whisky_feature_change_subscription, flags) == 0x58);
+static_assert(offsetof(struct whisky_feature_change_subscription, session_id) == 0x5c);
+
+struct whisky_feature_change_registration {
+    struct list_head list;
+    struct whisky_feature_change_subscription *subscription;
+    struct whisky_nt_image *owner;
+    struct whisky_nt_image *callback_image;
+};
+
+static LIST_HEAD(whisky_feature_change_registrations);
+static LIST_HEAD(whisky_feature_change_subscriptions);
+
+static void WHISKY_NT_MS_ABI whisky_feature_change_invoke(
+    void *parameter, void *callback_context)
+{
+    struct whisky_feature_change_work *work = parameter;
+    struct whisky_feature_change_subscription *subscription =
+        container_of(work, struct whisky_feature_change_subscription, work);
+    struct whisky_nt_image *image = whisky_find_image_containing_get(
+        (unsigned long)subscription->callback);
+    struct whisky_task_context *context = whisky_find_task_context_get(current);
+    struct whisky_nt_xstate_frame *frame = context->driver_xstate;
+    struct whisky_nt_image *previous_image = frame->image;
+    unsigned int depth;
+
+    WRITE_ONCE(frame->image, image);
+    depth = whisky_nt_callback_enter();
+    whisky_call_nt_ex_work_item(subscription->callback, callback_context);
+    whisky_nt_callback_leave(depth);
+    WRITE_ONCE(frame->image, previous_image);
+    whisky_image_put(image);
+    whisky_context_put(context);
+}
+
+static void WHISKY_NT_MS_ABI whisky_feature_change_worker(void *parameter)
+{
+    struct whisky_feature_change_work *work = parameter;
+    u32 state;
+
+    whisky_nt_xstate_suspend();
+    for (;;) {
+        state = READ_ONCE(work->state);
+        if (state & 2) {
+            whisky_nt_work_item_routine routine = work->routine;
+
+            /* Clear pending before callback entry. A publication during the
+             * callback sets it again for this worker's next iteration. */
+            atomic_andnot(2, (atomic_t *)&work->state);
+            routine(work, work->context);
+            continue;
+        }
+        if (cmpxchg(&work->state, state, state & ~1U) == state)
+            break;
+    }
+    whisky_nt_ExReleaseRundownProtection(&work->rundown);
+    whisky_nt_xstate_resume();
+}
+
+static void whisky_feature_queue_change(
+    struct whisky_feature_change_subscription *subscription)
+{
+    struct whisky_feature_change_work *work = &subscription->work;
+
+    if (!(xchg(&work->state, 3) & 1)) {
+        whisky_nt_ExAcquireRundownProtection(&work->rundown);
+        whisky_nt_ExQueueWorkItem(&work->item, work->queue_type);
+    }
+}
+
+static void whisky_feature_change_retire(
+    struct whisky_feature_change_registration *registration)
+{
+    struct whisky_feature_change_subscription *subscription =
+        registration->subscription;
+
+    whisky_nt_ExWaitForRundownProtectionRelease(&subscription->work.rundown);
+    whisky_nt_ExRundownCompleted(&subscription->work.rundown);
+    whisky_image_release_callback(registration->callback_image);
+    whisky_image_put(registration->owner);
+    whisky_nt_pool_free(subscription, 0, false,
+                        (unsigned long)__builtin_return_address(0));
+    kfree(registration);
+}
+
+static void whisky_feature_change_cleanup_image(struct whisky_nt_image *image)
+{
+    struct whisky_feature_change_registration *registration, *found;
+
+    for (;;) {
+        found = NULL;
+        mutex_lock(&whisky_feature_lock);
+        list_for_each_entry(registration, &whisky_feature_change_registrations, list) {
+            if (!image || registration->owner == image ||
+                registration->callback_image == image) {
+                list_del(&registration->list);
+                list_del(&registration->subscription->list);
+                found = registration;
+                break;
+            }
+        }
+        mutex_unlock(&whisky_feature_lock);
+        if (!found)
+            return;
+        whisky_feature_change_retire(found);
+    }
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_ExGetPreviousMode(void)
+{
+    struct whisky_task_context *context;
+    struct whisky_nt_ethread_layout *thread;
+    u8 mode;
+
+    rcu_read_lock();
+    context = whisky_find_task_context_rcu(current);
+    if (!context || !context->kpcr) {
+        rcu_read_unlock();
+        whisky_nt_bugcheck(0x139, (unsigned long)current);
+    }
+    thread = READ_ONCE(context->kpcr->kpcr.prcb.current_thread);
+    mode = READ_ONCE(thread->tcb.previous_mode);
+    rcu_read_unlock();
+    return mode;
+}
+
+static u32 WHISKY_NT_MS_ABI
+whisky_nt_RtlRegisterFeatureConfigurationChangeNotification(
+    void *callback, void *context, const u64 *change_stamp, void **handle)
+{
+    struct whisky_feature_change_registration *registration;
+    struct whisky_feature_change_subscription *subscription;
+    const void *fault = NULL;
+    u64 stamp;
+    u64 observed_stamp;
+    bool faulted = false;
+    bool write_fault = false;
+    u8 irql = whisky_nt_KeGetCurrentIrql();
+
+    if (irql > 1)
+        whisky_nt_KeBugCheckEx(0xa,
+            (unsigned long)whisky_nt_RtlQueryFeatureConfiguration, irql, 0,
+            (unsigned long)__builtin_return_address(0));
+    whisky_nt_xstate_suspend();
+    registration = kzalloc(sizeof(*registration), GFP_KERNEL);
+    if (!registration)
+        goto no_memory;
+    subscription = whisky_nt_pool_allocate(WHISKY_NT_POOL_PAGED,
+        sizeof(*subscription), 0x63466d43);
+    if (!subscription) {
+        kfree(registration);
+        goto no_memory;
+    }
+    memset(subscription, 0, sizeof(*subscription));
+    subscription->work.item.worker_routine = whisky_feature_change_worker;
+    subscription->work.item.parameter = &subscription->work;
+    subscription->work.routine = whisky_feature_change_invoke;
+    subscription->work.queue_type = 4;
+    subscription->work.context = context;
+    subscription->callback = callback;
+    registration->subscription = subscription;
+    registration->owner = whisky_nt_active_execution_image_get();
+    /* The target accepts the callback pointer without probing it. Retain a
+     * known executable image when present, without changing that validation. */
+    whisky_image_claim_callback(callback, &registration->callback_image);
+    mutex_lock(&whisky_feature_lock);
+    list_add_tail(&subscription->list, &whisky_feature_change_subscriptions);
+    list_add_tail(&registration->list, &whisky_feature_change_registrations);
+    mutex_unlock(&whisky_feature_lock);
+    if (change_stamp) {
+        observed_stamp = atomic64_read(&whisky_feature_configuration_change_stamp);
+        if (copy_from_kernel_nofault(&stamp, change_stamp, sizeof(stamp))) {
+            fault = change_stamp;
+            faulted = true;
+        } else if (stamp != observed_stamp)
+            whisky_feature_queue_change(subscription);
+    }
+    if (!faulted && whisky_copy_to_kernel_nofault(handle, &subscription,
+                                                  sizeof(subscription))) {
+        fault = handle;
+        faulted = true;
+        write_fault = true;
+    }
+    whisky_nt_xstate_resume();
+    if (faulted)
+        whisky_nt_raise_access_violation(fault, write_fault);
+    return WHISKY_NT_STATUS_SUCCESS;
+
+no_memory:
+    whisky_nt_xstate_resume();
+    return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static void WHISKY_NT_MS_ABI
+whisky_nt_RtlUnregisterFeatureConfigurationChangeNotification(void *handle)
+{
+    struct whisky_feature_change_registration *registration, *found = NULL;
+
+    whisky_nt_xstate_suspend();
+    mutex_lock(&whisky_feature_lock);
+    list_for_each_entry(registration, &whisky_feature_change_registrations, list) {
+        if (registration->subscription == handle) {
+            list_del(&registration->list);
+            list_del(&registration->subscription->list);
+            found = registration;
+            break;
+        }
+    }
+    mutex_unlock(&whisky_feature_lock);
+    if (!found) {
+        struct list_head links;
+
+        if (copy_from_kernel_nofault(&links, handle, sizeof(links))) {
+            whisky_nt_xstate_resume();
+            whisky_nt_raise_access_violation(handle, false);
+        }
+        whisky_nt_KeBugCheckEx(0x139, 3, 0, 0, 0);
+    }
+    whisky_feature_change_retire(found);
+    whisky_nt_xstate_resume();
+}
+
 struct whisky_feature_builder {
     void *records;
     u32 count;
@@ -30088,6 +30347,12 @@ static int whisky_feature_initialize(void)
     memcpy(whisky_feature_buffers, buffers, sizeof(buffers));
     atomic64_set(&whisky_feature_configuration_change_stamp, 1);
     whisky_feature_initialized = true;
+    {
+        struct whisky_feature_change_registration *registration;
+
+        list_for_each_entry(registration, &whisky_feature_change_registrations, list)
+            whisky_feature_queue_change(registration->subscription);
+    }
     publish_stamp = true;
     pr_info("whisky_ntmm: feature boot snapshot configurations=%u subscriptions=%u stamp=1\n",
             configurations.count, subscriptions.count);
@@ -30106,6 +30371,7 @@ unlock:
 
 static void whisky_feature_cleanup(void)
 {
+    whisky_feature_change_cleanup_image(NULL);
     mutex_lock(&whisky_feature_lock);
     kvfree(whisky_feature_buffers[0].data);
     kvfree(whisky_feature_buffers[2].data);
@@ -39325,6 +39591,7 @@ retry_lookup:
             whisky_nt_callback_cleanup_image(image);
             whisky_nt_process_notify_cleanup_image(image);
             whisky_etw_cleanup_image(image);
+            whisky_feature_change_cleanup_image(image);
             whisky_nt_entropy_timing_cleanup_image(image);
             whisky_nt_hal_cleanup_image(image);
             whisky_nt_sleepstudy_cleanup_image(image);
@@ -43203,6 +43470,7 @@ static void whisky_discard_driver_object(struct whisky_nt_object *object,
         whisky_nt_timer2_cleanup_image(object->native_image);
         whisky_bugcheck_callback_unregister_image(object->native_image);
         whisky_etw_cleanup_image(object->native_image);
+        whisky_feature_change_cleanup_image(object->native_image);
         whisky_nt_whea_cleanup_image(object->native_image);
         whisky_nt_callback_cleanup_image(object->native_image);
         whisky_nt_process_notify_cleanup_image(object->native_image);
