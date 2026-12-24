@@ -116,6 +116,8 @@ static struct whisky_nt_pnp_device_node *whisky_nt_linux_pci_get_node(
     whisky_nt_pnp_native_initialize(node);
     node->device_object = whisky_reference_native_body(pdo, WHISKY_NT_OBJECT_DEVICE);
     node->host_pci_device = pci_dev_get(device);
+    if (device)
+        node->native.numa_node_index = dev_to_node(&device->dev);
     node->parent_node = whisky_nt_pnp_node_get(parent);
     node->linux_pci_bridge = true;
     node->is_pdo = true;

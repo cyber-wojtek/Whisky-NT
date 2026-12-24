@@ -829,13 +829,45 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
                                         sizeof(numa_relationship),
                                         &returned_length);
     if (status || returned_length < 48 ||
-        *(ULONG *)numa_relationship != 1 ||
-        *(ULONG *)(numa_relationship + 4) != returned_length ||
-        *(ULONG *)(numa_relationship + 8) != 0 ||
-        *(uint16_t *)(numa_relationship + 30) != 1 ||
-        *(uint16_t *)(numa_relationship + 40) != 0 ||
-        *(uint64_t *)(numa_relationship + 32) == 0)
+        returned_length > sizeof(numa_relationship))
         return (NTSTATUS)0xc002000a;
+    uint64_t numa_masks[20] = {};
+    ULONG numa_offset = 0;
+    while (numa_offset < returned_length) {
+        const UCHAR *record = numa_relationship + numa_offset;
+        ULONG record_size;
+        USHORT group_count;
+
+        /* Each NUMA record has its own Size. ReturnLength spans all nodes. */
+        if (returned_length - numa_offset < 32)
+            return (NTSTATUS)0xc002000a;
+        record_size = *(const ULONG *)(record + 4);
+        group_count = *(const USHORT *)(record + 30);
+        if (*(const ULONG *)record != 1 ||
+            record_size != 32U + group_count * 16U ||
+            record_size > returned_length - numa_offset)
+            return (NTSTATUS)0xc002000a;
+        for (unsigned index = 12; index < 30; ++index)
+            if (record[index])
+                return (NTSTATUS)0xc002000a;
+        for (unsigned index = 0; index < group_count; ++index) {
+            const UCHAR *affinity = record + 32 + index * 16;
+            USHORT group = *(const USHORT *)(affinity + 8);
+            uint64_t mask = *(const uint64_t *)affinity;
+
+            if (group >= sizeof(numa_masks) / sizeof(numa_masks[0]) ||
+                (numa_masks[group] & mask))
+                return (NTSTATUS)0xc002000a;
+            for (unsigned reserved = 10; reserved < 16; ++reserved)
+                if (affinity[reserved])
+                    return (NTSTATUS)0xc002000a;
+            numa_masks[group] |= mask;
+        }
+        numa_offset += record_size;
+    }
+    for (unsigned group = 0; group < sizeof(numa_masks) / sizeof(numa_masks[0]); ++group)
+        if (numa_masks[group] != KeQueryGroupAffinity(group))
+            return (NTSTATUS)0xc002000a;
 
     memset(topology_relationship, 0, sizeof(topology_relationship));
     relationship = 0;

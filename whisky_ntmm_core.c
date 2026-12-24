@@ -7127,6 +7127,8 @@ static_assert(offsetof(struct whisky_nt_device_node_layout, physical_device_obje
 static_assert(offsetof(struct whisky_nt_device_node_layout, fx_remove_event) == 0x60);
 static_assert(offsetof(struct whisky_nt_device_node_layout, state) == 0x12c);
 static_assert(offsetof(struct whisky_nt_device_node_layout, resource_requirements) == 0x1b8);
+static_assert(offsetof(struct whisky_nt_device_node_layout, flags) == 0x18c);
+static_assert(offsetof(struct whisky_nt_device_node_layout, numa_node_index) == 0x294);
 static_assert(offsetof(struct whisky_nt_device_node_layout, target_device_notify) == 0x1d8);
 static_assert(offsetof(struct whisky_nt_device_node_layout, dock_info.list_entry) == 0x240);
 static_assert(offsetof(struct whisky_nt_device_node_layout, directed_drips_state.flags) == 0x2f8);
@@ -11116,6 +11118,43 @@ release_node:
     return result;
 }
 
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalGetProcessorIdByNtNumber(
+    u32 processor_index, u32 *processor_id);
+static u16 WHISKY_NT_MS_ABI whisky_nt_KeQueryHighestNodeNumber(void);
+
+/* Exact 0x76f810/0x8449e6 reads the PDO devnode directly. The two highest
+ * ULONG values mean unspecified, and only a single-node system defaults to
+ * node zero. Known values are returned as USHORT without range validation. */
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceNumaNode(
+    void *physical_device, u16 *node_number)
+{
+    struct whisky_nt_pnp_device_node *node;
+    u32 index;
+    bool invalid;
+    u16 result;
+
+    if (!physical_device)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    node = whisky_nt_pnp_node_from_device(physical_device);
+    if (!node)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    invalid = READ_ONCE(node->native.flags) & 0x20000;
+    index = READ_ONCE(node->native.numa_node_index);
+    whisky_nt_pnp_node_put(node);
+    if (invalid)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (index >= U32_MAX - 1) {
+        if (whisky_nt_KeQueryHighestNodeNumber())
+            return WHISKY_NT_STATUS_NOT_FOUND;
+        result = 0;
+    } else {
+        result = (u16)index;
+    }
+    if (whisky_copy_to_kernel_nofault(node_number, &result, sizeof(result)))
+        whisky_nt_raise_access_violation(node_number, true);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDevicePropertyData(
     void *device_body, const struct whisky_nt_devprop_key *property_key,
     u32 locale_id, u32 flags, u32 buffer_size, void *buffer,
@@ -12527,6 +12566,8 @@ static int whisky_nt_pnp_capture_pci_root(
         return -ENODEV;
     }
     node->host_pci_bus = root->bus;
+    if (dev_to_node(&root->bus->dev) >= 0)
+        node->native.numa_node_index = dev_to_node(&root->bus->dev);
     cap->osc_feature_support = root->osc_support_set & 0x1f;
     /* Linux retains platform bus/hotplug/PME/AER management. The bridge has
      * made no Windows _OSC control request and grants no such ownership. */
@@ -12684,6 +12725,7 @@ static struct whisky_nt_pnp_device_node *whisky_nt_pnp_host_pci_root_get(
     node->is_pdo = true;
     node->host_acpi_bridge = true;
     node->host_acpi_device = adev;
+    node->native.numa_node_index = dev_to_node(&adev->dev);
     node->host_acpi_handle = adev->handle;
     adev = NULL;
     node->parent_node = whisky_nt_pnp_node_get(parent);
@@ -18448,6 +18490,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeStallExecutionProcessor", whisky_nt_KeStallExecutionProcessor },
     { "RtlTimeToTimeFields", whisky_nt_RtlTimeToTimeFields },
     { "RtlTimeFieldsToTime", whisky_nt_RtlTimeFieldsToTime },
+    { "HalGetProcessorIdByNtNumber", whisky_nt_HalGetProcessorIdByNtNumber },
     { "KeQueryHighestNodeNumber", whisky_nt_KeQueryHighestNodeNumber },
     { "KeQueryNodeActiveAffinity", whisky_nt_KeQueryNodeActiveAffinity },
     { "RtlIntegerToUnicodeString", whisky_nt_RtlIntegerToUnicodeString },
@@ -18538,6 +18581,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoUnregisterPlugPlayNotificationEx", whisky_nt_IoUnregisterPlugPlayNotificationEx },
     { "IoSetDevicePropertyData", whisky_nt_IoSetDevicePropertyData },
     { "IoGetDevicePropertyData", whisky_nt_IoGetDevicePropertyData },
+    { "IoGetDeviceNumaNode", whisky_nt_IoGetDeviceNumaNode },
     { "IoConnectInterruptEx", whisky_nt_IoConnectInterruptEx },
     { "IoDisconnectInterruptEx", whisky_nt_IoDisconnectInterruptEx },
     { "IoInvalidateDeviceRelations", whisky_nt_IoInvalidateDeviceRelations },
@@ -32640,6 +32684,30 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetProcessorNumberFromIndex(
     };
     if (whisky_copy_to_kernel_nofault(processor_number, &value, sizeof(value)))
         whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+/* Exact 0x3770c0 preserves output on an invalid index or an identity
+ * that has not started. Processor offlining retains the started identity. */
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalGetProcessorIdByNtNumber(
+    u32 processor_index, u32 *processor_id)
+{
+    struct whisky_nt_processor_number_layout number;
+    u32 result;
+    u32 status;
+
+    if (processor_index >= nr_cpu_ids)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    status = whisky_nt_KeGetProcessorNumberFromIndex(processor_index, &number);
+    if (status)
+        return status;
+    if (!cpu_present(processor_index) || !cpu_data(processor_index).initialized)
+        return WHISKY_NT_STATUS_NOT_FOUND;
+    result = cpu_physical_id(processor_index);
+    if (result == BAD_APICID)
+        return WHISKY_NT_STATUS_NOT_FOUND;
+    if (whisky_copy_to_kernel_nofault(processor_id, &result, sizeof(result)))
+        whisky_nt_raise_access_violation(processor_id, true);
     return WHISKY_NT_STATUS_SUCCESS;
 }
 

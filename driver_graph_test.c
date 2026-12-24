@@ -1060,6 +1060,14 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getenv("WHISKY_STANDALONE_PE")) {
+        if (getenv("WHISKY_STANDALONE_HAL")) {
+            stage(fd, gateway, "ntoskrnl.exe", kernel_data, kernel_size,
+                  WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER,
+                  &kernel, "\\SystemRoot\\System32\\ntoskrnl.exe");
+            stage(fd, gateway, "hal.dll", hal_data, hal_size,
+                  WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER,
+                  &hal, "\\SystemRoot\\System32\\hal.dll");
+        }
         if (registry_snapshot)
             stage_registry_snapshot(fd, gateway, registry_snapshot);
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
@@ -1113,6 +1121,11 @@ int main(int argc, char **argv)
         }
         if (fixture.image_id && ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &fixture.image_id))
             passed = false;
+        if (hal.image_id && unload_image(fd, &hal.image_id, "hal.dll"))
+            passed = false;
+        if (kernel.image_id && unload_image(fd, &kernel.image_id, "ntoskrnl.exe"))
+            passed = false;
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
             prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
             passed = false;

@@ -491,3 +491,10 @@ calendar-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c calendar_semantic_test.c -o calendar_semantic_test.obj
 	llvm-lib /def:ntoskrnl_calendar_test.def /machine:x64 /out:ntoskrnl_calendar_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no calendar_semantic_test.obj ntoskrnl_calendar_test.lib /out:calendar_semantic_test.sys
+
+.PHONY: topology-semantic-test
+topology-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(TOPOLOGY_TEST_CFLAGS) -c topology_semantic_test.c -o topology_semantic_test.obj
+	llvm-lib /def:ntoskrnl_topology_test.def /machine:x64 /out:ntoskrnl_topology_test.lib
+	llvm-lib /def:hal_topology_test.def /machine:x64 /out:hal_topology_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no topology_semantic_test.obj ntoskrnl_topology_test.lib hal_topology_test.lib /out:topology_semantic_test.sys

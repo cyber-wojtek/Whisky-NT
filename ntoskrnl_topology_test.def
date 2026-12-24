@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoGetDeviceNumaNode
+    KeQueryHighestNodeNumber
+    IoCreateDevice
+    IoReportDetectedDevice
+    IoDeleteDevice
+    __C_specific_handler
+    KeGetCurrentProcessorNumberEx
+    KeQueryMaximumProcessorCountEx
+    KeQueryActiveProcessorCountEx
+    KeIpiGenericCall
