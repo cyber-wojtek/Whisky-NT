@@ -12460,16 +12460,37 @@ whisky_nt_dependency_find_binding_locked(
     return NULL;
 }
 
+static bool whisky_nt_dependency_reaches_locked(
+    struct whisky_nt_dependency_set *source,
+    struct whisky_nt_dependency_set *target, unsigned int depth)
+{
+    struct whisky_nt_dependency_binding *binding;
+
+    if (source == target)
+        return true;
+    if (depth >= 128)
+        return true;
+    list_for_each_entry(binding, &source->bindings_a, source_node)
+        if (whisky_nt_dependency_reaches_locked(binding->target_set, target,
+                                                depth + 1))
+            return true;
+    return false;
+}
+
 static struct whisky_nt_dependency_binding *whisky_nt_dependency_bind_locked(
     struct whisky_nt_dependency_set *source,
-    struct whisky_nt_dependency_set *target)
+    struct whisky_nt_dependency_set *target, u32 flags)
 {
     struct whisky_nt_dependency_binding *binding;
 
     lockdep_assert_held(&whisky_nt_dependency_lock);
     binding = whisky_nt_dependency_find_binding_locked(source, target);
-    if (binding)
+    if (binding) {
+        binding->reserved30 |= flags;
         return binding;
+    }
+    if (whisky_nt_dependency_reaches_locked(target, source, 0))
+        return ERR_PTR(-ELOOP);
     binding = kzalloc(sizeof(*binding), GFP_KERNEL);
     if (!binding)
         return NULL;
@@ -12478,6 +12499,7 @@ static struct whisky_nt_dependency_binding *whisky_nt_dependency_bind_locked(
     INIT_LIST_HEAD(&binding->auxiliary_node);
     binding->source_set = source;
     binding->target_set = target;
+    binding->reserved30 = flags;
     list_add_tail(&binding->source_node, &source->bindings_a);
     list_add_tail(&binding->target_node, &target->bindings_b);
     source->references++;
@@ -12540,7 +12562,7 @@ static u32 whisky_nt_dependency_add(void *device_body,
                 target_set, identifier, identifier_length, 0,
                 &target_record_created);
         if (!source_record || !target_record ||
-            !whisky_nt_dependency_bind_locked(source_set, target_set)) {
+            !whisky_nt_dependency_bind_locked(source_set, target_set, 1)) {
             if (target_record_created) {
                 list_del_init(&target_record->node);
                 whisky_nt_dependency_record_free(target_record);
@@ -12569,6 +12591,170 @@ unlock:
     whisky_object_put(device);
     kfree(identifier);
     return status;
+}
+
+
+static u32 whisky_nt_dependency_reference_device(void *body,
+    struct whisky_nt_object **object)
+{
+    *object = whisky_reference_native_body_state(body,
+                                                  WHISKY_NT_OBJECT_DEVICE, true);
+    return *object ? WHISKY_NT_STATUS_SUCCESS : WHISKY_NT_STATUS_NO_SUCH_DEVICE;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetDependency(
+    void *device_body, void *target_body, u32 flags)
+{
+    struct whisky_nt_object *device = NULL, *target = NULL;
+    struct whisky_nt_dependency_set *source_set, *target_set;
+    struct whisky_nt_dependency_binding *binding;
+    u32 status = WHISKY_NT_STATUS_SUCCESS;
+
+    if (!device_body || !target_body || !(flags & 3) || (flags & ~3))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (device_body == target_body)
+        return WHISKY_NT_STATUS_UNSUCCESSFUL;
+    status = whisky_nt_dependency_reference_device(device_body, &device);
+    if (status)
+        return status;
+    status = whisky_nt_dependency_reference_device(target_body, &target);
+    if (status) {
+        whisky_object_put(device);
+        return status;
+    }
+    mutex_lock(&whisky_nt_dependency_lock);
+    source_set = whisky_nt_dependency_set_locked(device);
+    target_set = whisky_nt_dependency_set_locked(target);
+    if (!source_set || !target_set)
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    else {
+        binding = whisky_nt_dependency_bind_locked(source_set, target_set, flags);
+        if (IS_ERR(binding))
+            status = PTR_ERR(binding) == -ELOOP ?
+                WHISKY_NT_STATUS_UNSUCCESSFUL :
+                WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        else if (!binding)
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    mutex_unlock(&whisky_nt_dependency_lock);
+    whisky_object_put(target);
+    whisky_object_put(device);
+    if (!status)
+        whisky_nt_pnp_wake_worker();
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoDuplicateDependency(
+    void *source_body, void *target_body)
+{
+    struct whisky_nt_object *source = NULL, *target = NULL;
+    struct whisky_nt_dependency_set *source_set, *target_set;
+    struct whisky_nt_dependency_record *record;
+    struct whisky_nt_dependency_binding *binding;
+    struct whisky_nt_dependency_set *dependency_set;
+    u32 status = WHISKY_NT_STATUS_SUCCESS;
+
+    if (!source_body || !target_body)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    status = whisky_nt_dependency_reference_device(source_body, &source);
+    if (status)
+        return status;
+    status = whisky_nt_dependency_reference_device(target_body, &target);
+    if (status) {
+        whisky_object_put(source);
+        return status;
+    }
+    mutex_lock(&whisky_nt_dependency_lock);
+    source_set = source->dependency_set;
+    target_set = whisky_nt_dependency_set_locked(target);
+    if (!target_set) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto duplicate_unlock;
+    }
+    if (source_set) {
+        list_for_each_entry(record, &source_set->descriptors, node) {
+            if (record->type != 1 || !record->descriptor)
+                continue;
+            if (!whisky_nt_dependency_add_record_locked(
+                    target_set, record->descriptor->buffer,
+                    record->descriptor->length, record->reserved_flags, NULL)) {
+                status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+                goto duplicate_unlock;
+            }
+        }
+        list_for_each_entry(binding, &source_set->bindings_a, source_node) {
+            dependency_set = binding->target_set;
+            if (dependency_set == target_set)
+                continue;
+            if (IS_ERR(whisky_nt_dependency_bind_locked(
+                    target_set, dependency_set, (u32)binding->reserved30))) {
+                status = WHISKY_NT_STATUS_UNSUCCESSFUL;
+                goto duplicate_unlock;
+            }
+        }
+    }
+duplicate_unlock:
+    mutex_unlock(&whisky_nt_dependency_lock);
+    whisky_object_put(target);
+    whisky_object_put(source);
+    if (!status)
+        whisky_nt_pnp_wake_worker();
+    return status;
+}
+
+static bool whisky_nt_dependency_test_locked(
+    struct whisky_nt_dependency_set *source,
+    struct whisky_nt_dependency_set *target, u32 *count, u32 *flags,
+    unsigned int depth)
+{
+    struct whisky_nt_dependency_binding *binding;
+    if (source == target)
+        return false;
+    if (depth >= 128)
+        return false;
+    list_for_each_entry(binding, &source->bindings_a, source_node) {
+        if (binding->target_set == target) {
+            ++*count;
+            *flags |= (u32)binding->reserved30;
+            return true;
+        }
+        if (whisky_nt_dependency_test_locked(binding->target_set, target,
+                                             count, flags, depth + 1))
+            return true;
+    }
+    return false;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoTestDependency(
+    void *source_body, void *target_body, u32 *count, u32 *flags)
+{
+    struct whisky_nt_object *source = NULL, *target = NULL;
+    struct whisky_nt_dependency_set *source_set, *target_set;
+    u32 status;
+
+    if (!source_body || !target_body || !count || !flags ||
+        source_body == target_body)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    status = whisky_nt_dependency_reference_device(source_body, &source);
+    if (status)
+        return status;
+    status = whisky_nt_dependency_reference_device(target_body, &target);
+    if (status) {
+        whisky_object_put(source);
+        return status;
+    }
+    *count = 0;
+    *flags = 0;
+    mutex_lock(&whisky_nt_dependency_lock);
+    source_set = source->dependency_set;
+    target_set = target->dependency_set;
+    if (source_set && target_set)
+        whisky_nt_dependency_test_locked(source_set, target_set,
+                                         count, flags, 0);
+    mutex_unlock(&whisky_nt_dependency_lock);
+    whisky_object_put(target);
+    whisky_object_put(source);
+    return WHISKY_NT_STATUS_SUCCESS;
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
@@ -16904,6 +17090,12 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
     u32 flags);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoResolveDependency(
     const struct whisky_nt_kernel_unicode_string *dependency, void *device);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetDependency(
+    void *device, void *target, u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoDuplicateDependency(
+    void *source, void *target);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoTestDependency(
+    void *source, void *target, u32 *count, u32 *flags);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateWorkItem(void *device);
 static void WHISKY_NT_MS_ABI whisky_nt_ExAcquirePushLockExclusiveEx(
     void *push_lock, u32 flags);
@@ -18997,6 +19189,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoReportRootDevice", whisky_nt_IoReportRootDevice },
     { "IoReserveDependency", whisky_nt_IoReserveDependency },
     { "IoResolveDependency", whisky_nt_IoResolveDependency },
+    { "IoSetDependency", whisky_nt_IoSetDependency },
+    { "IoDuplicateDependency", whisky_nt_IoDuplicateDependency },
+    { "IoTestDependency", whisky_nt_IoTestDependency },
     { "IoAllocateWorkItem", whisky_nt_IoAllocateWorkItem },
     { "ExAcquirePushLockExclusiveEx", whisky_nt_ExAcquirePushLockExclusiveEx },
     { "ExAcquirePushLockSharedEx", whisky_nt_ExAcquirePushLockSharedEx },
