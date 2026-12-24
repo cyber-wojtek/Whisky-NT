@@ -12828,6 +12828,40 @@ static DEFINE_SPINLOCK(whisky_wmi_lock);
 static struct whisky_wmi_registration *whisky_wmi_find_registration_locked(void *device_body);
 static void whisky_wmi_registration_put(struct whisky_wmi_registration *registration);
 
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalGetMessageRoutingInfo(
+    const void *input_pointer, void *output_pointer)
+{
+    const u8 *input = input_pointer;
+    u8 *output = output_pointer;
+    u32 version, flags, field28, field2c;
+    u16 field18, field30;
+
+    if (!input || !output ||
+        copy_from_kernel_nofault(&version, input, sizeof(version)))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (version > 1)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (copy_from_kernel_nofault(&flags, input + 0x20, sizeof(flags)) ||
+        copy_from_kernel_nofault(&field28, input + 0x28, sizeof(field28)) ||
+        copy_from_kernel_nofault(&field2c, input + 0x2c, sizeof(field2c)) ||
+        copy_from_kernel_nofault(&field18, input + 0x18, sizeof(field18)) ||
+        copy_from_kernel_nofault(&field30, input + 0x30, sizeof(field30)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    /* The target's provider fills the versioned routing record. Preserve the
+     * complete published prefix and leave future extension bytes zero. */
+    if (whisky_copy_to_kernel_nofault(output, (u8[0x60]){}, 0x60))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    *(u32 *)(output + 0x00) = 1;
+    *(u32 *)(output + 0x08) = 1;
+    *(u32 *)(output + 0x50) = field2c;
+    *(u32 *)(output + 0x54) = field28;
+    *(u32 *)(output + 0x58) = field30;
+    *(u32 *)(output + 0x5c) = flags;
+    (void)field18;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 static bool whisky_nt_thermal_support(void *context, u32 type)
 {
     void *provider = NULL;
@@ -12932,6 +12966,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_DbgCommandString(const char *command,
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoWMIExecuteMethod(
     void *device, const struct whisky_nt_kernel_unicode_string *guid,
     u32 method_id, u32 input_length, u32 *output_length, void *buffer);
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalGetMessageRoutingInfo(
+    const void *input, void *output);
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
     void *device, const struct whisky_nt_kernel_unicode_string *dependency,
@@ -19446,6 +19482,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoWMIDeviceObjectToProviderId", whisky_nt_IoWMIDeviceObjectToProviderId },
     { "IoWMIWriteEvent", whisky_nt_IoWMIWriteEvent },
     { "IoWMIExecuteMethod", whisky_nt_IoWMIExecuteMethod },
+    { "HalGetMessageRoutingInfo", whisky_nt_HalGetMessageRoutingInfo },
     { "WmiQueryTraceInformation", whisky_nt_WmiQueryTraceInformation },
     { "WmiTraceMessage", whisky_nt_WmiTraceMessage },
     { "WmiTraceMessageVa", whisky_nt_WmiTraceMessageVa },
