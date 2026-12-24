@@ -224,4 +224,9 @@ bool whisky_nt_get_stack_limits(unsigned long stack_pointer,
                                  unsigned long *low_limit,
                                  unsigned long *high_limit);
 
+/* Shared Executive frontends raise from an owned import caller record. */
+struct whisky_seh_context *whisky_nt_seh_import_exception_context(void);
+__noreturn void whisky_seh_raise_import_exception(
+    struct whisky_seh_exception_record *record);
+
 #endif

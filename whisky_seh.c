@@ -596,7 +596,9 @@ void whisky_seh_cleanup(void)
     rcu_barrier();
 }
 
-extern __noreturn void WHISKY_SEH_MS_ABI whisky_seh_restore_context_asm(
+/* The assembly transfers through RET on the restored PE stack. Retain the
+ * defensive fatal guard for an unexpected return on the C caller's stack. */
+extern void WHISKY_SEH_MS_ABI whisky_seh_restore_context_asm(
     struct whisky_seh_context *context, void *xsave_area,
     u64 xstate_mask, void *allocation);
 extern s32 whisky_seh_call_scope_filter(
@@ -1297,12 +1299,22 @@ bool whisky_seh_step_image_frame(struct whisky_seh_context *context, u64 image_b
                                      context, NULL, NULL, NULL, NULL, 0) == 0;
 }
 
+/* Keep the optional capture off the common dispatch frame. Nested filters
+ * retain every enclosing dispatcher frame on the Linux task stack. */
+static noinline bool whisky_seh_dispatch_captured_context(
+    struct whisky_seh_exception_record *record)
+{
+    struct whisky_seh_context context;
+
+    whisky_seh_RtlCaptureContext(&context);
+    return whisky_seh_RtlDispatchException(record, &context);
+}
+
 bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(
     struct whisky_seh_exception_record *record,
     struct whisky_seh_context *context)
 {
     struct whisky_seh_unwind_history_table *history;
-    struct whisky_seh_context local;
     struct whisky_seh_context *walk_context;
     size_t context_size;
     u32 depth = 0;
@@ -1310,14 +1322,12 @@ bool WHISKY_SEH_MS_ABI whisky_seh_RtlDispatchException(
 
     if (!record)
         return false;
+    if (!context)
+        return whisky_seh_dispatch_captured_context(record);
     history = kzalloc(sizeof(*history), whisky_seh_allocation_flags());
     if (!history)
         return false;
     history->low_address = U64_MAX;
-    if (!context) {
-        whisky_seh_RtlCaptureContext(&local);
-        context = &local;
-    }
     if (!whisky_seh_context_size(context, &context_size)) {
         kfree(history);
         return false;
@@ -1864,4 +1874,16 @@ __noreturn void WHISKY_SEH_MS_ABI whisky_seh_ExRaiseExceptionImpl(
     }
     whisky_seh_RtlRestoreContext(context, record);
     __builtin_trap();
+}
+
+__noreturn void whisky_seh_raise_import_exception(
+    struct whisky_seh_exception_record *record)
+{
+    struct whisky_seh_context *context =
+        whisky_nt_seh_import_exception_context();
+
+    if (!context)
+        panic("Whisky Executive exception has no import caller");
+    whisky_seh_RtlCaptureContext(context);
+    whisky_seh_ExRaiseExceptionImpl(record, context);
 }

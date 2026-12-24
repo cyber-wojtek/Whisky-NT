@@ -164,11 +164,17 @@ STACK_FRAME_NON_STANDARD whisky_nt_fs_ensure
 
 /* Called after the import thunk has saved its argument registers and R12.
  * R11 is the nesting index and R12 is KPCR. Keep R11 for the thunk's publish
- * step. The PE caller's post-call RSP is above both return addresses. */
+ * step. The PE caller's post-call RSP is above both return addresses.
+ * Capture PreviousMode too, so an Executive exception can abandon a nested
+ * C service scope without leaving its temporary mode on the native thread. */
 SYM_FUNC_START(whisky_nt_capture_import_caller)
 	ENDBR
-	imulq $0x4d0, %r11, %rax
+	imulq $0x9b0, %r11, %rax
 	addq 0xf898(%r12), %rax
+	movq 0x188(%r12), %r10
+	movq %r10, 0x4d0(%rax)
+	movzbl 0x232(%r10), %edx
+	movb %dl, 0x4d8(%rax)
 	movq %rbx, 0x90(%rax)
 	leaq 16(%rsp), %r10
 	movq %r10, 0x98(%rax)

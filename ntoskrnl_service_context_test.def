@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeGetCurrentThread
+    MmGetSystemRoutineAddress
+    NtQuerySystemInformation
+    ZwCreateKey
+    ZwSetValueKey
+    ZwDeleteKey
+    ZwClose
+    CmRegisterCallbackEx
+    CmUnRegisterCallback
+    RtlTimeToTimeFields
+    __C_specific_handler
+    RtlWriteRegistryValue
+    ZwQuerySystemInformation
+    ZwQueryValueKey
+    KeDelayExecutionThread

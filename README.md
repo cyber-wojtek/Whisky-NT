@@ -188,6 +188,21 @@ abandoned-record retirement on unwind. Both modes pass repeated faults beyond
 profiles. In-routine fault retry remains unverified. Integrated regressions
 retain the recorded full-SEH TCG `0xe8044009` limitation.
 
+Zw services temporarily set the native thread's PreviousMode to KernelMode
+and restore it on return. Nt system-information calls preserve caller mode.
+Runtime-resolved Executive routines use persistent ROX gateways with the same
+caller capture as static imports. Focused tests cover callback-visible mode,
+nested and sleeping callbacks, internal RTL-to-Zw calls, error restoration,
+case-sensitive ANSI lookup and pointer use after the requesting PE unloads.
+The `service-context-semantic-test` build target provides the focused fixture.
+Its `SERVICE_CONTEXT_TEST_CFLAGS` accepts `-DWHISKY_TEST_PUBLISH_GATEWAY` and
+`-DWHISKY_TEST_CONSUME_GATEWAY` for a publisher followed by a consumer while
+the module stays loaded.
+Separate per-import exception contexts support recursive host-origin faults
+without retaining captured CONTEXTs on every dispatch stack frame. Both modes
+pass four-level nested faults across 280 repeated runtime calls. General
+unbounded exception nesting remains constrained by the host task stack.
+
 Hvi detection and feature queries follow exact CPUID interface predicates and
 preserve complete 16-byte outputs, ordered stores and output access faults.
 Both-mode PE tests and controlled CPUID cases cover the implemented branches.

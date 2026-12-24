@@ -12,6 +12,7 @@
 
 struct whisky_nt_context_layout;
 struct whisky_seh_context;
+struct whisky_nt_import_caller;
 struct whisky_nt_device_object_layout;
 struct whisky_nt_ejob_layout;
 struct whisky_nt_kdpc_layout;
@@ -1150,7 +1151,7 @@ struct whisky_nt_kpcr_storage_layout {
     u64 import_saved_r8[256];
     u64 import_saved_r9[256];
     u64 import_saved_r12[256];
-    struct whisky_seh_context *import_caller;
+    struct whisky_nt_import_caller *import_caller;
 };
 
 static_assert(offsetof(struct whisky_nt_kpcr_storage_layout, import_caller) == 0xf898);

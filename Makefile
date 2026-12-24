@@ -498,3 +498,9 @@ topology-semantic-test:
 	llvm-lib /def:ntoskrnl_topology_test.def /machine:x64 /out:ntoskrnl_topology_test.lib
 	llvm-lib /def:hal_topology_test.def /machine:x64 /out:hal_topology_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no topology_semantic_test.obj ntoskrnl_topology_test.lib hal_topology_test.lib /out:topology_semantic_test.sys
+
+.PHONY: service-context-semantic-test
+service-context-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(SERVICE_CONTEXT_TEST_CFLAGS) -c service_context_semantic_test.c -o service_context_semantic_test.obj
+	llvm-lib /def:ntoskrnl_service_context_test.def /machine:x64 /out:ntoskrnl_service_context_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no service_context_semantic_test.obj ntoskrnl_service_context_test.lib /out:service_context_semantic_test.sys
