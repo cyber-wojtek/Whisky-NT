@@ -752,3 +752,16 @@ SYM_FUNC_START(whisky_hal_get_acpi_table)
 	WHISKY_HAL_HOST_RETURN
 SYM_FUNC_END(whisky_hal_get_acpi_table)
 STACK_FRAME_NON_STANDARD whisky_hal_get_acpi_table
+
+/* Invoke an INTERFACE resource query callback with its three NT arguments. */
+SYM_FUNC_START(whisky_call_nt_query_resources)
+	movq %rdi, %r11
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_query_resources)
+STACK_FRAME_NON_STANDARD whisky_call_nt_query_resources

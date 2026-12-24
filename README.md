@@ -209,7 +209,7 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-Current strict pre-entry gates are ACPI 34, Wdf01000 16 and partmgr 7 imports.
+Current strict pre-entry gates are ACPI 18, Wdf01000 15 and partmgr 6 imports.
 
 
 `NtClose` selects the native thread's PreviousMode. Public Nt/Zw closes
@@ -302,11 +302,21 @@ Processor-index and group-affinity queries share persistent processor identities
 
 Power requests retain a reserved IRP stack slot through requester completion. The Executive serializes set and query requests per device, defers pageable dispatch at DISPATCH_LEVEL, and shares the normal IRP cancellation path. PoFx registrations own a reusable packet with two queued set-power requests. Both execution modes cover concurrent requests, wait-wake flags, cancellation, device removal, allocation failure, and Registry-backed watchdog timing. Platform suspend and resume integration and watchdog crash-dump delivery remain open.
 
-Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 36 unresolved imports.
+Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 18 unresolved imports.
 
 Earlier builds reached ACPI and PCI DriverEntry, PCI-root AddDevice and StartDevice, resource filtering and assigned-function enumeration. A relinquished guest display completed PCI's genuine synchronized configuration probe and received a native PDO with target-derived instance Registry state. Linux-owned PCI functions appear through separate native bridge PDOs with actual identity, topology and read-only physical configuration access. Explicit ownership gates physical writes. Focused handoff testing verifies bridge removal and Linux driver reattachment.
 
 Shared PnP identity publication implements capability capture, globally unique and parent-relative instance IDs, persisted parent prefixes and Registry properties. Native root reporting and Registry-backed root PDO enumeration pass an independent AddDevice/StartDevice/property fixture. These batches preserve integrated SEH, DPC, Registry and genuine partmgr lifecycle regressions. Ordered boot graph work includes `msisadrv.sys` and `vdrvroot.sys`. Complete downstream resource arbitration, functional Linux bridge adapters, DMA/IOMMU handoff, per-function handback on an active root and full graph removal remain incomplete.
+
+`IoInvalidateDeviceState` now queues target `IRP_MN_QUERY_PNP_DEVICE_STATE`
+processing for started devnodes. The tested slice covers state-bit publication,
+failed-query preservation, device-usage Registry properties and notifications,
+resource-interface ownership and copied resource-list replacement. Focused
+native/translated fixtures and the integrated Arch regression pass. Problem-code
+subtree transitions, Configuration Manager event delivery and reset-removal
+handling exposed by other query-state masks remain incomplete. The current
+ACPI/WDF/partmgr import gates above precede `DriverEntry` and do not indicate
+successful ACPI initialization.
 
 | Component | Status |
 |---|---|

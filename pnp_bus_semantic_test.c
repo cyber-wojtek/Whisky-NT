@@ -13,6 +13,7 @@ __declspec(dllimport) void IoDeleteDevice(void *);
 __declspec(dllimport) void *IoAttachDeviceToDeviceStack(void *, void *);
 __declspec(dllimport) void IoDetachDevice(void *);
 __declspec(dllimport) void IoInvalidateDeviceRelations(void *, uint32_t);
+__declspec(dllimport) void IoInvalidateDeviceState(void *);
 __declspec(dllimport) void *ExAllocatePoolWithTag(uint32_t, uint64_t, uint32_t);
 __declspec(dllimport) uintptr_t ObfReferenceObject(void *);
 __declspec(dllimport) void ObfDereferenceObject(void *);
@@ -25,6 +26,8 @@ __declspec(dllimport) NTSTATUS PoDirectedDripsClearDeviceFlags(void *, uint32_t)
 __declspec(dllimport) NTSTATUS ZwPowerInformation(
     uint32_t, const void *, uint32_t, void *, uint32_t);
 __declspec(dllimport) NTSTATUS IoOpenDeviceRegistryKey(void *, uint32_t, uint32_t, uintptr_t *);
+__declspec(dllimport) NTSTATUS IoGetDevicePropertyData(
+    void *, const void *, uint32_t, uint32_t, uint32_t, void *, uint32_t *, uint32_t *);
 __declspec(dllimport) NTSTATUS ZwQueryValueKey(uintptr_t, const void *, uint32_t, void *, uint32_t, uint32_t *);
 __declspec(dllimport) NTSTATUS ZwSetValueKey(uintptr_t, const void *, uint32_t, uint32_t, const void *, uint32_t);
 __declspec(dllimport) NTSTATUS ZwClose(uintptr_t);
@@ -36,9 +39,23 @@ static void *parent_fdo;
 static void *child_pdo;
 static volatile uintptr_t relocation_anchor = (uintptr_t)&child_pdo;
 static volatile uint32_t query_count;
+static volatile uint32_t state_query_count;
+static volatile uint32_t state_query_mask = 0x162;
+static volatile NTSTATUS state_query_status;
+static volatile uint32_t state_query_block;
+static volatile uint32_t state_query_reenter;
+static volatile uint32_t callback_errors;
+static volatile uint32_t resource_queries;
+static volatile uint32_t resource_releases;
+static volatile uint32_t resource_references;
+static volatile NTSTATUS resource_query_status;
+static uint32_t raw_resources[5] = {1, 0, 0x77, 0x10001, 0};
+static uint32_t translated_resources[5] = {1, 0, 0x88, 0x10001, 0};
 static volatile uint32_t query_mode;
 static volatile uint32_t identity_count;
 static volatile uint32_t removal_count;
+static volatile uint32_t usage_count;
+static volatile uint32_t usage_in_path;
 static _Alignas(8) uint8_t delay_event[0x18];
 
 static void copy_bytes(void *dst, const void *src, size_t length)
@@ -59,6 +76,65 @@ static void *node_pointer(void *device)
 {
     void *extension = *(void **)((uint8_t *)device + 0x138);
     return *(void **)((uint8_t *)extension + 0x28);
+}
+
+static int verify_usage_property(void *device, int enabled)
+{
+    static const uint8_t key[20] = {
+        0x7e,0x94,0x0b,0x54,0x40,0x8b,0xbc,0x45,
+        0xa8,0xa2,0x6a,0x0b,0x89,0x4c,0xbd,0xa2,0x18,0,0,0,
+    };
+    uint8_t value = 0;
+    uint32_t required = 0, type = 0;
+    NTSTATUS status = IoGetDevicePropertyData(
+        device, key, 0, 0, 1, &value, &required, &type);
+    if (enabled)
+        return status == 0 && required == 1 && type == 0x11 && value == 0xff;
+    return status == (NTSTATUS)0xc0000225;
+}
+
+static int wait_state(uint32_t expected)
+{
+    volatile uint32_t *flags = (void *)((uint8_t *)node_pointer(parent_pdo) + 0x2c0);
+    for (unsigned retry = 0; retry < 2000; ++retry) {
+        if (state_query_count == expected && !(*flags & 0x100))
+            return callback_errors == 0;
+        delay();
+    }
+    return 0;
+}
+
+struct resource_interface {
+    uint16_t size, version;
+    void *context;
+    void (*reference)(void *);
+    void (*dereference)(void *);
+    NTSTATUS (*query)(void *, void **, void **);
+};
+_Static_assert(sizeof(struct resource_interface) == 0x28, "resource interface ABI");
+
+static void resource_reference(void *context)
+{
+    if (context != parent_pdo)
+        ++callback_errors;
+    ++resource_references;
+}
+
+static void resource_dereference(void *context)
+{
+    if (context != parent_pdo)
+        ++callback_errors;
+    ++resource_releases;
+}
+
+static NTSTATUS resource_query(void *context, void **raw, void **translated)
+{
+    if (context != parent_pdo || resource_references != 0)
+        ++callback_errors;
+    *raw = raw_resources;
+    *translated = translated_resources;
+    ++resource_queries;
+    return resource_query_status;
 }
 
 static NTSTATUS query_value(uintptr_t key, const uint16_t *name, void *output,
@@ -252,6 +328,47 @@ static NTSTATUS dispatch(void *device, void *irp)
         ++identity_count;
     } else if (stack[0] == 0x1b && device == child_pdo && minor == 2) {
         status = 0;
+    } else if (stack[0] == 0x1b && minor == 8 && device == parent_fdo) {
+        static const uint8_t guid[16] = {
+            0x2d,0x10,0xd0,0x27,0xb2,0xbf,0x64,0x41,
+            0x81,0xdd,0xdb,0xb8,0x2f,0x96,0x8b,0x48,
+        };
+        const uint8_t *requested = *(void **)(stack + 8);
+        unsigned index;
+        for (index = 0; index < sizeof(guid) && requested[index] == guid[index]; ++index) {}
+        if (index == sizeof(guid)) {
+            struct resource_interface *interface = *(void **)(stack + 0x18);
+            if (*(uint16_t *)(stack + 0x10) != sizeof(*interface) ||
+                *(uint16_t *)(stack + 0x12) || interface->size != sizeof(*interface) ||
+                interface->version || *(void **)(stack + 0x20))
+                ++callback_errors;
+            interface->context = parent_pdo;
+            interface->reference = resource_reference;
+            interface->dereference = resource_dereference;
+            interface->query = resource_query;
+            status = 0;
+        }
+    } else if (stack[0] == 0x1b && minor == 0x14) {
+        if (device != parent_fdo ||
+            !(*(volatile uint32_t *)((uint8_t *)node_pointer(parent_pdo) + 0x2c0) & 0x100))
+            ++callback_errors;
+        information = (void *)(uintptr_t)state_query_mask;
+        ++state_query_count;
+        while (state_query_block)
+            delay();
+        if (state_query_reenter) {
+            state_query_reenter = 0;
+            IoInvalidateDeviceState(parent_pdo);
+        }
+        status = state_query_status;
+    } else if (stack[0] == 0x1b && minor == 0x16) {
+        if (device != parent_fdo || *(uint32_t *)(stack + 0x10) != 6) {
+            status = (NTSTATUS)0xc0020312;
+        } else {
+            usage_in_path = *(uint8_t *)(stack + 8);
+            ++usage_count;
+            status = 0;
+        }
     }
     *(void **)((uint8_t *)irp + 0x38) = information;
     *(NTSTATUS *)((uint8_t *)irp + 0x30) = status;
@@ -306,9 +423,77 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         delay();
     }
     void *node = node_pointer(child_pdo);
+    uint8_t *parent_node = node_pointer(parent_pdo);
     if (identity_count != 4 || !node)
         return (NTSTATUS)0xc0020301;
-    uint8_t *parent_node = node_pointer(parent_pdo);
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(1) || state_query_count != 1 || usage_count != 1 || !usage_in_path ||
+        (*(uint32_t *)((uint8_t *)parent_node + 0x190) & 0x4a) != 0x4a ||
+        *(uint32_t *)((uint8_t *)parent_node + 0x258) != 1 ||
+        !(*(uint32_t *)((uint8_t *)parent_node + 0x2c0) & 0x2000) ||
+        !verify_usage_property(parent_pdo, 1))
+        return (NTSTATUS)0xc0020310;
+    /* A failed IRP must preserve nonzero published flags. */
+    state_query_status = (NTSTATUS)0xc0000001;
+    state_query_mask = 0;
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(2) || usage_count != 1 ||
+        (*(uint32_t *)(parent_node + 0x190) & 0x4a) != 0x4a ||
+        !(*(uint32_t *)(parent_node + 0x2c0) & 0x2000))
+        return (NTSTATUS)0xc0020313;
+    state_query_status = 0;
+    state_query_mask = 0;
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(3) || state_query_count != 3 || usage_count != 2 ||
+        usage_in_path ||
+        (*(uint32_t *)((uint8_t *)parent_node + 0x190) & 0x4a) != 0 ||
+        *(uint32_t *)((uint8_t *)parent_node + 0x258) != 0 ||
+        (*(uint32_t *)((uint8_t *)parent_node + 0x2c0) & 0x2000) ||
+        !verify_usage_property(parent_pdo, 0))
+        return (NTSTATUS)0xc0020311;
+    IoInvalidateDeviceState(child_pdo); /* Not started: no query is queued. */
+    state_query_block = 1;
+    IoInvalidateDeviceState(parent_pdo);
+    for (unsigned retry = 0; retry < 2000 && state_query_count != 4; ++retry)
+        delay();
+    if (state_query_count != 4) {
+        state_query_block = 0;
+        return (NTSTATUS)0xc0020314;
+    }
+    for (unsigned index = 0; index < 8; ++index)
+        IoInvalidateDeviceState(parent_pdo);
+    state_query_reenter = 1;
+    state_query_block = 0;
+    if (!wait_state(13))
+        return (NTSTATUS)0xc0020315;
+    state_query_mask = 0x80;
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(14) || resource_queries != 1 || resource_releases != 1 ||
+        resource_references)
+        return (NTSTATUS)0xc0020316;
+    uint32_t *raw_copy = *(void **)(parent_node + 0x1a0);
+    uint32_t *translated_copy = *(void **)(parent_node + 0x1a8);
+    if (!raw_copy || !translated_copy || raw_copy == raw_resources ||
+        translated_copy == translated_resources || raw_copy[2] != 0x77 ||
+        translated_copy[2] != 0x88)
+        return (NTSTATUS)0xc0020317;
+    raw_resources[2] = 0x99;
+    translated_resources[2] = 0xaa;
+    resource_query_status = (NTSTATUS)0xc0000001;
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(15) || resource_queries != 2 || resource_releases != 2 ||
+        resource_references || *(void **)(parent_node + 0x1a0) != raw_copy ||
+        *(void **)(parent_node + 0x1a8) != translated_copy ||
+        raw_copy[2] != 0x77 || translated_copy[2] != 0x88)
+        return (NTSTATUS)0xc0020318;
+    resource_query_status = 0;
+    IoInvalidateDeviceState(parent_pdo);
+    if (!wait_state(16) || resource_queries != 3 || resource_releases != 3 ||
+        resource_references ||
+        (*(uint32_t **)(parent_node + 0x1a0))[2] != 0x99 ||
+        (*(uint32_t **)(parent_node + 0x1a8))[2] != 0xaa)
+        return (NTSTATUS)0xc0020319;
+    state_query_mask = 0;
     if ((*(uint32_t *)((uint8_t *)child_pdo + 0x30) & 0x80U) ||
         *(void **)((uint8_t *)node + 0x20) != child_pdo ||
         *(void **)((uint8_t *)node + 0x10) != parent_node ||

@@ -11,6 +11,8 @@ EXPORTS
     IoAttachDeviceToDeviceStack
     IoDetachDevice
     IoInvalidateDeviceRelations
+    IoInvalidateDeviceState
+    IoGetDevicePropertyData
     ExAllocatePoolWithTag
     ObfReferenceObject
     ObfDereferenceObject
