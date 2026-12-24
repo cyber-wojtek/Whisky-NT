@@ -1,0 +1,10 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    IoFreeIrp
+    IoReuseIrp
+    IoSetActivityIdIrp
+    IoGetActivityIdIrp
+    IoPropagateIrpExtension
+    IoPropagateIrpExtensionEx
+    __C_specific_handler

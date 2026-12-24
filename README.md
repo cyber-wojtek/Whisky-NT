@@ -179,6 +179,16 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+IRP extensions use the target 0x50-byte layout and compact propagation-code
+storage. Activity allocation, tracked-offset callbacks, attribution, integrity
+and copy-state propagation preserve target ordering and partial failure effects.
+Reuse retains allocated storage and activity identity while clearing tracking
+membership. Final release retires owned extension storage and public ownership
+flags. Dedicated extension and propagation fixtures cover callback arguments,
+access faults, signed offsets, caller-owned storage and reuse. Laboratory
+allocation-failure tests verify each propagation stage independently.
+Focused and integrated tests pass in both modes on stock Arch and LTS.
+
 Debug-filter query and mutation share Registry-backed component masks, global
 WIN2000 state and token privilege checks. Early high-IRQL changes survive lazy
 Registry initialization. Debug-print return status follows the exact disabled-KD
@@ -191,7 +201,7 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-Current strict pre-entry gates are ACPI 34, Wdf01000 16 and partmgr 8 imports.
+Current strict pre-entry gates are ACPI 34, Wdf01000 16 and partmgr 7 imports.
 
 
 `NtClose` selects the native thread's PreviousMode. Public Nt/Zw closes
@@ -276,7 +286,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 8 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 7 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 

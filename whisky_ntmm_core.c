@@ -3496,6 +3496,41 @@ static bool whisky_nt_power_packet_published(const struct whisky_nt_irp_meta *me
 static void whisky_nt_initialize_power_watchdog_policy(void);
 
 
+/* The 19041 kernel type stream records the complete IOP_IRP_EXTENSION
+ * (0x50 bytes). Target instructions independently verify these active fields. */
+struct whisky_nt_irp_extension_layout {
+    u16 extension_flags;
+    u16 types_allocated;
+    u8 generic_extension[4];
+    void *verifier_context;
+    u64 disk_io_attribution_handle;
+    u8 activity_id[16];
+    union {
+        s64 timestamp;
+        u32 zeroing_offset;
+        struct {
+            void *fs_track_offset_blob;
+            s64 fs_tracked_offset;
+        };
+        void *adapter_crypto_parameters;
+    };
+    union {
+        u64 value;
+        struct { u32 user_flags; u16 system_flags; u16 user_flags_id; };
+    } driver_flags;
+    struct { void *source_file_object; s64 source_file_offset; } copy_information;
+};
+static_assert(sizeof(struct whisky_nt_irp_extension_layout) == 0x50);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, types_allocated) == 2);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, generic_extension) == 4);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, verifier_context) == 8);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, disk_io_attribution_handle) == 0x10);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, activity_id) == 0x18);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, fs_track_offset_blob) == 0x28);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, fs_tracked_offset) == 0x30);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, driver_flags) == 0x38);
+static_assert(offsetof(struct whisky_nt_irp_extension_layout, copy_information) == 0x40);
+
 struct whisky_nt_irp_meta {
     struct hlist_node node;
     void *irp;
@@ -3521,7 +3556,7 @@ struct whisky_nt_irp_meta {
     bool requestor_cancel_issued;
     bool requestor_disassociated;
     bool finalizing;
-    void *activity_extension;
+    struct whisky_nt_irp_extension_layout *allocated_extension;
     struct whisky_nt_power_request *power_request;
     bool fsd_module_ref;
     struct mm_struct *requestor_mm;
@@ -17085,6 +17120,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetActivityIdIrp(
     void *irp, void *activity_id);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetActivityIdIrp(
     void *irp, const void *activity_id);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateIrpExtension(
+    void *source_irp, void *destination_irp, u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateIrpExtensionEx(
+    void *source_irp, void *destination_irp, s64 offset, u32 flags);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetRequestorProcess(void *irp);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetRequestorProcessId(void *irp);
 static u8 WHISKY_NT_MS_ABI whisky_nt_IoIs32bitProcess(void *irp);
@@ -19028,6 +19067,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "EtwActivityIdControl", whisky_nt_EtwActivityIdControl },
     { "IoGetActivityIdIrp", whisky_nt_IoGetActivityIdIrp },
     { "IoSetActivityIdIrp", whisky_nt_IoSetActivityIdIrp },
+    { "IoPropagateIrpExtension", whisky_nt_IoPropagateIrpExtension },
+    { "IoPropagateIrpExtensionEx", whisky_nt_IoPropagateIrpExtensionEx },
     { "IoGetRequestorProcess", whisky_nt_IoGetRequestorProcess },
     { "IoGetRequestorProcessId", whisky_nt_IoGetRequestorProcessId },
     { "IoIs32bitProcess", whisky_nt_IoIs32bitProcess },
@@ -32972,51 +33013,29 @@ static __noreturn void WHISKY_NT_MS_ABI whisky_nt_purecall(void)
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetActivityIdIrp(
     void *irp, void *activity_id)
 {
-    struct whisky_nt_irp_meta *meta;
-    void *extension = NULL;
-    u16 extension_flags;
-    u8 irp_flags;
-    u8 captured_id[16];
+    struct whisky_nt_irp_extension_layout *extension;
+    u8 allocation_flags, value[16];
+    u16 types;
 
-    if (!irp || !activity_id)
-        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
-    if (copy_from_kernel_nofault(&irp_flags, (u8 *)irp + 0x47,
-                                 sizeof(irp_flags)))
-        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
-    if ((s8)irp_flags < 0 || copy_from_kernel_nofault(
-            &extension, (u8 *)irp + 0xc8, sizeof(extension)) || !extension)
-        return 0xc0000225U; /* STATUS_NOT_FOUND */
-    meta = whisky_irp_meta_get(irp);
-    if (meta) {
-        unsigned long flags;
-
-        spin_lock_irqsave(&meta->lock, flags);
-        if (meta->state == WHISKY_IRP_FREED) {
-            spin_unlock_irqrestore(&meta->lock, flags);
-            whisky_irp_meta_put(meta);
-            return 0xc0000225U;
-        }
-        if (copy_from_kernel_nofault(&extension_flags,
-                (u8 *)extension + 2, sizeof(extension_flags)) ||
-            !(extension_flags & 1) ||
-            copy_from_kernel_nofault(captured_id,
-                (u8 *)extension + 0x18, sizeof(captured_id))) {
-            spin_unlock_irqrestore(&meta->lock, flags);
-            whisky_irp_meta_put(meta);
-            return 0xc0000225U;
-        }
-        spin_unlock_irqrestore(&meta->lock, flags);
-        whisky_irp_meta_put(meta);
-    } else if (copy_from_kernel_nofault(&extension_flags,
-                   (u8 *)extension + 2, sizeof(extension_flags)) ||
-               !(extension_flags & 1) ||
-               copy_from_kernel_nofault(captured_id,
-                   (u8 *)extension + 0x18, sizeof(captured_id))) {
+    if (copy_from_kernel_nofault(&allocation_flags, (u8 *)irp + 0x47, 1))
+        whisky_nt_raise_access_violation((u8 *)irp + 0x47, false);
+    if (allocation_flags & 0x80)
         return 0xc0000225U;
-    }
-    return whisky_copy_to_kernel_nofault(activity_id, captured_id,
-                                         sizeof(captured_id)) ?
-           WHISKY_NT_STATUS_ACCESS_VIOLATION : WHISKY_NT_STATUS_SUCCESS;
+    if (copy_from_kernel_nofault(&extension, (u8 *)irp + 0xc8,
+                                 sizeof(extension)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0xc8, false);
+    if (!extension)
+        return 0xc0000225U;
+    if (copy_from_kernel_nofault(&types, &extension->types_allocated,
+                                 sizeof(types)))
+        whisky_nt_raise_access_violation(&extension->types_allocated, false);
+    if (!(types & 1))
+        return 0xc0000225U;
+    if (copy_from_kernel_nofault(value, extension->activity_id, sizeof(value)))
+        whisky_nt_raise_access_violation(extension->activity_id, false);
+    if (whisky_copy_to_kernel_nofault(activity_id, value, sizeof(value)))
+        whisky_nt_raise_access_violation(activity_id, true);
+    return WHISKY_NT_STATUS_SUCCESS;
 }
 
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetRequestorProcess(void *irp)
@@ -33113,133 +33132,554 @@ static void WHISKY_NT_MS_ABI whisky_nt_PoStartNextPowerIrp(void *irp)
     (void)irp;
 }
 
+static struct whisky_nt_irp_extension_layout *whisky_irp_get_extension(
+    void *irp, u32 type, struct whisky_nt_irp_meta *meta, u32 *status)
+{
+    struct whisky_nt_irp_extension_layout *extension, *candidate = NULL;
+    unsigned long flags;
+    u32 compact_code = 0;
+    u8 allocation_flags;
+    void *fault = NULL;
+    bool write_fault = false;
+
+    *status = WHISKY_NT_STATUS_SUCCESS;
+    if (copy_from_kernel_nofault(&extension, (u8 *)irp + 0xc8,
+                                 sizeof(extension))) {
+        whisky_irp_meta_put(meta);
+        whisky_nt_raise_access_violation((u8 *)irp + 0xc8, false);
+    }
+    if (extension && copy_from_kernel_nofault(&allocation_flags,
+                                             (u8 *)irp + 0x47, 1)) {
+        whisky_irp_meta_put(meta);
+        whisky_nt_raise_access_violation((u8 *)irp + 0x47, false);
+    }
+    if (!extension)
+        allocation_flags = READ_ONCE(*((u8 *)irp + 0x47));
+    if ((allocation_flags & 0x80) && type == 2)
+        return (void *)((u8 *)irp + 0xc4);
+    if (!extension && type == 2) {
+        unsigned long state_flags;
+        void *fault = NULL;
+
+        spin_lock_irqsave(&meta->lock, state_flags);
+        if (meta->state == WHISKY_IRP_FREED) {
+            *status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+        } else {
+            allocation_flags |= 0x80;
+            if (whisky_copy_to_kernel_nofault((u8 *)irp + 0x47,
+                                              &allocation_flags, 1))
+                fault = (u8 *)irp + 0x47;
+        }
+        spin_unlock_irqrestore(&meta->lock, state_flags);
+        if (fault) {
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation(fault, true);
+        }
+        return (s32)*status < 0 ? NULL : (void *)((u8 *)irp + 0xc4);
+    }
+    if (extension && !(allocation_flags & 0x80)) {
+        u16 types;
+
+        spin_lock_irqsave(&meta->lock, flags);
+        if (meta->state == WHISKY_IRP_FREED) {
+            *status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+        } else if (copy_from_kernel_nofault(&types,
+                       &extension->types_allocated, sizeof(types))) {
+            fault = &extension->types_allocated;
+        } else {
+            types |= (u16)(1U << type);
+            write_fault = true;
+            if (whisky_copy_to_kernel_nofault(&extension->types_allocated,
+                                              &types, sizeof(types)))
+                fault = &extension->types_allocated;
+            else if ((allocation_flags & 0x40) && !meta->allocated_extension)
+                meta->allocated_extension = extension;
+        }
+        spin_unlock_irqrestore(&meta->lock, flags);
+        if (fault) {
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation(fault, write_fault);
+        }
+        return (s32)*status < 0 ? NULL : extension;
+    }
+
+    candidate = whisky_nt_pool_allocate(WHISKY_NT_POOL_NX, 0x50, 0x58707249);
+    if (!candidate) {
+        *status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        return NULL;
+    }
+    memset(candidate, 0, 0x50);
+    candidate->extension_flags = 1;
+    candidate->types_allocated = (u16)(1U << type);
+    if (extension && (allocation_flags & 0x80)) {
+        if (copy_from_kernel_nofault(&compact_code,
+                                     (u8 *)irp + 0xc8, sizeof(compact_code))) {
+            whisky_nt_pool_free(candidate, 0x58707249, true, 0);
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation((u8 *)irp + 0xc8, false);
+        }
+        memcpy(candidate->generic_extension, &compact_code,
+               sizeof(compact_code));
+        candidate->types_allocated |= 4;
+    }
+
+    spin_lock_irqsave(&meta->lock, flags);
+    if (meta->state == WHISKY_IRP_FREED) {
+        *status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+    } else {
+        allocation_flags = (allocation_flags & 0x3f) | 0x40;
+        write_fault = true;
+        if (whisky_copy_to_kernel_nofault((u8 *)irp + 0x47,
+                                          &allocation_flags, 1)) {
+            fault = (u8 *)irp + 0x47;
+        } else if (whisky_copy_to_kernel_nofault((u8 *)irp + 0xc8,
+                                                  &candidate,
+                                                  sizeof(candidate))) {
+            fault = (u8 *)irp + 0xc8;
+        } else {
+            extension = candidate;
+            meta->allocated_extension = candidate;
+            candidate = NULL;
+        }
+    }
+    spin_unlock_irqrestore(&meta->lock, flags);
+    if (candidate)
+        whisky_nt_pool_free(candidate, 0x58707249, true, 0);
+    if (fault) {
+        whisky_irp_meta_put(meta);
+        whisky_nt_raise_access_violation(fault, write_fault);
+    }
+    return (s32)*status < 0 ? NULL : extension;
+}
+
+static void whisky_irp_remove_activity_extension(void *irp,
+    struct whisky_nt_irp_meta *meta,
+    struct whisky_nt_irp_extension_layout *extension)
+{
+    unsigned long flags;
+    bool release = false;
+    u8 allocation_flags;
+
+    spin_lock_irqsave(&meta->lock, flags);
+    extension->types_allocated &= (u16)~1U;
+    allocation_flags = READ_ONCE(*((u8 *)irp + 0x47));
+    if (!extension->types_allocated && (allocation_flags & 0x40)) {
+        if (meta->allocated_extension == extension)
+            meta->allocated_extension = NULL;
+        release = true;
+    }
+    spin_unlock_irqrestore(&meta->lock, flags);
+    if (release) {
+        whisky_nt_pool_free(extension, 0x58707249, true, 0);
+        WRITE_ONCE(*((u8 *)irp + 0x47), allocation_flags & ~0x40);
+        WRITE_ONCE(*(void **)((u8 *)irp + 0xc8), NULL);
+    }
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetActivityIdIrp(
     void *irp, const void *activity_id)
 {
-    static const u32 activity_tag = 0x58707249;
+    struct whisky_nt_irp_extension_layout *extension;
     struct whisky_nt_irp_meta *meta;
-    void *extension = NULL, *candidate = NULL;
-    u16 extension_flags;
     u8 activity[16];
-    u16 packet_size;
-    u8 stack_count;
-    unsigned long flags;
-    u32 status = WHISKY_NT_STATUS_SUCCESS;
+    u32 status;
 
-    if (!irp)
-        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
-    if (activity_id) {
-        if (copy_from_kernel_nofault(activity, activity_id, sizeof(activity)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    } else {
-        struct whisky_task_context *context;
-        void *requestor;
-
-        if (copy_from_kernel_nofault(&requestor, (u8 *)irp + 0x98,
-                                     sizeof(requestor)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        context = whisky_find_task_context_get(current);
-        if (!context)
-            return WHISKY_NT_STATUS_NOT_SUPPORTED;
-        if (requestor != (context->thread_object ?
-                         context->thread_object->native_body : NULL)) {
-            whisky_context_put(context);
-            return WHISKY_NT_STATUS_NOT_SUPPORTED;
-        }
-        status = whisky_nt_EtwActivityIdControl(1, activity);
-        whisky_context_put(context);
-        if ((s32)status < 0)
-            return status;
-    }
     meta = whisky_irp_meta_get(irp);
     if (!meta) {
-        u16 packet_type;
+        u16 packet_size;
+        u8 stack_count;
 
-        if (copy_from_kernel_nofault(&packet_type, irp, sizeof(packet_type)) ||
-            copy_from_kernel_nofault(&packet_size, (u8 *)irp + 2,
-                                     sizeof(packet_size)) ||
-            copy_from_kernel_nofault(&stack_count, (u8 *)irp + 0x42,
-                                     sizeof(stack_count)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        if (packet_type != 6 || !stack_count ||
-            packet_size < WHISKY_NT_IRP_HEADER_SIZE +
-                          stack_count * WHISKY_NT_IRP_STACK_SIZE)
-            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        if (copy_from_kernel_nofault(&packet_size, (u8 *)irp + 2, 2) ||
+            copy_from_kernel_nofault(&stack_count, (u8 *)irp + 0x42, 1))
+            whisky_nt_raise_access_violation(irp, false);
         if (!whisky_irp_meta_create(irp, packet_size, stack_count, false))
             return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
         meta = whisky_irp_meta_get(irp);
         if (!meta)
             return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
     }
-    if (!copy_from_kernel_nofault(&extension, (u8 *)irp + 0xc8,
-                                  sizeof(extension)) && extension) {
-        spin_lock_irqsave(&meta->lock, flags);
-        if (meta->state == WHISKY_IRP_FREED ||
-            copy_from_kernel_nofault(&extension_flags, extension,
-                                     sizeof(extension_flags))) {
-            spin_unlock_irqrestore(&meta->lock, flags);
-            whisky_irp_meta_put(meta);
-            return WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
-        }
-        if (copy_from_kernel_nofault(&extension_flags, (u8 *)extension + 2,
-                                     sizeof(extension_flags))) {
-            spin_unlock_irqrestore(&meta->lock, flags);
-            whisky_irp_meta_put(meta);
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        }
-        extension_flags |= 1;
-        status = whisky_copy_to_kernel_nofault((u8 *)extension + 2,
-                                                &extension_flags,
-                                                sizeof(extension_flags)) ?
-                 WHISKY_NT_STATUS_ACCESS_VIOLATION :
-                 whisky_copy_to_kernel_nofault((u8 *)extension + 0x18,
-                                                activity, sizeof(activity)) ?
-                 WHISKY_NT_STATUS_ACCESS_VIOLATION :
-                 WHISKY_NT_STATUS_SUCCESS;
-        spin_unlock_irqrestore(&meta->lock, flags);
+    extension = whisky_irp_get_extension(irp, 0, meta, &status);
+    if (!extension) {
         whisky_irp_meta_put(meta);
         return status;
     }
-    candidate = whisky_nt_pool_allocate(WHISKY_NT_POOL_NX, 0x50, activity_tag);
-    if (!candidate) {
+    if (activity_id) {
+        if (copy_from_kernel_nofault(activity, activity_id, sizeof(activity))) {
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation((void *)activity_id, false);
+        }
+        if (whisky_copy_to_kernel_nofault(extension->activity_id, activity,
+                                          sizeof(activity))) {
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation(extension->activity_id, true);
+        }
         whisky_irp_meta_put(meta);
-        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        return WHISKY_NT_STATUS_SUCCESS;
     }
-    memset(candidate, 0, 0x50);
-    *(u16 *)candidate = 1;
-    *(u16 *)((u8 *)candidate + 2) = 1;
-    spin_lock_irqsave(&meta->lock, flags);
-    if (meta->state == WHISKY_IRP_FREED ||
-        copy_from_kernel_nofault(&extension, (u8 *)irp + 0xc8,
-                                 sizeof(extension))) {
-        status = WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
-    } else {
-        if (!extension) {
-            extension = candidate;
-            candidate = NULL;
-            if (whisky_copy_to_kernel_nofault((u8 *)irp + 0xc8, &extension,
-                                              sizeof(extension))) {
-                candidate = extension;
-                extension = NULL;
-                status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-            } else {
-                meta->activity_extension = extension;
-            }
+    {
+        void *requestor;
+
+        if (copy_from_kernel_nofault(&requestor, (u8 *)irp + 0x98,
+                                     sizeof(requestor))) {
+            whisky_irp_meta_put(meta);
+            whisky_nt_raise_access_violation((u8 *)irp + 0x98, false);
         }
-        if (extension) {
-            *(u16 *)((u8 *)extension + 2) |= 1;
-            status = whisky_copy_to_kernel_nofault((u8 *)extension + 0x18,
-                                                    activity,
-                                                    sizeof(activity)) ?
-                     WHISKY_NT_STATUS_ACCESS_VIOLATION :
-                     WHISKY_NT_STATUS_SUCCESS;
-        }
+        status = requestor == whisky_nt_KeGetCurrentThread() ?
+            whisky_nt_EtwActivityIdControl(1, extension->activity_id) :
+            WHISKY_NT_STATUS_NOT_SUPPORTED;
     }
-    spin_unlock_irqrestore(&meta->lock, flags);
-    if (candidate)
-        whisky_nt_pool_free(candidate, activity_tag, true, 0);
+    if ((s32)status < 0)
+        whisky_irp_remove_activity_extension(irp, meta, extension);
     whisky_irp_meta_put(meta);
     return status;
+}
+
+
+static struct whisky_nt_irp_meta *whisky_irp_meta_get_or_create(
+    void *irp, u32 *status)
+{
+    struct whisky_nt_irp_meta *meta = whisky_irp_meta_get(irp);
+    u16 packet_type, packet_size;
+    u8 stack_count;
+
+    if (meta)
+        return meta;
+    if (copy_from_kernel_nofault(&packet_type, irp, sizeof(packet_type)))
+        whisky_nt_raise_access_violation(irp, false);
+    if (copy_from_kernel_nofault(&packet_size, (u8 *)irp + 2,
+                                 sizeof(packet_size)))
+        whisky_nt_raise_access_violation((u8 *)irp + 2, false);
+    if (copy_from_kernel_nofault(&stack_count, (u8 *)irp + 0x42,
+                                 sizeof(stack_count)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0x42, false);
+    if (packet_type != 6 || !stack_count ||
+        packet_size < WHISKY_NT_IRP_HEADER_SIZE +
+                      (u16)stack_count * WHISKY_NT_IRP_STACK_SIZE) {
+        *status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        return NULL;
+    }
+    if (!whisky_irp_meta_create(irp, packet_size, stack_count, false)) {
+        *status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        return NULL;
+    }
+    meta = whisky_irp_meta_get(irp);
+    if (!meta)
+        *status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    return meta;
+}
+
+/* Callers retain their IRPs and any context referenced by extension fields.
+ * Membership is reread at each stage, including after a tracking callback. */
+static bool whisky_irp_extension_type_present(void *irp, u32 type,
+    struct whisky_nt_irp_meta *destination_meta)
+{
+    struct whisky_nt_irp_extension_layout *extension;
+    u8 allocation_flags;
+    u16 types;
+    void *fault;
+
+    fault = (u8 *)irp + 0xc8;
+    if (copy_from_kernel_nofault(&extension, fault, sizeof(extension)))
+        goto fault;
+    fault = (u8 *)irp + 0x47;
+    if (copy_from_kernel_nofault(&allocation_flags, fault, 1))
+        goto fault;
+    if (allocation_flags & 0x80)
+        return type == 2;
+    if (!extension)
+        return false;
+    fault = &extension->types_allocated;
+    if (copy_from_kernel_nofault(&types, fault, sizeof(types)))
+        goto fault;
+    return (types & (1U << type)) != 0;
+fault:
+    whisky_irp_meta_put(destination_meta);
+    whisky_nt_raise_access_violation(fault, false);
+}
+
+static bool whisky_irp_propagate_copy(
+    void *destination_irp, struct whisky_nt_irp_meta **meta, u32 *status)
+{
+    if (*meta)
+        return true;
+    *meta = whisky_irp_meta_get_or_create(destination_irp, status);
+    if (*meta)
+        return true;
+    return false;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateIrpExtensionEx(
+    void *source_irp, void *destination_irp, s64 offset, u32 flags)
+{
+    struct whisky_nt_irp_extension_layout *source_extension;
+    struct whisky_nt_irp_extension_layout *destination_extension;
+    struct whisky_nt_irp_meta *destination_meta = NULL;
+    u8 source_allocation_flags;
+    u32 compact_code;
+    u32 status = WHISKY_NT_STATUS_SUCCESS;
+
+    if (copy_from_kernel_nofault(&source_extension,
+                                 (u8 *)source_irp + 0xc8,
+                                 sizeof(source_extension)))
+        whisky_nt_raise_access_violation((u8 *)source_irp + 0xc8, false);
+    if (!source_extension)
+        return WHISKY_NT_STATUS_SUCCESS;
+    if (copy_from_kernel_nofault(&source_allocation_flags,
+                                 (u8 *)source_irp + 0x47, 1))
+        whisky_nt_raise_access_violation((u8 *)source_irp + 0x47, false);
+
+    if (source_allocation_flags & 0x80) {
+        if (!(flags & 1))
+            return WHISKY_NT_STATUS_SUCCESS;
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 2, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((void *)4, true);
+        }
+        compact_code = (u32)(unsigned long)source_extension;
+        if (whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 4, &compact_code,
+                sizeof(compact_code))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)destination_extension + 4,
+                                             true);
+        }
+        whisky_irp_meta_put(destination_meta);
+        return WHISKY_NT_STATUS_SUCCESS;
+    }
+
+    if ((flags & 2) && whisky_irp_extension_type_present(
+            source_irp, 0, destination_meta)) {
+        u8 activity_id[16];
+
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 0, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (copy_from_kernel_nofault(activity_id,
+                source_extension->activity_id, sizeof(activity_id))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(source_extension->activity_id,
+                                             false);
+        }
+        if (whisky_copy_to_kernel_nofault(destination_extension->activity_id,
+                                          activity_id, sizeof(activity_id))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(destination_extension->activity_id,
+                                             true);
+        }
+    }
+
+    if ((flags & 1) && whisky_irp_extension_type_present(
+            source_irp, 2, destination_meta)) {
+        u32 propagation_id;
+
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 2, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((void *)4, true);
+        }
+        if (copy_from_kernel_nofault(&propagation_id,
+                (u8 *)source_extension + 4, sizeof(propagation_id))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)source_extension + 4,
+                                             false);
+        }
+        if (whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 4, &propagation_id,
+                sizeof(propagation_id))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)destination_extension + 4,
+                                             true);
+        }
+    }
+
+    if ((flags & 4) && whisky_irp_extension_type_present(
+            source_irp, 5, destination_meta)) {
+        void *tracking_context;
+        s64 tracked_offset;
+        void *tracking_routine = NULL;
+
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 5, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (copy_from_kernel_nofault(&tracking_context,
+                (u8 *)source_extension + 0x28, sizeof(tracking_context)) ||
+            copy_from_kernel_nofault(&tracked_offset,
+                (u8 *)source_extension + 0x30, sizeof(tracked_offset))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)source_extension + 0x28,
+                                             false);
+        }
+        tracked_offset = (s64)((u64)tracked_offset + (u64)offset);
+        if (whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 0x30, &tracked_offset,
+                sizeof(tracked_offset)) ||
+            whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 0x28, &tracking_context,
+                sizeof(tracking_context))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(
+                (u8 *)destination_extension + 0x28, true);
+        }
+        if (copy_from_kernel_nofault(&tracking_routine,
+                (u8 *)tracking_context + 8, sizeof(tracking_routine))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)tracking_context + 8,
+                                             false);
+        }
+        if (tracking_routine) {
+            unsigned int depth;
+
+            whisky_irp_meta_put(destination_meta);
+            destination_meta = NULL;
+            depth = whisky_nt_callback_enter();
+            whisky_call_nt_callback(tracking_routine, tracking_context,
+                                    (void *)(unsigned long)offset,
+                                    tracking_context);
+            whisky_nt_callback_leave(depth);
+        }
+    }
+
+    if ((flags & 8) && whisky_irp_extension_type_present(
+            source_irp, 6, destination_meta)) {
+        u64 attribution_handle;
+
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 6, destination_meta, &status);
+        if (destination_extension) {
+            if (copy_from_kernel_nofault(&attribution_handle,
+                    (u8 *)source_extension + 0x10, sizeof(attribution_handle))) {
+                whisky_irp_meta_put(destination_meta);
+                whisky_nt_raise_access_violation((u8 *)source_extension + 0x10,
+                                                 false);
+            }
+        }
+        /* The exact IopSetDiskIoAttributionExtension call receives its
+         * use-supplied-attribution flag as one. In that mode it stores this
+         * source handle even when process/job attribution is configured. Its
+         * allocation failure is ignored by IoPropagateIrpExtensionEx. */
+        if (destination_extension && whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 0x10, &attribution_handle,
+                sizeof(attribution_handle))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(
+                (u8 *)destination_extension + 0x10, true);
+        }
+        status = WHISKY_NT_STATUS_SUCCESS;
+    }
+
+    if ((flags & 0x10) && whisky_irp_extension_type_present(
+            source_irp, 7, destination_meta)) {
+        void *sector_context;
+        u32 sector_units = 1;
+        u32 sector_size;
+        s64 logical_block;
+        u8 integrity_data[16];
+
+        if (copy_from_kernel_nofault(&sector_context,
+                (u8 *)source_extension + 0x30, sizeof(sector_context))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)source_extension + 0x30,
+                                             false);
+        }
+        if (sector_context && copy_from_kernel_nofault(&sector_units,
+                (u8 *)sector_context + 0x10, sizeof(sector_units))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)sector_context + 0x10,
+                                             false);
+        }
+        sector_size = sector_context ? sector_units << 9 : 1;
+        if (!sector_size || offset % (s64)sector_size) {
+            whisky_irp_meta_put(destination_meta);
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        }
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 7, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        if (copy_from_kernel_nofault(integrity_data,
+                (u8 *)source_extension + 0x28, sizeof(integrity_data))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)source_extension + 0x28,
+                                             false);
+        }
+        logical_block = get_unaligned((s64 *)integrity_data);
+        logical_block = (s64)((u64)logical_block +
+                              (u64)(offset / (s64)sector_size));
+        put_unaligned(logical_block, (s64 *)integrity_data);
+        if (whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 0x28, integrity_data,
+                sizeof(integrity_data))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(
+                (u8 *)destination_extension + 0x28, true);
+        }
+    }
+    if ((flags & 0x20) && whisky_irp_extension_type_present(
+            source_irp, 8, destination_meta)) {
+        u64 copy_information;
+
+        if (!whisky_irp_propagate_copy(destination_irp,
+                                       &destination_meta, &status))
+            return status;
+        destination_extension = whisky_irp_get_extension(
+            destination_irp, 8, destination_meta, &status);
+        if (!destination_extension) {
+            whisky_irp_meta_put(destination_meta);
+            return status;
+        }
+        if (copy_from_kernel_nofault(&copy_information,
+                (u8 *)source_extension + 0x38, sizeof(copy_information))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation((u8 *)source_extension + 0x38,
+                                             false);
+        }
+        if (whisky_copy_to_kernel_nofault(
+                (u8 *)destination_extension + 0x38, &copy_information,
+                sizeof(copy_information))) {
+            whisky_irp_meta_put(destination_meta);
+            whisky_nt_raise_access_violation(
+                (u8 *)destination_extension + 0x38, true);
+        }
+    }
+
+    whisky_irp_meta_put(destination_meta);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateIrpExtension(
+    void *source_irp, void *destination_irp, u32 flags)
+{
+    return whisky_nt_IoPropagateIrpExtensionEx(source_irp, destination_irp,
+                                               0, flags);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformationEx(
@@ -46193,7 +46633,7 @@ static void whisky_irp_meta_put(struct whisky_nt_irp_meta *meta)
 {
     if (meta && refcount_dec_and_test(&meta->refs)) {
         bool module_ref = meta->fsd_module_ref;
-        void *activity_extension = meta->activity_extension;
+        void *allocated_extension = meta->allocated_extension;
 
         whisky_irp_retire_requestor(meta);
         if (meta->requestor_mm)
@@ -46205,18 +46645,26 @@ static void whisky_irp_meta_put(struct whisky_nt_irp_meta *meta)
         whisky_irp_release_completions(meta);
         if (meta->master_meta)
             whisky_irp_meta_put(meta->master_meta);
-        if (activity_extension) {
+        if (allocated_extension) {
             void *public_extension = NULL;
 
             if (!copy_from_kernel_nofault(&public_extension,
                     (u8 *)meta->irp + 0xc8, sizeof(public_extension)) &&
-                public_extension == activity_extension) {
+                public_extension == allocated_extension) {
                 void *empty = NULL;
 
+                u8 allocation_flags;
+
+                if (!copy_from_kernel_nofault(&allocation_flags,
+                        (u8 *)meta->irp + 0x47, sizeof(allocation_flags))) {
+                    allocation_flags &= ~0x40;
+                    whisky_copy_to_kernel_nofault((u8 *)meta->irp + 0x47,
+                        &allocation_flags, sizeof(allocation_flags));
+                }
                 whisky_copy_to_kernel_nofault((u8 *)meta->irp + 0xc8, &empty,
                                               sizeof(empty));
             }
-            whisky_nt_pool_free(activity_extension, 0x58707249, true, 0);
+            whisky_nt_pool_free(allocated_extension, 0x58707249, true, 0);
         }
         whisky_nt_power_request_put(meta->power_request);
         if (meta->owned_allocation)
@@ -47267,6 +47715,17 @@ static bool whisky_irp_prepare_reuse_activity(void *irp, void **extension,
 
     has_activity_id =
         (s32)whisky_nt_IoGetActivityIdIrp(irp, activity_id) >= 0;
+    {
+        u16 types;
+        void *empty = NULL;
+
+        if (copy_from_kernel_nofault(&types, (u8 *)*extension + 2,
+                                     sizeof(types)))
+            whisky_nt_bugcheck(0x44, (unsigned long)irp);
+        if ((types & 0x20) && whisky_copy_to_kernel_nofault(
+                (u8 *)*extension + 0x28, &empty, sizeof(empty)))
+            whisky_nt_bugcheck(0x44, (unsigned long)irp);
+    }
     if (whisky_copy_to_kernel_nofault((u8 *)*extension + 2,
                                       &cleared_extension_flags,
                                       sizeof(cleared_extension_flags)))

@@ -1,0 +1,13 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    ExAllocatePoolWithTag
+    ExFreePool
+    IoFreeIrp
+    IoInitializeIrp
+    IoReuseIrp
+    IoGetActivityIdIrp
+    IoSetActivityIdIrp
+    KeGetCurrentIrql
+    KeGetCurrentThread
+    __C_specific_handler
