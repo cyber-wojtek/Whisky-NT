@@ -546,3 +546,9 @@ irp-propagation-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c irp_propagation_semantic_test.c -o irp_propagation_semantic_test.obj
 	llvm-lib /def:ntoskrnl_irp_propagation_test.def /machine:x64 /out:ntoskrnl_irp_propagation_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no irp_propagation_semantic_test.obj ntoskrnl_irp_propagation_test.lib /out:irp_propagation_semantic_test.sys
+
+.PHONY: persisted-location-semantic-test
+persisted-location-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(PERSISTED_LOCATION_TEST_CFLAGS) -c persisted_location_semantic_test.c -o persisted_location_semantic_test.obj
+	llvm-lib /def:ntoskrnl_persisted_location_test.def /machine:x64 /out:ntoskrnl_persisted_location_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no persisted_location_semantic_test.obj ntoskrnl_persisted_location_test.lib /out:persisted_location_semantic_test.sys

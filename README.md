@@ -179,6 +179,14 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+Persisted-state locations resolve through the native Registry redirection maps
+for keys and files. Source identifiers, custom value names, defaults, cached
+root absence, REG_SZ validation and buffer publication follow the target.
+Defaults resolve without requiring their destination to exist. Focused tests
+cover redirection, unterminated values, exact status/output behavior and repeated
+access-fault cleanup. Both execution modes preserve integrated and processor
+context regressions on stock Arch and LTS.
+
 IRP extensions use the target 0x50-byte layout and compact propagation-code
 storage. Activity allocation, tracked-offset callbacks, attribution, integrity
 and copy-state propagation preserve target ordering and partial failure effects.

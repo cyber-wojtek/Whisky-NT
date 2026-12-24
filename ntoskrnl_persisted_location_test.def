@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+RtlGetPersistedStateLocation
+ZwCreateKey
+ZwSetValueKey
+ZwDeleteKey
+ZwClose
+__C_specific_handler

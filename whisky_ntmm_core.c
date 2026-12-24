@@ -30500,81 +30500,174 @@ whisky_nt_RtlGetEnabledExtendedFeatures(u64 mask)
     return enabled & mask;
 }
 
+/* Exact 19041.2965 RtlGetPersistedStateLocation caches a missing map root
+ * for both location classes. The cache lasts for this Executive lifetime. */
+static bool whisky_nt_persisted_map_absent;
+
+static const void *whisky_nt_persisted_name(
+    struct whisky_nt_kernel_unicode_string *name, const u16 *source)
+{
+    size_t characters = 0;
+    u16 character;
+
+    *name = (struct whisky_nt_kernel_unicode_string){ .buffer = (u16 *)source };
+    if (!source)
+        return NULL;
+    do {
+        if (copy_from_kernel_nofault(&character, source + characters,
+                                     sizeof(character)))
+            return source + characters;
+        if (!character)
+            break;
+        ++characters;
+    } while (true);
+    name->length = characters >= 0x7fff ? 0xfffc : characters * sizeof(u16);
+    name->maximum_length = name->length + sizeof(u16);
+    return NULL;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlGetPersistedStateLocation(
     const u16 *source_id, const u16 *custom_value, const u16 *default_path,
     u32 state_location_type, u16 *target_path, u32 buffer_length_in,
     u32 *buffer_length_out)
 {
-    u16 *source = NULL;
-    u16 *default_copy = NULL;
-    u16 *custom = NULL;
-    u16 source_length = 0;
-    u16 default_length = 0;
-    u16 custom_length = 0;
-    u32 required;
-    u32 status = WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
-    struct whisky_nt_object *key = NULL;
+    static const u16 key_map[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\StateSeparation\\RedirectionMap\\Keys";
+    static const u16 file_map[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\StateSeparation\\RedirectionMap\\Files";
+    struct whisky_nt_kernel_unicode_string name;
+    struct whisky_nt_object_attributes_header attributes = {
+        .length = sizeof(attributes),
+        .object_name = (unsigned long)&name,
+        .attributes = 0x240,
+    };
+    unsigned long map_handle = 0, source_handle = 0;
+    void *query = NULL;
+    const void *fault = NULL;
+    bool write_fault = false;
+    u32 status, required = 0, query_length;
+    const u16 *result = default_path;
 
-    pr_emerg("whisky_ntmm: RtlGetPersistedStateLocation source=%*phN default=%*phN type=%u buffer=%u\n",
-             source_id ? 32 : 0, source_id ? source_id : (const u16 *)"",
-             default_path ? 128 : 0,
-             default_path ? default_path : (const u16 *)"",
-             state_location_type, buffer_length_in);
-
-    #define WHISKY_COPY_PCWSTR(_source, _out, _length) ({ \
-        int __result = 0; size_t __chars = whisky_nt_unicode_length((_source)); \
-        if (!(_source) || __chars > 0x7ffe) __result = -EINVAL; \
-        else { *(_length) = __chars * sizeof(u16); \
-            *(_out) = kmalloc(*(_length) + sizeof(u16), GFP_KERNEL); \
-            if (!*(_out)) __result = -ENOMEM; \
-            else { memcpy(*(_out), (_source), *(_length)); \
-                   (*(_out))[*(_length) / sizeof(u16)] = 0; } } __result; })
-
-    if (buffer_length_out &&
-        whisky_copy_to_kernel_nofault(buffer_length_out, &(u32){0},
-                                      sizeof(u32)))
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    if (state_location_type > 1 || !source_id)
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (WHISKY_COPY_PCWSTR(source_id, &source, &source_length))
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    if (custom_value &&
-        WHISKY_COPY_PCWSTR(custom_value, &custom, &custom_length))
+    if (state_location_type > 1)
+        return 0xc00000f1U; /* STATUS_INVALID_PARAMETER_4 */
+    whisky_nt_xstate_suspend();
+    if (READ_ONCE(whisky_nt_persisted_map_absent))
+        goto use_default;
+    whisky_nt_RtlInitUnicodeString(&name,
+                                  state_location_type ? file_map : key_map);
+    status = whisky_nt_ZwOpenKey(&map_handle, 0x20019, &attributes);
+    if (status == WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND) {
+        WRITE_ONCE(whisky_nt_persisted_map_absent, true);
+        goto use_default;
+    }
+    if ((s32)status < 0)
         goto out;
-    if (default_path &&
-        WHISKY_COPY_PCWSTR(default_path, &default_copy, &default_length))
+    fault = whisky_nt_persisted_name(&name, source_id);
+    if (fault)
         goto out;
+    attributes.root_directory = map_handle;
+    status = whisky_nt_ZwOpenKey(&source_handle, 0x20019, &attributes);
+    if (status == WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND)
+        goto use_default;
+    if ((s32)status < 0)
+        goto out;
+    fault = whisky_nt_persisted_name(&name,
+                                    custom_value ?: u"TargetNtPath");
+    if (fault)
+        goto out;
+    if (check_add_overflow(buffer_length_in, 16U, &query_length)) {
+        status = 0xc0000095U; /* STATUS_INTEGER_OVERFLOW */
+        goto out;
+    }
+    query = whisky_nt_pool_allocate(1, query_length, 0x70657373);
+    if (!query) {
+        status = 0xc0000017U; /* STATUS_NO_MEMORY */
+        goto out;
+    }
+    status = whisky_nt_ZwQueryValueKey(source_handle, &name, 2,
+                                       query, query_length, &required);
+    if ((s32)status < 0 && status != WHISKY_NT_STATUS_BUFFER_OVERFLOW)
+        goto out;
+    if ((s32)status >= 0 && READ_ONCE(((u32 *)query)[1]) != 1) {
+        status = WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+        goto out;
+    }
+    required = READ_ONCE(((u32 *)query)[2]);
+    if ((s32)status >= 0) {
+        u16 last;
 
-    /* Cold boot has no persisted state hive. Registry locations therefore
-     * resolve only when the requested key already exists. */
-    if (state_location_type == 0 && default_copy && default_length) {
-        key = whisky_registry_namespace_key(default_copy, default_length, false);
-        if (key) {
-            required = default_length + sizeof(u16);
-            status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
-            if (buffer_length_out)
-                *buffer_length_out = required;
-            if (target_path && buffer_length_in >= required) {
-                if (whisky_copy_to_kernel_nofault(target_path, default_copy,
-                                                  default_length) ||
-                    whisky_copy_to_kernel_nofault(
-                        target_path + default_length / sizeof(u16),
-                        &(u16){0}, sizeof(u16)))
-                    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-                else
-                    status = WHISKY_NT_STATUS_SUCCESS;
+        memcpy(&last, (u8 *)query + 10 + (required / 2) * 2, sizeof(last));
+        if (last) {
+            required += sizeof(u16);
+            if (buffer_length_in < required)
+                status = WHISKY_NT_STATUS_BUFFER_OVERFLOW;
+            else
+                memset((u8 *)query + 10 + (required / 2) * 2, 0, sizeof(u16));
+        }
+    }
+    result = (const u16 *)((u8 *)query + 12);
+    goto publish;
+
+use_default:
+    status = WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!default_path)
+        goto out;
+    {
+        size_t characters = 0;
+        u16 character;
+
+        do {
+            if (copy_from_kernel_nofault(&character, default_path + characters,
+                                         sizeof(character))) {
+                fault = default_path + characters;
+                goto out;
+            }
+            ++characters;
+        } while (character);
+        required = (u32)characters * 2;
+        if (required < (u32)characters) {
+            status = 0xc0000095U;
+            goto out;
+        }
+    }
+    status = buffer_length_in < required ?
+        WHISKY_NT_STATUS_BUFFER_OVERFLOW : WHISKY_NT_STATUS_SUCCESS;
+publish:
+    if (buffer_length_out && whisky_copy_to_kernel_nofault(
+            buffer_length_out, &required, sizeof(required))) {
+        fault = buffer_length_out;
+        write_fault = true;
+        goto out;
+    }
+    if ((s32)status >= 0) {
+        /* Read and write separately so a host-origin AV retains its access
+         * direction and all handles/pool ownership retire before dispatch. */
+        for (u32 index = 0; index < required; ++index) {
+            u8 character;
+
+            if (copy_from_kernel_nofault(&character,
+                    (const u8 *)result + index, sizeof(character))) {
+                fault = (const u8 *)result + index;
+                goto out;
+            }
+            if (whisky_copy_to_kernel_nofault((u8 *)target_path + index,
+                                              &character, sizeof(character))) {
+                fault = (u8 *)target_path + index;
+                write_fault = true;
+                goto out;
             }
         }
     }
-    (void)custom;
-    (void)custom_length;
-    (void)source;
 out:
-    whisky_object_put(key);
-    kfree(custom);
-    kfree(default_copy);
-    kfree(source);
-    #undef WHISKY_COPY_PCWSTR
+    if (source_handle)
+        whisky_nt_ZwClose(source_handle);
+    if (map_handle)
+        whisky_nt_ZwClose(map_handle);
+    if (query)
+        whisky_nt_pool_free(query, 0x70657373, true, 0);
+    whisky_nt_xstate_resume();
+    if (fault || write_fault)
+        whisky_nt_raise_access_violation((void *)fault, write_fault);
     return status;
 }
 
