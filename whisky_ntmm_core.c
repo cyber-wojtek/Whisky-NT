@@ -11,6 +11,7 @@
 #include <linux/bitmap.h>
 #include <linux/capability.h>
 #include <linux/cacheinfo.h>
+#include <linux/cpuhotplug.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
 #include <linux/dmi.h>
@@ -3126,6 +3127,11 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExWaitForRundownProtectionReleaseCacheAwa
 static void WHISKY_NT_MS_ABI whisky_nt_ExReInitializeRundownProtectionCacheAware(
     struct whisky_nt_cache_aware_rundown *rundown);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetRecommendedSharedDataAlignment(void);
+static void WHISKY_NT_MS_ABI whisky_nt_KeReportCacheIncoherentDevice(void);
+static u32 WHISKY_NT_MS_ABI whisky_nt_KeSystemFullyCacheCoherent(void);
+static void WHISKY_NT_MS_ABI whisky_nt_KeFlushIoBuffers(
+    void *mdl, u8 read_operation, u8 dma_operation);
+
 static void WHISKY_NT_MS_ABI whisky_nt_KeLeaveCriticalRegion(void);
 
 static void whisky_nt_SeLockSubjectContext_impl(void *value)
@@ -19386,6 +19392,10 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
       whisky_nt_ExReInitializeRundownProtectionCacheAware },
     { "KeGetRecommendedSharedDataAlignment",
       whisky_nt_KeGetRecommendedSharedDataAlignment },
+    { "KeReportCacheIncoherentDevice", whisky_nt_KeReportCacheIncoherentDevice },
+    { "KeSystemFullyCacheCoherent", whisky_nt_KeSystemFullyCacheCoherent },
+    { "KeFlushIoBuffers", whisky_nt_KeFlushIoBuffers },
+
     { "KeLeaveCriticalRegion", whisky_nt_KeLeaveCriticalRegion },
     { "KeEnterGuardedRegion", whisky_nt_KeEnterGuardedRegion },
     { "KeLeaveGuardedRegion", whisky_nt_KeLeaveGuardedRegion },
@@ -25847,9 +25857,60 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExRundownCompleted(u64 *state)
     xchg(state, 1);
 }
 
+static u32 whisky_nt_cache_shared_alignment = 64;
+static u32 whisky_nt_cache_range_limit = 0x10000;
+static int whisky_nt_cache_hotplug_state = -1;
+
+static int whisky_nt_cache_cpu_online(unsigned int cpu)
+{
+    u32 leaf = 4, maximum = cpuid_eax(0), line_size = 64;
+    u32 maximum_size = 0x10000;
+    bool found_cache = false;
+
+    if (cpu_data(cpu).x86_vendor == X86_VENDOR_AMD ||
+        cpu_data(cpu).x86_vendor == X86_VENDOR_HYGON) {
+        maximum = cpuid_eax(0x80000000);
+        leaf = 0x8000001d;
+    }
+    if (maximum >= leaf) {
+        for (u32 index = 0; index < 32; ++index) {
+            u32 eax, ebx, ecx, edx, type, level;
+            u64 size;
+
+            cpuid_count(leaf, index, &eax, &ebx, &ecx, &edx);
+            type = eax & 0x1f;
+            if (!type)
+                break;
+            level = (eax >> 5) & 7;
+            if (level <= 1 || (type != 1 && type != 3))
+                continue;
+            found_cache = true;
+            line_size = max(line_size, (ebx & 0xfff) + 1);
+            size = (u64)((ebx & 0xfff) + 1) *
+                   (((ebx >> 12) & 0x3ff) + 1) *
+                   (((ebx >> 22) & 0x3ff) + 1) * ((u64)ecx + 1);
+            maximum_size = max_t(u64, maximum_size, min_t(u64, size, U32_MAX));
+        }
+    }
+    if (!found_cache) {
+        /* Linux has already decoded legacy Intel/AMD cache descriptors. */
+        if (cpu_data(cpu).x86_cache_size > 0)
+            maximum_size = max_t(u64, maximum_size,
+                min_t(u64, (u64)cpu_data(cpu).x86_cache_size * 1024, U32_MAX));
+        line_size = max_t(u32, line_size, cpu_data(cpu).x86_clflush_size);
+    }
+    /* ONLINE callbacks serialize under the CPU hotplug writer lock, including
+     * the initial callbacks run by cpuhp_setup_state. Limits never shrink. */
+    WRITE_ONCE(whisky_nt_cache_shared_alignment,
+               max(READ_ONCE(whisky_nt_cache_shared_alignment), line_size));
+    WRITE_ONCE(whisky_nt_cache_range_limit,
+               max(READ_ONCE(whisky_nt_cache_range_limit), maximum_size));
+    return 0;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetRecommendedSharedDataAlignment(void)
 {
-    return cache_line_size();
+    return READ_ONCE(whisky_nt_cache_shared_alignment);
 }
 
 static u64 *whisky_nt_cache_rundown_slot(
@@ -52539,6 +52600,144 @@ static void WHISKY_NT_MS_ABI whisky_nt_MmBuildMdlForNonPagedPool(void *mdl)
     whisky_nt_xstate_resume();
 }
 
+/* The target's report is a one-way transition for this boot. x86 starts
+ * coherent and falls back to explicit maintenance after any driver reports
+ * a noncoherent device. This policy is independent of device authorization. */
+static u32 whisky_nt_fully_cache_coherent = 1;
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeReportCacheIncoherentDevice(void)
+{
+    WRITE_ONCE(whisky_nt_fully_cache_coherent, 0);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_KeSystemFullyCacheCoherent(void)
+{
+    return READ_ONCE(whisky_nt_fully_cache_coherent);
+}
+
+static void whisky_nt_cache_order_cpu(void *unused)
+{
+    /* Target IPI packet 7 acknowledges with an interlocked decrement before
+     * the initiating CPU flushes the range. Drain each CPU's prior stores. */
+    mb();
+}
+
+static bool whisky_nt_cache_flush_line(void *address)
+{
+    /* A caller-supplied MDL can contain a user address. Linux's SMAP fault
+     * path deliberately bypasses extables unless the access uses its uaccess
+     * protocol. Keep authorization and AC narrowly scoped to this instruction,
+     * and prohibit demand faults or sleeping while maintaining the cache. */
+    pagefault_disable();
+    if ((unsigned long)address < TASK_SIZE_MAX) {
+        if (!user_access_begin((u8 __user *)address, 1)) {
+            pagefault_enable();
+            return false;
+        }
+        asm goto volatile("1: clflush (%0)\n"
+                          _ASM_EXTABLE(1b, %l[user_fault])
+                          : : "r"(address) : "memory" : user_fault);
+        user_access_end();
+        pagefault_enable();
+        return true;
+user_fault:
+        user_access_end();
+        pagefault_enable();
+        return false;
+    }
+    asm goto volatile("1: clflush (%0)\n"
+                      _ASM_EXTABLE(1b, %l[kernel_fault])
+                      : : "r"(address) : "memory" : kernel_fault);
+    pagefault_enable();
+    return true;
+kernel_fault:
+    pagefault_enable();
+    return false;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeFlushIoBuffers(
+    void *mdl_pointer, u8 read_operation, u8 dma_operation)
+{
+    struct whisky_nt_mdl_layout *mdl = mdl_pointer;
+    void *mapped;
+    unsigned long start, end, line;
+    u32 byte_count;
+    u16 mdl_flags;
+    u8 irql;
+    const void *fault;
+
+    if (READ_ONCE(whisky_nt_fully_cache_coherent))
+        return;
+    irql = whisky_nt_KeGetCurrentIrql();
+    if (copy_from_kernel_nofault(&byte_count, &mdl->byte_count,
+                                 sizeof(byte_count)))
+        whisky_nt_raise_access_violation(&mdl->byte_count, false);
+    if (!dma_operation && !read_operation)
+        return;
+    if (copy_from_kernel_nofault(&mdl_flags, &mdl->flags, sizeof(mdl_flags)))
+        whisky_nt_raise_access_violation(&mdl->flags, false);
+    if (mdl_flags & 5) {
+        if (copy_from_kernel_nofault(&mapped, &mdl->mapped_system_va,
+                                     sizeof(mapped)))
+            whisky_nt_raise_access_violation(&mdl->mapped_system_va, false);
+    } else {
+        mapped = whisky_nt_MmMapLockedPagesSpecifyCache(
+            mdl, 0, 1, NULL, 0, 0x40000020);
+    }
+    if (!mapped) {
+        if (irql == 15)
+            whisky_nt_KeBugCheckEx(0x55, 0x86, 0xbad, 0, 0);
+        if (dma_operation) {
+            whisky_nt_xstate_suspend();
+            wbinvd_on_all_cpus();
+            whisky_nt_xstate_resume();
+        }
+        return;
+    }
+    if (dma_operation && read_operation) {
+        u32 alignment_mask = whisky_nt_KeGetRecommendedSharedDataAlignment() - 1;
+
+        if ((unsigned long)mapped & alignment_mask)
+            whisky_nt_KeBugCheckEx(0xe6, 0x1f, 4,
+                                   (unsigned long)mapped,
+                                   (unsigned long)mdl);
+        if (byte_count & alignment_mask)
+            whisky_nt_KeBugCheckEx(0xe6, 0x1f, 5, byte_count,
+                                   (unsigned long)mdl);
+    }
+    if (irql == 15)
+        whisky_nt_KeBugCheckEx(0x55, 100, 0xbad, 1, 0);
+
+    start = (unsigned long)mapped;
+    end = start + byte_count;
+    line = start & ~((unsigned long)boot_cpu_data.x86_clflush_size - 1);
+    whisky_nt_xstate_suspend();
+    if (byte_count >= READ_ONCE(whisky_nt_cache_range_limit) ||
+        !boot_cpu_has(X86_FEATURE_CLFLUSH)) {
+        wbinvd_on_all_cpus();
+        whisky_nt_xstate_resume();
+        return;
+    }
+    /* The target first rendezvous with remote CPUs (IPI packet 7), then
+     * invalidates locally. CLFLUSH reaches the physical coherency domain,
+     * while the rendezvous orders stores already issued on other CPUs.
+     * KeFlushIoBuffers callers run at <= DISPATCH_LEVEL with IPI delivery
+     * enabled. NT DPCs use task-context workers on the Linux host. */
+    on_each_cpu(whisky_nt_cache_order_cpu, NULL, 1);
+    mb();
+    while (line < end) {
+        if (!whisky_nt_cache_flush_line((void *)line)) {
+            fault = (void *)line;
+            mb();
+            whisky_nt_xstate_resume();
+            whisky_nt_raise_access_violation((void *)fault, false);
+        }
+        line += boot_cpu_data.x86_clflush_size;
+    }
+    mb();
+    whisky_nt_xstate_resume();
+}
+
 static void *WHISKY_NT_MS_ABI whisky_nt_MmGetSystemAddressForMdlSafe(
     void *mdl, u32 priority)
 {
@@ -65578,9 +65777,14 @@ static int __init whisky_ntmm_init(void)
     result = whisky_nt_ipi_initialize();
     if (result)
         goto stop_ex_work_item_workers;
+    result = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "whisky/cache:online",
+                                whisky_nt_cache_cpu_online, NULL);
+    if (result < 0)
+        goto stop_ipi;
+    whisky_nt_cache_hotplug_state = result;
     result = misc_register(&whisky_ntmm_device);
     if (result)
-        goto stop_ipi;
+        goto stop_cache_hotplug;
     WRITE_ONCE(whisky_wmi_registration_ready, true);
     whisky_nt_schedule_bug_probe_init();
     pr_info("whisky_ntmm: loaded, shared PFN=%lu\n",
@@ -65592,6 +65796,9 @@ stop_pnp_worker:
     whisky_nt_executive_stop_worker(&whisky_nt_pnp_action_worker);
     whisky_nt_executive_stop_worker(&whisky_nt_power_worker);
     goto unregister_page_fault_oops_hook;
+stop_cache_hotplug:
+    cpuhp_remove_state(whisky_nt_cache_hotplug_state);
+    whisky_nt_cache_hotplug_state = -1;
 stop_ipi:
     whisky_nt_ipi_cleanup();
 stop_ex_work_item_workers:
@@ -65678,6 +65885,8 @@ static void __exit whisky_ntmm_exit(void)
 
     whisky_nt_schedule_bug_probe_cleanup();
     misc_deregister(&whisky_ntmm_device);
+    cpuhp_remove_state(whisky_nt_cache_hotplug_state);
+    whisky_nt_cache_hotplug_state = -1;
     whisky_nt_pnp_stop_target_worker();
     flush_workqueue(whisky_nt_object_wq);
     whisky_unregister_thread_exit();

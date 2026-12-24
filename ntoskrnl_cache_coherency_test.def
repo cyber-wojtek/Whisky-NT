@@ -1,0 +1,17 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+KeReportCacheIncoherentDevice
+KeSystemFullyCacheCoherent
+KeFlushIoBuffers
+KeGetRecommendedSharedDataAlignment
+ExAllocatePoolWithTag
+ExFreePool
+IoAllocateMdl
+IoFreeMdl
+MmBuildMdlForNonPagedPool
+KfRaiseIrql
+KeGetCurrentIrql
+KeLowerIrql
+__C_specific_handler
+
+memset
