@@ -12822,6 +12822,12 @@ static void WHISKY_NT_MS_ABI whisky_nt_DbgCommandString(const char *command,
             ++response_length;
 }
 
+
+struct whisky_wmi_registration;
+static DEFINE_SPINLOCK(whisky_wmi_lock);
+static struct whisky_wmi_registration *whisky_wmi_find_registration_locked(void *device_body);
+static void whisky_wmi_registration_put(struct whisky_wmi_registration *registration);
+
 static bool whisky_nt_thermal_support(void *context, u32 type)
 {
     void *provider = NULL;
@@ -12922,6 +12928,10 @@ static void WHISKY_NT_MS_ABI whisky_nt_DbgPrompt(const char *prompt,
                                                  char *response, u16 length);
 static void WHISKY_NT_MS_ABI whisky_nt_DbgCommandString(const char *command,
                                                         const char *response);
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoWMIExecuteMethod(
+    void *device, const struct whisky_nt_kernel_unicode_string *guid,
+    u32 method_id, u32 input_length, u32 *output_length, void *buffer);
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
     void *device, const struct whisky_nt_kernel_unicode_string *dependency,
@@ -19435,6 +19445,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoWMIRegistrationControl", whisky_nt_IoWMIRegistrationControl },
     { "IoWMIDeviceObjectToProviderId", whisky_nt_IoWMIDeviceObjectToProviderId },
     { "IoWMIWriteEvent", whisky_nt_IoWMIWriteEvent },
+    { "IoWMIExecuteMethod", whisky_nt_IoWMIExecuteMethod },
     { "WmiQueryTraceInformation", whisky_nt_WmiQueryTraceInformation },
     { "WmiTraceMessage", whisky_nt_WmiTraceMessage },
     { "WmiTraceMessageVa", whisky_nt_WmiTraceMessageVa },
@@ -29997,7 +30008,6 @@ struct whisky_wmi_registration {
 };
 
 static LIST_HEAD(whisky_wmi_registrations);
-static DEFINE_SPINLOCK(whisky_wmi_lock);
 static bool whisky_wmi_registration_ready;
 static u8 whisky_wmi_stack_size;
 static u32 whisky_wmi_provider_id;
@@ -31752,6 +31762,49 @@ static struct whisky_wmi_registration *whisky_wmi_find_registration_locked(
         if (registration->device_body == device_body)
             return registration;
     return NULL;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoWMIExecuteMethod(
+    void *device_body, const struct whisky_nt_kernel_unicode_string *guid,
+    u32 method_id, u32 input_length, u32 *output_length, void *buffer)
+{
+    struct whisky_wmi_registration *registration;
+    struct whisky_nt_object *device;
+    struct whisky_nt_kernel_unicode_string captured_guid;
+    unsigned long flags;
+
+    if (!device_body || !guid || !output_length ||
+        copy_from_kernel_nofault(&captured_guid, guid, sizeof(captured_guid)))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if ((captured_guid.length & 1) ||
+        captured_guid.length > captured_guid.maximum_length ||
+        captured_guid.maximum_length > 0x1000 ||
+        (captured_guid.length && !captured_guid.buffer))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (input_length && !buffer)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    device = whisky_reference_native_body_state(
+        device_body, WHISKY_NT_OBJECT_DEVICE, true);
+    if (!device)
+        return WHISKY_NT_STATUS_NO_SUCH_DEVICE;
+    spin_lock_irqsave(&whisky_wmi_lock, flags);
+    registration = whisky_wmi_find_registration_locked(device_body);
+    if (registration && registration->stopping)
+        registration = NULL;
+    if (registration)
+        refcount_inc(&registration->refs);
+    spin_unlock_irqrestore(&whisky_wmi_lock, flags);
+    whisky_object_put(device);
+    if (!registration)
+        return WHISKY_NT_STATUS_INVALID_DEVICE_REQUEST;
+
+    /* WMI method callbacks are supplied by the registered provider through
+     * WMILIB's method table. The current registration carries no such table,
+     * so report the target unsupported-provider state after validation and
+     * retain the caller's output length and buffer ownership. */
+    whisky_wmi_registration_put(registration);
+    (void)method_id;
+    return WHISKY_NT_STATUS_NOT_SUPPORTED;
 }
 
 static u32 whisky_wmi_register_device(void *device_body, u32 registration_flags)
