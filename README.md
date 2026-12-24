@@ -179,6 +179,21 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+Debug-filter query and mutation share Registry-backed component masks, global
+WIN2000 state and token privilege checks. Early high-IRQL changes survive lazy
+Registry initialization. Debug-print return status follows the exact disabled-KD
+path. Active kernel-debugger transport and debugger activation remain dependencies.
+
+`MmGetPhysicalAddress` reads the authoritative host page tables, preserves byte
+offsets and handles ordinary and large-page entries. The native low KUSER alias
+and logical high KUSER address identify their existing shared backing page.
+Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
+execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
+Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
+exposes no CET capability, so these runs leave hardware CET enforcement untested.
+Current strict pre-entry gates are ACPI 34, Wdf01000 16 and partmgr 8 imports.
+
+
 `NtClose` selects the native thread's PreviousMode. Public Nt/Zw closes
 honor handle protection, and `ObSetHandleAttributes` publishes shared inheritance
 and protection flags. Private rollback and process rundown retire their owned

@@ -521,3 +521,16 @@ feature-notification-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c feature_notification_semantic_test.c -o feature_notification_semantic_test.obj
 	llvm-lib /def:ntoskrnl_feature_notification_test.def /machine:x64 /out:ntoskrnl_feature_notification_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no feature_notification_semantic_test.obj ntoskrnl_feature_notification_test.lib /out:feature_notification_semantic_test.sys
+
+.PHONY: debug-filter-semantic-test
+debug-filter-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-builtin -c debug_filter_semantic_test.c -o debug_filter_semantic_test.obj
+	llvm-lib /def:ntoskrnl_debug_filter_test.def /machine:x64 /out:ntoskrnl_debug_filter_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no debug_filter_semantic_test.obj ntoskrnl_debug_filter_test.lib /out:debug_filter_semantic_test.sys
+
+.PHONY: physical-address-semantic-test
+physical-address-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-builtin -c physical_address_semantic_test.c -o physical_address_semantic_test.obj
+	llvm-lib /def:ntoskrnl_physical_address_test.def /machine:x64 /out:ntoskrnl_physical_address_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no physical_address_semantic_test.obj ntoskrnl_physical_address_test.lib /out:physical_address_semantic_test.sys
+	$(CC) -O2 -Wall -Wextra -I. physical_address_test.c -o physical_address_test

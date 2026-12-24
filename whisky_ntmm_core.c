@@ -16789,6 +16789,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_MmProbeAndLockPages(
 static void WHISKY_NT_MS_ABI whisky_nt_MmProbeAndLockPages_impl(
     void *mdl, u8 access_mode, u32 operation);
 static void WHISKY_NT_MS_ABI whisky_nt_MmUnlockPages(void *mdl);
+static u64 WHISKY_NT_MS_ABI whisky_nt_MmGetPhysicalAddress(const void *address);
 static void WHISKY_NT_MS_ABI whisky_nt_MmBuildMdlForNonPagedPool(void *mdl);
 static void *WHISKY_NT_MS_ABI whisky_nt_MmGetSystemAddressForMdlSafe(
     void *mdl, u32 priority);
@@ -18416,6 +18417,10 @@ static int WHISKY_NT_MS_ABI whisky_nt__vsnwprintf(
 static int WHISKY_NT_MS_ABI whisky_nt__snwprintf(
     u16 *buffer, size_t count, const u16 *format, ...);
 static u32 WHISKY_NT_MS_ABI whisky_nt_DbgPrint(const char *format, ...);
+static u32 WHISKY_NT_MS_ABI whisky_nt_DbgQueryDebugFilterState(
+    u32 component_id, u32 level);
+static u32 WHISKY_NT_MS_ABI whisky_nt_DbgSetDebugFilterState(
+    u32 component_id, u32 level, u8 enabled);
 static u32 WHISKY_NT_MS_ABI whisky_nt_DbgPrintEx(
     u32 component_id, u32 level, const char *format, ...);
 static u32 WHISKY_NT_MS_ABI whisky_nt_vDbgPrintEx(
@@ -18833,6 +18838,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "_vsnwprintf", whisky_nt__vsnwprintf },
     { "_snwprintf", whisky_nt__snwprintf },
     { "DbgPrint", whisky_nt_DbgPrint },
+    { "DbgQueryDebugFilterState", whisky_nt_DbgQueryDebugFilterState },
+    { "DbgSetDebugFilterState", whisky_nt_DbgSetDebugFilterState },
     { "DbgPrintEx", whisky_nt_DbgPrintEx },
     { "DbgBreakPoint", whisky_nt_dbg_breakpoint },
     { "vDbgPrintEx", whisky_nt_vDbgPrintEx },
@@ -19234,6 +19241,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoFreeMdl", whisky_nt_IoFreeMdl },
     { "MmProbeAndLockPages", whisky_nt_MmProbeAndLockPages },
     { "MmUnlockPages", whisky_nt_MmUnlockPages },
+    { "MmGetPhysicalAddress", whisky_nt_MmGetPhysicalAddress },
     { "MmBuildMdlForNonPagedPool", whisky_nt_MmBuildMdlForNonPagedPool },
     { "MmGetSystemAddressForMdlSafe", whisky_nt_MmGetSystemAddressForMdlSafe },
     { "MmMapLockedPagesSpecifyCache", whisky_nt_MmMapLockedPagesSpecifyCache },
@@ -26130,6 +26138,9 @@ static DEFINE_MUTEX(whisky_nt_debug_filter_lock);
 static bool whisky_nt_debug_filters_initialized;
 static u32 whisky_nt_debug_global_mask = 1;
 static u32 whisky_nt_debug_component_masks[0x9c];
+static DEFINE_SPINLOCK(whisky_nt_debug_mask_lock);
+static bool whisky_nt_debug_component_overrides[0x9c];
+static bool whisky_nt_debug_global_override;
 
 static u32 whisky_nt_debug_read_registry_mask(
     struct whisky_nt_object *key, const u16 *name, u16 name_length,
@@ -26155,6 +26166,8 @@ static void whisky_nt_debug_filter_initialize(void)
         u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Session Manager\\Debug Print Filter";
     struct whisky_nt_object *key;
     u32 component_id;
+    u32 mask;
+    unsigned long flags;
 
     if (smp_load_acquire(&whisky_nt_debug_filters_initialized) ||
         whisky_nt_KeGetCurrentIrql() != 0 || in_atomic() || irqs_disabled())
@@ -26169,8 +26182,12 @@ static void whisky_nt_debug_filter_initialize(void)
     if (key) {
         static const u16 global_name[] = u"WIN2000";
 
-        whisky_nt_debug_global_mask = whisky_nt_debug_read_registry_mask(
+        mask = whisky_nt_debug_read_registry_mask(
             key, global_name, sizeof(global_name) - sizeof(global_name[0]), 1);
+        spin_lock_irqsave(&whisky_nt_debug_mask_lock, flags);
+        if (!whisky_nt_debug_global_override)
+            WRITE_ONCE(whisky_nt_debug_global_mask, mask);
+        spin_unlock_irqrestore(&whisky_nt_debug_mask_lock, flags);
         for (component_id = 0;
              component_id < ARRAY_SIZE(whisky_nt_debug_component_names);
              ++component_id) {
@@ -26187,9 +26204,12 @@ static void whisky_nt_debug_filter_initialize(void)
             }
             if (ascii_name[length])
                 continue;
-            whisky_nt_debug_component_masks[component_id] =
-                whisky_nt_debug_read_registry_mask(
-                    key, value_name, length * sizeof(value_name[0]), 0);
+            mask = whisky_nt_debug_read_registry_mask(
+                key, value_name, length * sizeof(value_name[0]), 0);
+            spin_lock_irqsave(&whisky_nt_debug_mask_lock, flags);
+            if (!whisky_nt_debug_component_overrides[component_id])
+                WRITE_ONCE(whisky_nt_debug_component_masks[component_id], mask);
+            spin_unlock_irqrestore(&whisky_nt_debug_mask_lock, flags);
         }
         whisky_object_put(key);
     }
@@ -26212,6 +26232,50 @@ static bool whisky_nt_debug_filter_allows(u32 component_id, u32 level)
         return true;
     component_mask = READ_ONCE(whisky_nt_debug_component_masks[component_id]);
     return component_mask & filter;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_DbgQueryDebugFilterState(
+    u32 component_id, u32 level)
+{
+    bool allowed;
+
+    whisky_nt_xstate_suspend();
+    allowed = whisky_nt_debug_filter_allows(component_id, level);
+    whisky_nt_xstate_resume();
+    return allowed;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_DbgSetDebugFilterState(
+    u32 component_id, u32 level, u8 enabled)
+{
+    unsigned long flags;
+    u32 filter = level < 32 ? BIT(level) : level;
+    u32 *mask;
+    u32 value;
+    u8 mode = whisky_nt_ExGetPreviousMode();
+
+    /* Exact NtSetDebugFilterState checks SeDebugPrivilege only for UserMode. */
+    if (mode && !whisky_nt_SeSinglePrivilegeCheck(20, mode))
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    whisky_nt_xstate_suspend();
+    whisky_nt_debug_filter_initialize();
+    spin_lock_irqsave(&whisky_nt_debug_mask_lock, flags);
+    if (component_id < ARRAY_SIZE(whisky_nt_debug_component_masks)) {
+        mask = &whisky_nt_debug_component_masks[component_id];
+        whisky_nt_debug_component_overrides[component_id] = true;
+    } else if (component_id == U32_MAX) {
+        mask = &whisky_nt_debug_global_mask;
+        whisky_nt_debug_global_override = true;
+    } else {
+        mask = &whisky_nt_debug_component_masks[WHISKY_NT_DPFLTR_DEFAULT_INDEX];
+        whisky_nt_debug_component_overrides[WHISKY_NT_DPFLTR_DEFAULT_INDEX] = true;
+    }
+    value = READ_ONCE(*mask);
+    value = enabled ? value | filter : value & ~filter;
+    WRITE_ONCE(*mask, value);
+    spin_unlock_irqrestore(&whisky_nt_debug_mask_lock, flags);
+    whisky_nt_xstate_resume();
+    return WHISKY_NT_STATUS_SUCCESS;
 }
 
 static size_t whisky_nt_debug_append_utf8(char *output, size_t capacity,
@@ -26477,7 +26541,10 @@ static u32 whisky_nt_debug_vprint(u32 component_id, u32 level,
     if (length)
         printk(KERN_DEBUG "%s", buffer);
     kfree(arguments);
-    return length;
+    /* With KD uninitialized, exact KdpStub accepts service 1, advances RIP
+     * past INT3 and preserves the saved EAX service selector. The configured
+     * disabled KD state therefore returns 1 after an admitted print. */
+    return 1;
 out:
     kfree(arguments);
     return 0;
@@ -51715,6 +51782,65 @@ out:
     spin_unlock_irqrestore(&meta->lock, flags);
     whisky_mdl_meta_put(meta);
     return mapped;
+}
+
+/* Read-only x86 page-table snapshots. IRQ exclusion follows the GUP-fast
+ * lifetime rule in mm/gup.c and the x86 TLB shootdown/free ordering. Each
+ * directory is classified from the same value used to find its child. */
+static u64 whisky_nt_physical_address_in_mm(struct mm_struct *mm,
+                                            unsigned long address)
+{
+    pgd_t pgd = READ_ONCE(*pgd_offset(mm, address));
+    p4d_t p4d;
+    pud_t pud;
+    pmd_t pmd;
+    pte_t pte;
+
+    lockdep_assert_irqs_disabled();
+    if (!pgd_present(pgd))
+        return 0;
+    p4d = READ_ONCE(*p4d_offset(&pgd, address));
+    if (!p4d_present(p4d))
+        return 0;
+    pud = READ_ONCE(*pud_offset(&p4d, address));
+    if (!(pud_val(pud) & _PAGE_PRESENT))
+        return 0;
+    if (pud_leaf(pud))
+        return ((u64)pud_pfn(pud) << PAGE_SHIFT) | (address & ~PUD_MASK);
+    pmd = READ_ONCE(*pmd_offset(&pud, address));
+    if (!(pmd_val(pmd) & _PAGE_PRESENT))
+        return 0;
+    if (pmd_leaf(pmd))
+        return ((u64)pmd_pfn(pmd) << PAGE_SHIFT) | (address & ~PMD_MASK);
+    pte = READ_ONCE(*pte_offset_kernel(&pmd, address));
+    if (!(pte_val(pte) & _PAGE_PRESENT))
+        return 0;
+    return ((u64)pte_pfn(pte) << PAGE_SHIFT) | offset_in_page(address);
+}
+
+static u64 WHISKY_NT_MS_ABI whisky_nt_MmGetPhysicalAddress(const void *pointer)
+{
+    unsigned long address = (unsigned long)pointer;
+    const unsigned long shared_data = 0xfffff78000000000UL;
+    struct mm_struct *mm;
+    unsigned long flags;
+    u64 physical = 0;
+
+    if ((unsigned long)sign_extend64(address, __VIRTUAL_MASK_SHIFT) != address)
+        return 0;
+    /* The NT fixed alias remains a mapping of this real shared page when a
+     * host-layout reservation requires the existing access fallback. */
+    if (address >= shared_data && address - shared_data < PAGE_SIZE)
+        return page_to_phys(whisky_shared_pages[0]) + address - shared_data;
+    whisky_nt_xstate_suspend();
+    local_irq_save(flags);
+    mm = (long)address < 0 ? READ_ONCE(whisky_nt_authoritative_init_mm) :
+                            current->mm;
+    if (mm)
+        physical = whisky_nt_physical_address_in_mm(mm, address);
+    local_irq_restore(flags);
+    whisky_nt_xstate_resume();
+    return physical;
 }
 
 static bool whisky_mdl_writeback_address(unsigned long address)

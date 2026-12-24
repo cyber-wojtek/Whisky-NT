@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgQueryDebugFilterState
+    DbgSetDebugFilterState
+    DbgPrintEx
+    ZwOpenProcessToken
+    ZwAdjustPrivilegesToken
+    ZwClose
+    SeSinglePrivilegeCheck
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql

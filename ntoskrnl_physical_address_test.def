@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    MmGetPhysicalAddress
+    ExAllocatePoolWithTag
+    ExFreePool
+    IoAllocateMdl
+    IoFreeMdl
+    MmBuildMdlForNonPagedPool
+    MmProbeAndLockPages
+    MmUnlockPages
+    KeIpiGenericCall
+    KeGetCurrentIrql
