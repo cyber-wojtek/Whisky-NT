@@ -1506,6 +1506,22 @@ struct whisky_nt_ttm_power_request {
     u32 request_id;
 };
 
+struct whisky_nt_thermal_request {
+    u8 reserved0[0x10];
+    u8 passive_level;
+    u8 active_cooling;
+    u8 valid;
+    u8 reserved13[3];
+    struct whisky_nt_object *device;
+    void *thermal_context;
+    u8 reserved20[0x218];
+};
+static_assert(offsetof(struct whisky_nt_thermal_request, passive_level) == 0x10);
+static_assert(offsetof(struct whisky_nt_thermal_request, active_cooling) == 0x11);
+static_assert(offsetof(struct whisky_nt_thermal_request, valid) == 0x12);
+static_assert(offsetof(struct whisky_nt_thermal_request, device) == 0x18);
+static_assert(sizeof(struct whisky_nt_thermal_request) == 0x240);
+
 struct whisky_nt_ttm_device {
     struct list_head link;
     struct whisky_nt_pnp_device_node *node;
@@ -12757,6 +12773,101 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoTestDependency(
     return WHISKY_NT_STATUS_SUCCESS;
 }
 
+
+static bool whisky_nt_thermal_support(void *context, u32 type)
+{
+    void *provider = NULL;
+    if (!context || type > 1)
+        return false;
+    if (copy_from_kernel_nofault(&provider,
+            (u8 *)context + (type ? 0x80 : 0x88), sizeof(provider)))
+        return false;
+    return provider != NULL;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoCreateThermalRequest(
+    void **request_out, void *device_body, void *request_context,
+    void *thermal_context, u32 flags)
+{
+    struct whisky_nt_thermal_request *request;
+    struct whisky_nt_object *device = NULL;
+    u32 status;
+
+    if (request_out)
+        *request_out = NULL;
+    if (!request_out || !device_body || !request_context || !thermal_context)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    status = whisky_nt_dependency_reference_device(device_body, &device);
+    if (status)
+        return status;
+    request = whisky_nt_pool_allocate(WHISKY_NT_POOL_PAGED,
+                                      sizeof(*request), 0x6c6f4350);
+    if (!request) {
+        whisky_object_put(device);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    memset(request, 0, sizeof(*request));
+    request->device = device;
+    request->thermal_context = thermal_context;
+    request->passive_level = 100;
+    request->valid = 1;
+    if (!whisky_nt_thermal_support(thermal_context, 0) &&
+        !whisky_nt_thermal_support(thermal_context, 1)) {
+        /* The target creates the request even when neither optional provider
+         * is present. Support is queried independently by the caller. */
+    }
+    *request_out = request;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_PoGetThermalRequestSupport(
+    void *request_pointer, u32 cooling_type)
+{
+    struct whisky_nt_thermal_request *request = request_pointer;
+    if (!request || cooling_type > 1 || !READ_ONCE(request->valid))
+        return 0;
+    return whisky_nt_thermal_support(request->thermal_context, cooling_type);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_PoDeleteThermalRequest(void *request_pointer)
+{
+    struct whisky_nt_thermal_request *request = request_pointer;
+    if (!request)
+        return;
+    WRITE_ONCE(request->valid, 0);
+    if (request->device)
+        whisky_object_put(request->device);
+    whisky_nt_pool_free(request, 0x6c6f4350, true, 0);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetThermalPassiveCooling(
+    void *request_pointer, u8 level)
+{
+    struct whisky_nt_thermal_request *request = request_pointer;
+    if (!request || level > 100)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!whisky_nt_PoGetThermalRequestSupport(request, 0))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!READ_ONCE(request->valid))
+        return 0xc0000189U;
+    WRITE_ONCE(request->passive_level, level);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetThermalActiveCooling(
+    void *request_pointer, u8 enabled)
+{
+    struct whisky_nt_thermal_request *request = request_pointer;
+    if (!request)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!whisky_nt_PoGetThermalRequestSupport(request, 1))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!READ_ONCE(request->valid))
+        return 0xc0000189U;
+    WRITE_ONCE(request->active_cooling, enabled != 0);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
     void *device, const struct whisky_nt_kernel_unicode_string *dependency,
     u32 flags)
@@ -17096,6 +17207,16 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoDuplicateDependency(
     void *source, void *target);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoTestDependency(
     void *source, void *target, u32 *count, u32 *flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoCreateThermalRequest(
+    void **request, void *device, void *request_context,
+    void *thermal_context, u32 flags);
+static u8 WHISKY_NT_MS_ABI whisky_nt_PoGetThermalRequestSupport(
+    void *request, u32 cooling_type);
+static void WHISKY_NT_MS_ABI whisky_nt_PoDeleteThermalRequest(void *request);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetThermalPassiveCooling(
+    void *request, u8 level);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetThermalActiveCooling(
+    void *request, u8 enabled);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateWorkItem(void *device);
 static void WHISKY_NT_MS_ABI whisky_nt_ExAcquirePushLockExclusiveEx(
     void *push_lock, u32 flags);
@@ -19192,6 +19313,11 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoSetDependency", whisky_nt_IoSetDependency },
     { "IoDuplicateDependency", whisky_nt_IoDuplicateDependency },
     { "IoTestDependency", whisky_nt_IoTestDependency },
+    { "PoCreateThermalRequest", whisky_nt_PoCreateThermalRequest },
+    { "PoGetThermalRequestSupport", whisky_nt_PoGetThermalRequestSupport },
+    { "PoDeleteThermalRequest", whisky_nt_PoDeleteThermalRequest },
+    { "PoSetThermalPassiveCooling", whisky_nt_PoSetThermalPassiveCooling },
+    { "PoSetThermalActiveCooling", whisky_nt_PoSetThermalActiveCooling },
     { "IoAllocateWorkItem", whisky_nt_IoAllocateWorkItem },
     { "ExAcquirePushLockExclusiveEx", whisky_nt_ExAcquirePushLockExclusiveEx },
     { "ExAcquirePushLockSharedEx", whisky_nt_ExAcquirePushLockSharedEx },
