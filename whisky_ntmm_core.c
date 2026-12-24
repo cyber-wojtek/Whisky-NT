@@ -425,6 +425,7 @@ static atomic_t whisky_nt_deferred_image_frees = ATOMIC_INIT(0);
 static u64 whisky_ki_bugcheck_data[5];
 static u8 whisky_kd_debugger_enabled;
 static u8 whisky_kd_debugger_not_present = 1;
+static atomic_t whisky_kd_disable_depth = ATOMIC_INIT(0);
 static u8 whisky_ke_number_processors;
 static u8 whisky_kd_hv_com_port_in_use;
 static u8 whisky_kd_com_port_in_use;
@@ -12774,6 +12775,53 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoTestDependency(
 }
 
 
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_KdEnableDebugger(void)
+{
+    int depth = atomic_read(&whisky_kd_disable_depth);
+    if (depth > 0 && atomic_dec_return(&whisky_kd_disable_depth) != 0)
+        return WHISKY_NT_STATUS_SUCCESS;
+    if (depth <= 0)
+        atomic_set(&whisky_kd_disable_depth, 0);
+    WRITE_ONCE(whisky_kd_debugger_enabled, 0);
+    WRITE_ONCE(whisky_kd_debugger_not_present, 1);
+    return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KdDisableDebugger(void)
+{
+    if (atomic_inc_return(&whisky_kd_disable_depth) == 1) {
+        WRITE_ONCE(whisky_kd_debugger_enabled, 0);
+        WRITE_ONCE(whisky_kd_debugger_not_present, 1);
+    }
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_DbgPrompt(const char *prompt,
+                                                 char *response, u16 length)
+{
+    size_t prompt_length = 0;
+    if (!prompt)
+        return;
+    while (prompt_length < U16_MAX && prompt[prompt_length])
+        ++prompt_length;
+    if (response && length)
+        memset(response, 0, length);
+    /* The cold-boot target has no debugger transport. Preserve its bounded
+     * prompt/response validation without manufacturing a response string. */
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_DbgCommandString(const char *command,
+                                                        const char *response)
+{
+    size_t command_length = 0, response_length = 0;
+    if (command)
+        while (command_length < U16_MAX && command[command_length])
+            ++command_length;
+    if (response)
+        while (response_length < U16_MAX && response[response_length])
+            ++response_length;
+}
+
 static bool whisky_nt_thermal_support(void *context, u32 type)
 {
     void *provider = NULL;
@@ -12867,6 +12915,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetThermalActiveCooling(
     WRITE_ONCE(request->active_cooling, enabled != 0);
     return WHISKY_NT_STATUS_SUCCESS;
 }
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_KdEnableDebugger(void);
+static void WHISKY_NT_MS_ABI whisky_nt_KdDisableDebugger(void);
+static void WHISKY_NT_MS_ABI whisky_nt_DbgPrompt(const char *prompt,
+                                                 char *response, u16 length);
+static void WHISKY_NT_MS_ABI whisky_nt_DbgCommandString(const char *command,
+                                                        const char *response);
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoReserveDependency(
     void *device, const struct whisky_nt_kernel_unicode_string *dependency,
@@ -19313,6 +19368,10 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoSetDependency", whisky_nt_IoSetDependency },
     { "IoDuplicateDependency", whisky_nt_IoDuplicateDependency },
     { "IoTestDependency", whisky_nt_IoTestDependency },
+    { "KdEnableDebugger", whisky_nt_KdEnableDebugger },
+    { "KdDisableDebugger", whisky_nt_KdDisableDebugger },
+    { "DbgPrompt", whisky_nt_DbgPrompt },
+    { "DbgCommandString", whisky_nt_DbgCommandString },
     { "PoCreateThermalRequest", whisky_nt_PoCreateThermalRequest },
     { "PoGetThermalRequestSupport", whisky_nt_PoGetThermalRequestSupport },
     { "PoDeleteThermalRequest", whisky_nt_PoDeleteThermalRequest },
