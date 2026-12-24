@@ -485,3 +485,9 @@ stall-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c stall_semantic_test.c -o stall_semantic_test.obj
 	llvm-lib /def:ntoskrnl_stall_test.def /machine:x64 /out:ntoskrnl_stall_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no stall_semantic_test.obj ntoskrnl_stall_test.lib /out:stall_semantic_test.sys
+
+.PHONY: calendar-semantic-test
+calendar-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin -c calendar_semantic_test.c -o calendar_semantic_test.obj
+	llvm-lib /def:ntoskrnl_calendar_test.def /machine:x64 /out:ntoskrnl_calendar_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no calendar_semantic_test.obj ntoskrnl_calendar_test.lib /out:calendar_semantic_test.sys

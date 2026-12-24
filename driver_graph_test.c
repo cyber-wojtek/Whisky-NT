@@ -1060,6 +1060,9 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getenv("WHISKY_STANDALONE_PE")) {
+        if (registry_snapshot)
+            stage_registry_snapshot(fd, gateway, registry_snapshot);
+        selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         struct whisky_ntmm_pe_load fixture = {
             .image = (uintptr_t)partmgr_data,
             .size = partmgr_size,

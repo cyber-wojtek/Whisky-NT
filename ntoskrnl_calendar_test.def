@@ -1,0 +1,16 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlTimeToTimeFields
+    RtlTimeFieldsToTime
+    ZwOpenKey
+    ZwQueryValueKey
+    ZwSetValueKey
+    ZwDeleteValueKey
+    ZwDeleteKey
+    ZwClose
+    KeDelayExecutionThread
+    KfRaiseIrql
+    KeLowerIrql
+    memset
+    memcpy
+    __C_specific_handler

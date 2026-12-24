@@ -93,6 +93,7 @@
 #define CREATE_TRACE_POINTS
 #include "whisky_wmi_trace.h"
 #include "whisky_seh.h"
+#include "whisky_nt_calendar.h"
 #include "whisky_nt_thread_layouts.h"
 #include "whisky_nt_pool_priority.h"
 #include "whisky_x86_decoder.h"
@@ -7346,6 +7347,38 @@ static int whisky_registry_set_value(const u16 *key_path,
                                      u16 value_name_length, u32 type,
                                      const void *data, u32 data_length,
                                      struct whisky_nt_object **key_out);
+
+struct whisky_nt_calendar_state {
+    struct rcu_head rcu;
+    struct whisky_nt_leap_second_data data;
+};
+static struct whisky_nt_calendar_state whisky_nt_calendar_default = {
+    .data.enabled = 1,
+};
+static struct whisky_nt_calendar_state __rcu *whisky_nt_calendar_data =
+    &whisky_nt_calendar_default;
+static struct whisky_nt_object *whisky_nt_calendar_key;
+static struct whisky_registry_value_table *whisky_nt_calendar_values;
+static DEFINE_MUTEX(whisky_nt_calendar_init_lock);
+static DEFINE_SPINLOCK(whisky_nt_calendar_notify_lock);
+static bool whisky_nt_calendar_stopping;
+static bool whisky_nt_calendar_initialized;
+static void whisky_nt_calendar_reload(struct work_struct *work);
+static DECLARE_WORK(whisky_nt_calendar_work, whisky_nt_calendar_reload);
+static int whisky_nt_initialize_calendar(void);
+static void whisky_nt_calendar_shutdown(void);
+
+static void whisky_nt_calendar_registry_changed(
+    struct whisky_registry_value_table *values)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&whisky_nt_calendar_notify_lock, flags);
+    if (!whisky_nt_calendar_stopping &&
+        values == whisky_nt_calendar_values)
+        queue_work(system_unbound_wq, &whisky_nt_calendar_work);
+    spin_unlock_irqrestore(&whisky_nt_calendar_notify_lock, flags);
+}
 #define WHISKY_NT_PNP_EVENT_HARDWARE_PROFILE 1U
 #define WHISKY_NT_PNP_EVENT_DEVICE_INTERFACE 2U
 #define WHISKY_NT_PNP_EVENT_TARGET_DEVICE 3U
@@ -9744,6 +9777,49 @@ static __noreturn void whisky_nt_raise_access_violation(
     };
 
     whisky_seh_ExRaiseException(&record);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_RtlTimeToTimeFields(
+    const s64 *time, struct whisky_nt_time_fields *output)
+{
+    struct whisky_nt_time_fields fields;
+    struct whisky_nt_calendar_state *state;
+    s64 value;
+
+    if (copy_from_kernel_nofault(&value, time, sizeof(value)))
+        whisky_nt_raise_access_violation(time, false);
+    rcu_read_lock();
+    state = rcu_dereference(whisky_nt_calendar_data);
+    whisky_nt_calendar_fields(value, &state->data, &fields);
+    rcu_read_unlock();
+    if (whisky_copy_to_kernel_nofault(output, &fields, sizeof(fields)))
+        whisky_nt_raise_access_violation(output, true);
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlTimeFieldsToTime(
+    const struct whisky_nt_time_fields *input, s64 *output)
+{
+    struct whisky_nt_time_fields fields = {};
+    struct whisky_nt_calendar_state *state;
+    s64 plain;
+    s64 value;
+    bool valid;
+
+    /* Weekday is ignored by the target, including its memory access. */
+    if (copy_from_kernel_nofault(&fields, input,
+                                offsetof(struct whisky_nt_time_fields, weekday)))
+        whisky_nt_raise_access_violation(input, false);
+    if (!whisky_nt_calendar_plain_time(&fields, &plain))
+        return false;
+    rcu_read_lock();
+    state = rcu_dereference(whisky_nt_calendar_data);
+    valid = whisky_nt_calendar_time_from_plain(plain, &state->data, &value);
+    rcu_read_unlock();
+    if (!valid)
+        return false;
+    if (whisky_copy_to_kernel_nofault(output, &value, sizeof(value)))
+        whisky_nt_raise_access_violation(output, true);
+    return true;
 }
 
 void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithTag_raise(
@@ -14886,6 +14962,8 @@ static u32 whisky_registry_delete_value(
     }
     mutex_unlock(&table->lock);
     whisky_registry_value_put(value);
+    if (deleted)
+        whisky_nt_calendar_registry_changed(table);
     return deleted ? WHISKY_NT_STATUS_SUCCESS :
                      WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
 }
@@ -14927,7 +15005,141 @@ static u32 whisky_registry_replace_values(
     mutex_unlock(&table->lock);
     for (size_t i = 0; i < count; ++i)
         whisky_registry_value_put(values[i]);
+    whisky_nt_calendar_registry_changed(table);
     return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static void whisky_nt_calendar_reload(struct work_struct *work)
+{
+    static const u16 enabled_name[] = u"Enabled";
+    static const u16 leaps_name[] = u"LeapSeconds";
+    struct whisky_nt_object *key = READ_ONCE(whisky_nt_calendar_key);
+    struct whisky_nt_calendar_state *old;
+    struct whisky_nt_calendar_state *next = NULL;
+    struct whisky_registry_value_table *values;
+    struct whisky_registry_value *value;
+    unsigned long flags;
+    u32 status = 0;
+    u8 enabled = 1;
+
+    if (!key)
+        return;
+    values = key->registry_values;
+    mutex_lock(&values->lock);
+    /* The target rearms notification before querying values. A deleted key
+     * fails that rearm and retires the registration, preserving prior data. */
+    if (values->deleted) {
+        spin_lock_irqsave(&whisky_nt_calendar_notify_lock, flags);
+        whisky_nt_calendar_values = NULL;
+        WRITE_ONCE(whisky_nt_calendar_key, NULL);
+        spin_unlock_irqrestore(&whisky_nt_calendar_notify_lock, flags);
+        mutex_unlock(&values->lock);
+        whisky_object_put(key);
+        return;
+    }
+    old = rcu_dereference_protected(whisky_nt_calendar_data, true);
+    value = whisky_registry_find_value_locked(
+        values, enabled_name, sizeof(enabled_name) - sizeof(u16));
+    if (value && value->type == WHISKY_NT_REG_DWORD &&
+        value->data_length == sizeof(u32))
+        enabled = get_unaligned_le32(value->data) != 0;
+    /* Exact 0x79f246 publishes enablement even if reading or validating the
+     * leap records subsequently fails. Entries retain their previous value. */
+    WRITE_ONCE(old->data.enabled, enabled);
+    value = whisky_registry_find_value_locked(
+        values, leaps_name, sizeof(leaps_name) - sizeof(u16));
+    if (!value)
+        goto unlock;
+    next = kmalloc(sizeof(*next), GFP_KERNEL);
+    if (!next) {
+        status = 7;
+        goto unlock;
+    }
+    status = whisky_nt_calendar_parse_leaps(
+        value->type, value->data, value->data_length, &old->data, &next->data);
+    if (status || next->data.count == old->data.count)
+        goto unlock;
+    rcu_assign_pointer(whisky_nt_calendar_data, next);
+    next = NULL;
+    if (old != &whisky_nt_calendar_default)
+        kfree_rcu(old, rcu);
+unlock:
+    mutex_unlock(&values->lock);
+    kfree(next);
+    if (status)
+        pr_warn_ratelimited("whisky_ntmm: leap-second Registry read result=%u\n",
+                            status);
+}
+
+static int whisky_nt_initialize_calendar(void)
+{
+    static const u16 parent_path[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Control";
+    static const u16 path[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\LeapSecondInformation";
+    struct whisky_nt_object *key;
+    unsigned long flags;
+    int result = 0;
+
+    mutex_lock(&whisky_nt_calendar_init_lock);
+    if (READ_ONCE(whisky_nt_calendar_stopping)) {
+        result = -ESHUTDOWN;
+        goto unlock;
+    }
+    if (!whisky_nt_calendar_initialized) {
+        /* SYSTEM and its CurrentControlSet link precede leap-data setup.
+         * Preserve the plain-conversion fallback before that boot phase. */
+        key = whisky_registry_namespace_key(
+            parent_path, sizeof(parent_path) - sizeof(u16), false);
+        if (!key)
+            goto unlock;
+        whisky_object_put(key);
+        key = whisky_registry_namespace_key(path, sizeof(path) - sizeof(u16),
+                                            true);
+        if (!key) {
+            result = -ENOMEM;
+            goto unlock;
+        }
+        WRITE_ONCE(whisky_nt_calendar_key, key);
+        spin_lock_irqsave(&whisky_nt_calendar_notify_lock, flags);
+        whisky_nt_calendar_values = key->registry_values;
+        spin_unlock_irqrestore(&whisky_nt_calendar_notify_lock, flags);
+        whisky_nt_calendar_initialized = true;
+    }
+    spin_lock_irqsave(&whisky_nt_calendar_notify_lock, flags);
+    if (whisky_nt_calendar_values)
+        queue_work(system_unbound_wq, &whisky_nt_calendar_work);
+    spin_unlock_irqrestore(&whisky_nt_calendar_notify_lock, flags);
+unlock:
+    mutex_unlock(&whisky_nt_calendar_init_lock);
+    if (!result)
+        flush_work(&whisky_nt_calendar_work);
+    return result;
+}
+
+static void whisky_nt_calendar_shutdown(void)
+{
+    struct whisky_nt_calendar_state *old;
+    struct whisky_nt_object *key;
+    unsigned long flags;
+
+    mutex_lock(&whisky_nt_calendar_init_lock);
+    spin_lock_irqsave(&whisky_nt_calendar_notify_lock, flags);
+    whisky_nt_calendar_stopping = true;
+    whisky_nt_calendar_values = NULL;
+    spin_unlock_irqrestore(&whisky_nt_calendar_notify_lock, flags);
+    cancel_work_sync(&whisky_nt_calendar_work);
+    key = whisky_nt_calendar_key;
+    WRITE_ONCE(whisky_nt_calendar_key, NULL);
+    old = rcu_dereference_protected(whisky_nt_calendar_data, true);
+    WRITE_ONCE(whisky_nt_calendar_default.data.enabled, 1);
+    rcu_assign_pointer(whisky_nt_calendar_data, &whisky_nt_calendar_default);
+    synchronize_rcu();
+    if (old != &whisky_nt_calendar_default)
+        kfree(old);
+    if (key)
+        whisky_object_put(key);
+    mutex_unlock(&whisky_nt_calendar_init_lock);
 }
 
 static struct whisky_registry_value *whisky_registry_new_value(
@@ -18234,6 +18446,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
       whisky_nt_HviIsHypervisorMicrosoftCompatible },
     { "KeFlushWriteBuffer", whisky_nt_KeFlushWriteBuffer },
     { "KeStallExecutionProcessor", whisky_nt_KeStallExecutionProcessor },
+    { "RtlTimeToTimeFields", whisky_nt_RtlTimeToTimeFields },
+    { "RtlTimeFieldsToTime", whisky_nt_RtlTimeFieldsToTime },
     { "KeQueryHighestNodeNumber", whisky_nt_KeQueryHighestNodeNumber },
     { "KeQueryNodeActiveAffinity", whisky_nt_KeQueryNodeActiveAffinity },
     { "RtlIntegerToUnicodeString", whisky_nt_RtlIntegerToUnicodeString },
@@ -25814,7 +26028,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_DbgPrint(const char *format, ...)
     return result;
 }
 
-/* Exact 0x3a5150 tests CPUID.1:ECX[31] and excludes the Xen interface
+/* Exact 0x3a5150 tests CPUID.1:ECX[31] and excludes interface signature
  * signature at 0x4a33e2. No vendor-string or maximum-leaf test is made. */
 static u8 WHISKY_NT_MS_ABI whisky_nt_HviIsAnyHypervisorPresent(void)
 {
@@ -39095,6 +39309,7 @@ static void whisky_registry_namespace_cleanup(void)
     struct whisky_registry_key *key, *next;
     LIST_HEAD(retired);
 
+    whisky_nt_calendar_shutdown();
     mutex_lock(&whisky_nt_namespace_lock);
     list_for_each_entry_safe_reverse(key, next, &whisky_registry_key_objects,
                                      node) {
@@ -54795,6 +55010,8 @@ static u32 whisky_registry_delete_key_object(struct whisky_nt_object *key)
 unlock_key:
     mutex_unlock(&key->registry_values->lock);
     mutex_unlock(&whisky_nt_namespace_lock);
+    if (status == WHISKY_NT_STATUS_SUCCESS)
+        whisky_nt_calendar_registry_changed(key->registry_values);
     if (parent) {
         whisky_object_put(parent);
         whisky_object_put(key); /* namespace reference */
@@ -62893,6 +63110,9 @@ static long whisky_ntmm_ioctl_impl(struct file *file, unsigned int command,
             result = whisky_nt_check_image_execution();
             if (result)
                 return result;
+            result = whisky_nt_initialize_calendar();
+            if (result)
+                return result;
         }
         result = whisky_load_nt_image(&request, &response);
         if (result)
@@ -63008,6 +63228,11 @@ static long whisky_ntmm_ioctl_impl(struct file *file, unsigned int command,
         if (result) {
             status = result == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
                                         WHISKY_NT_STATUS_INVALID_PARAMETER;
+            goto driver_start_out_object;
+        }
+        result = whisky_nt_initialize_calendar();
+        if (result) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
             goto driver_start_out_object;
         }
         whisky_nt_initialize_io_policy();
