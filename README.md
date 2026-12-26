@@ -49,8 +49,8 @@ The project reconstructs Windows NT behavior from genuine Windows binaries. The 
 
 ## Objectives
 
-- Native execution of selected unmodified AMD64 Windows kernel binaries.
-- Windows userspace and kernel-mode compatibility within a unified NT environment as a long-term objective.
+- Native execution of unmodified AMD64 Windows binaries.
+- Windows userspace and kernel-mode compatibility within a unified NT environment.
 - Native execution and functional operation of Windows kernel drivers.
 - Implementation of Windows NT system calls and executive services.
 - Windows-compatible memory management, process management, object namespaces, security, and I/O.
@@ -145,7 +145,7 @@ The implementation includes:
 - Structured exception handling and AMD64 stack unwinding.
 - Selected Object Manager, Registry, security, HAL, ETW, and PnP interfaces.
 
-These subsystems are at different stages of implementation and validation. Whisky does not boot a Windows kernel as a guest operating system. It implements selected NT services for Windows kernel binaries while retaining Linux as the underlying kernel.
+These subsystems are at different stages of implementation and validation. Whisky does not boot a Windows kernel as a guest operating system; it implements the NT environment required by Windows binaries while retaining Linux as the underlying kernel.
 
 ### AMD64 structured exception handling
 
@@ -619,7 +619,7 @@ cmake --build build
 
 ### Windows-target semantic fixtures
 
-The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These targets build focused SEH and Registry fixtures.
+The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These commands build two of the fixtures.
 
 ```sh
 make seh-semantic-test
