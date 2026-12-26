@@ -2826,6 +2826,20 @@ struct whisky_nt_security_subject_context {
     void *process_audit_id;
 };
 
+struct whisky_nt_access_state_header {
+    u64 operation_id;
+    u8 security_evaluated;
+    u8 generate_audit;
+    u8 generate_on_close;
+    u8 privileges_allocated;
+    u32 flags;
+    u32 remaining_desired_access;
+    u32 previously_granted_access;
+    u32 original_desired_access;
+    struct whisky_nt_security_subject_context subject;
+};
+static_assert(offsetof(struct whisky_nt_access_state_header, subject) == 0x20);
+
 struct whisky_nt_type_info {
     u16 length;
     u8 flags;
@@ -19457,6 +19471,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ObReferenceObjectByHandleWithTag(
 static void *WHISKY_NT_MS_ABI whisky_nt_ObGetObjectType(void *body);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ObReferenceObjectByPointer(
     void *body, u32 desired_access, void *object_type, u8 access_mode);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ObOpenObjectByPointer(
+    void *body, u32 attributes, struct whisky_nt_access_state_header *access_state,
+    u32 desired_access, void *object_type, u8 access_mode, unsigned long *handle);
 static u8 WHISKY_NT_MS_ABI whisky_nt_ObReferenceObjectSafe(void *body);
 static u32 WHISKY_NT_MS_ABI whisky_nt_PsSetCreateProcessNotifyRoutine(
     void *routine, u8 remove);
@@ -19466,6 +19483,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExGetSystemFirmwareTable(
     u32 provider, u32 table_id, void *buffer, u32 length, u32 *returned);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ObSetSecurityObjectByPointer(
     void *body, u32 information, const void *descriptor);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetSecurityObject(
+    unsigned long handle, u32 information, const void *descriptor);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ObGetObjectSecurity(
     void *body, void **descriptor, u8 *allocated);
 static void WHISKY_NT_MS_ABI whisky_nt_ObReleaseObjectSecurity(
@@ -20053,9 +20072,11 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "ExGetSystemFirmwareTable", whisky_nt_ExGetSystemFirmwareTable },
     { "ExUuidCreate", whisky_nt_ExUuidCreate },
     { "ObSetSecurityObjectByPointer", whisky_nt_ObSetSecurityObjectByPointer },
+    { "ZwSetSecurityObject", whisky_nt_ZwSetSecurityObject },
     { "ObGetObjectSecurity", whisky_nt_ObGetObjectSecurity },
     { "ObReleaseObjectSecurity", whisky_nt_ObReleaseObjectSecurity },
     { "ObReferenceObjectByPointer", whisky_nt_ObReferenceObjectByPointer },
+    { "ObOpenObjectByPointer", whisky_nt_ObOpenObjectByPointer },
     { "ObReferenceObjectSafe", whisky_nt_ObReferenceObjectSafe },
     { "IofCompleteRequest", whisky_nt_IofCompleteRequest },
     { "IoCompleteRequest", whisky_nt_IofCompleteRequest },
@@ -46164,30 +46185,40 @@ static u32 whisky_object_maximum_access(unsigned int type)
 
 static u32 whisky_nt_grant_object_access(
     unsigned int type, unsigned long *access, const void *descriptor,
-    u32 descriptor_length, bool check_security)
+    u32 descriptor_length, bool check_security,
+    const struct whisky_nt_security_subject_context *supplied_subject,
+    u32 previously_granted)
 {
-    struct whisky_nt_security_subject_context subject;
+    struct whisky_nt_security_subject_context current_subject;
+    const struct whisky_nt_security_subject_context *subject = supplied_subject;
     struct whisky_nt_token *token;
     struct whisky_nt_access_privileges used = {};
     u32 requested;
-    u32 granted = 0;
+    u32 granted = previously_granted;
     u32 status = WHISKY_NT_STATUS_SUCCESS;
 
     requested = whisky_object_map_generic_access(type, (u32)*access);
     if (!check_security ||
         (!descriptor && !(requested & WHISKY_NT_ACCESS_SYSTEM_SECURITY))) {
-        *access = requested & ~WHISKY_NT_MAXIMUM_ALLOWED;
+        *access = (requested & ~WHISKY_NT_MAXIMUM_ALLOWED) | granted;
         if (requested & WHISKY_NT_MAXIMUM_ALLOWED)
             *access |= whisky_object_maximum_access(type);
         return WHISKY_NT_STATUS_SUCCESS;
     }
-    if (!whisky_nt_capture_subject(&subject))
-        return WHISKY_NT_STATUS_ACCESS_DENIED;
-    if (subject.client_token && subject.impersonation_level < 2) {
-        whisky_nt_SeReleaseSubjectContext(&subject);
-        return WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+    if (!subject) {
+        if (!whisky_nt_capture_subject(&current_subject))
+            return WHISKY_NT_STATUS_ACCESS_DENIED;
+        subject = &current_subject;
     }
-    token = subject.client_token ? subject.client_token : subject.primary_token;
+    if (subject->client_token && subject->impersonation_level < 2) {
+        status = WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+        goto release_subject;
+    }
+    token = subject->client_token ?: subject->primary_token;
+    if (!token) {
+        status = WHISKY_NT_STATUS_ACCESS_DENIED;
+        goto release_subject;
+    }
     down_read(&token->security_lock);
     if (!whisky_nt_grant_system_security(token, &requested, &granted, &used)) {
         status = WHISKY_NT_STATUS_PRIVILEGE_NOT_HELD;
@@ -46205,7 +46236,9 @@ static u32 whisky_nt_grant_object_access(
     up_read(&token->security_lock);
     if (status == WHISKY_NT_STATUS_SUCCESS)
         *access = granted;
-    whisky_nt_SeReleaseSubjectContext(&subject);
+release_subject:
+    if (!supplied_subject)
+        whisky_nt_SeReleaseSubjectContext(&current_subject);
     return status;
 }
 
@@ -46217,7 +46250,7 @@ static u32 whisky_nt_grant_existing_object_access(
     down_read(&object->security_lock);
     status = whisky_nt_grant_object_access(
         object->type, access, object->security_descriptor,
-        object->security_descriptor_length, check_security);
+        object->security_descriptor_length, check_security, NULL, 0);
     up_read(&object->security_lock);
     return status;
 }
@@ -46241,7 +46274,7 @@ static unsigned long whisky_create_object_handle(
 
     *status = whisky_nt_grant_object_access(
         type, &access, security_descriptor, security_descriptor_length,
-        check_security);
+        check_security, NULL, 0);
     if (*status != WHISKY_NT_STATUS_SUCCESS) {
         kfree(name);
         kfree(target);
@@ -55263,19 +55296,15 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoCreateDeviceSecure(
     return status;
 }
 
-static unsigned long whisky_open_object_handle(
+static unsigned long whisky_insert_object_handle(
     struct whisky_nt_handle_table *table, struct whisky_nt_object *object,
-    unsigned long access, bool lookup_by_name, bool check_security,
+    unsigned long access, bool lookup_by_name,
     u32 handle_attributes, unsigned long *status)
 {
     struct whisky_nt_handle_entry *entry;
     u32 index;
     int result;
 
-    *status = whisky_nt_grant_existing_object_access(
-        object, &access, check_security);
-    if (*status != WHISKY_NT_STATUS_SUCCESS)
-        return 0;
     entry = kzalloc(sizeof(*entry), GFP_KERNEL);
     if (!entry) {
         *status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
@@ -55321,6 +55350,85 @@ static unsigned long whisky_open_object_handle(
     return (index << 2) |
            (table == &whisky_kernel_handles ?
             WHISKY_NT_HANDLE_KERNEL_MASK : 0);
+}
+
+static unsigned long whisky_open_object_handle(
+    struct whisky_nt_handle_table *table, struct whisky_nt_object *object,
+    unsigned long access, bool lookup_by_name, bool check_security,
+    u32 handle_attributes, unsigned long *status)
+{
+    *status = whisky_nt_grant_existing_object_access(object, &access, check_security);
+    if (*status)
+        return 0;
+    return whisky_insert_object_handle(table, object, access, lookup_by_name,
+                                        handle_attributes, status);
+}
+
+/* ObOpenObjectByPointer, 19041.2965 RVA 0x67ea30. */
+static u32 WHISKY_NT_MS_ABI whisky_nt_ObOpenObjectByPointer(
+    void *body, u32 attributes, struct whisky_nt_access_state_header *access_state,
+    u32 desired_access, void *object_type, u8 access_mode, unsigned long *handle)
+{
+    struct whisky_nt_type_descriptor *requested = whisky_resolve_type_token(object_type);
+    struct whisky_nt_handle_table *table = &whisky_kernel_handles;
+    struct whisky_task_context *context = NULL;
+    struct whisky_nt_process *process = NULL;
+    struct whisky_nt_object *object;
+    unsigned long result = 0, entry_status, access = desired_access;
+    u32 status;
+
+    whisky_nt_xstate_suspend();
+    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (whisky_copy_to_kernel_nofault(handle, &result, sizeof(result)))
+        goto out;
+    status = WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+    if (!requested && (object_type || access_mode))
+        goto out;
+    status = WHISKY_NT_STATUS_INVALID_HANDLE;
+    object = whisky_reference_native_body_state(body, 0, true);
+    if (!object)
+        goto out;
+    status = WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+    if (!object->type_descriptor || (requested && requested != object->type_descriptor))
+        goto put_object;
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (attributes & object->type_descriptor->type_info.invalid_attributes)
+        goto put_object;
+    if (!(attributes & WHISKY_NT_OBJ_KERNEL_HANDLE)) {
+        context = whisky_find_task_context_get(current);
+        process = context ? context->process : NULL;
+        if (!process) {
+            status = WHISKY_NT_STATUS_INVALID_HANDLE;
+            goto put_object;
+        }
+        table = &process->handles;
+    }
+    if (access_state)
+        access = access_state->remaining_desired_access;
+    down_read(&object->security_lock);
+    status = whisky_nt_grant_object_access(
+        object->type, &access, object->security_descriptor,
+        object->security_descriptor_length,
+        access_mode || (attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK),
+        access_state ? &access_state->subject : NULL,
+        access_state ? access_state->previously_granted_access : 0);
+    up_read(&object->security_lock);
+    if (status)
+        goto put_object;
+    result = whisky_insert_object_handle(table, object, access, false,
+                                         attributes, &entry_status);
+    status = entry_status;
+    if (result && whisky_copy_to_kernel_nofault(handle, &result, sizeof(result))) {
+        whisky_close_handle(process, result, true);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+put_object:
+    whisky_object_put(object);
+out:
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
 }
 
 static int whisky_nt_copy_kernel_unicode_name(
@@ -57387,7 +57495,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateKey(
 
         status = whisky_nt_grant_object_access(
             WHISKY_NT_OBJECT_KEY, &granted_access, security_descriptor,
-            security_descriptor_length, check_security);
+            security_descriptor_length, check_security, NULL, 0);
         if (status)
             goto out_parent;
     }

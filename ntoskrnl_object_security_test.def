@@ -4,6 +4,8 @@ EXPORTS
     IoCreateDevice
     IoDeleteDevice
     ObSetSecurityObjectByPointer
+    ObOpenObjectByPointer
+    ZwSetSecurityObject
     ObGetObjectSecurity
     ObReleaseObjectSecurity
     SeConvertStringSecurityDescriptorToSecurityDescriptor
@@ -21,6 +23,7 @@ EXPORTS
     ZwWaitForSingleObject
     IoGetFileObjectGenericMapping
     IoFileObjectType DATA
+    IoDeviceObjectType DATA
     RtlMapGenericMask
     memset
     SeAssignSecurity

@@ -43,6 +43,9 @@ _Static_assert(sizeof(struct object_attributes) == 0x30, "OBJECT_ATTRIBUTES ABI"
 __declspec(dllimport) NTSTATUS IoCreateDevice(void *, uint32_t, void *, uint32_t, uint32_t, uint8_t, void **);
 __declspec(dllimport) void IoDeleteDevice(void *);
 __declspec(dllimport) NTSTATUS ObSetSecurityObjectByPointer(void *, uint32_t, const void *);
+__declspec(dllimport) NTSTATUS ObOpenObjectByPointer(
+    void *, uint32_t, void *, uint32_t, void *, uint8_t, void **);
+__declspec(dllimport) NTSTATUS ZwSetSecurityObject(void *, uint32_t, const void *);
 __declspec(dllimport) NTSTATUS ObGetObjectSecurity(void *, void **, uint8_t *);
 __declspec(dllimport) void ObReleaseObjectSecurity(void *, uint8_t);
 __declspec(dllimport) NTSTATUS SeConvertStringSecurityDescriptorToSecurityDescriptor(const uint16_t *, uint32_t, void **, uint32_t *);
@@ -68,6 +71,7 @@ __declspec(dllimport) void PsTerminateSystemThread(NTSTATUS);
 __declspec(dllimport) NTSTATUS ZwWaitForSingleObject(void *, uint8_t, const int64_t *);
 __declspec(dllimport) const uint32_t *IoGetFileObjectGenericMapping(void);
 __declspec(dllimport) void *IoFileObjectType;
+__declspec(dllimport) void *IoDeviceObjectType;
 __declspec(dllimport) void RtlMapGenericMask(uint32_t *, const uint32_t *);
 
 static void *volatile image_anchor = (void *)&image_anchor;
@@ -146,7 +150,7 @@ static NTSTATUS test_device_security(void *driver)
     struct relative_sd *initial = 0, *updated = 0, *invalid = 0;
     uint8_t initial_allocated = 0, updated_allocated = 0;
     uint8_t invalid_allocated = 1;
-    void *thread = 0;
+    void *thread = 0, *handle = 0, *referenced = 0;
     NTSTATUS status;
     uint32_t failure = 0;
 
@@ -174,8 +178,39 @@ static NTSTATUS test_device_security(void *driver)
     REQUIRE(!status && allow_sd, 5);
     status = SeConvertStringSecurityDescriptorToSecurityDescriptor(u"D:", 1, &deny_sd, 0);
     REQUIRE(!status && deny_sd, 6);
-    status = ObSetSecurityObjectByPointer(test_device, 4, deny_sd);
+    status = ObOpenObjectByPointer(test_device, 0x200, 0, 0x40000,
+                                   IoDeviceObjectType, 0, &handle);
+    REQUIRE(!status && (intptr_t)handle < 0, 25);
+    {
+        uint32_t info[2] = {0, 0};
+        void *bad = (void *)(uintptr_t)1;
+
+        status = ObReferenceObjectByHandle(handle, 0, IoDeviceObjectType, 0,
+                                            &referenced, info);
+        REQUIRE(!status && referenced == test_device && info[1] == 0x40000, 26);
+        ObDereferenceObject(referenced); referenced = 0;
+        status = ObOpenObjectByPointer(test_device, 0x200, 0, 1,
+                                       IoFileObjectType, 0, &bad);
+        REQUIRE(status == (NTSTATUS)0xc0000024U && !bad, 27);
+    }
+    REQUIRE(ZwSetSecurityObject(handle, 1, deny_sd) == (NTSTATUS)0xc0000079U, 28);
+    REQUIRE(ZwSetSecurityObject(handle, 4, 0) == (NTSTATUS)0xc0000005U, 29);
+    status = ZwSetSecurityObject(handle, 4, deny_sd);
     REQUIRE(!status, 7);
+    {
+        void *denied = (void *)(uintptr_t)1;
+
+        status = ObOpenObjectByPointer(test_device, 0x600, 0, 1,
+                                       IoDeviceObjectType, 0, &denied);
+        REQUIRE(status == (NTSTATUS)0xc0000022U && !denied, 30);
+    }
+    {
+        void *closed = handle;
+
+        status = ZwClose(handle); handle = 0;
+        REQUIRE(!status, 31);
+        REQUIRE(ZwSetSecurityObject(closed, 4, deny_sd) == (NTSTATUS)0xc0000008U, 32);
+    }
     status = ObGetObjectSecurity(test_device, (void **)&updated, &updated_allocated);
     REQUIRE(!status && updated_allocated && updated && updated->dacl, 8);
     REQUIRE(!((struct acl *)part(updated, updated->dacl))->count, 9);
@@ -206,6 +241,8 @@ static NTSTATUS test_device_security(void *driver)
     status = ZwWaitForSingleObject(thread, 0, 0);
     REQUIRE(!status && !reader_failure, 22);
 out:
+    if (referenced) ObDereferenceObject(referenced);
+    if (handle) ZwClose(handle);
     if (thread) { ZwWaitForSingleObject(thread, 0, 0); ZwClose(thread); }
     if (invalid) ExFreePool(invalid);
     if (updated) ObReleaseObjectSecurity(updated, updated_allocated);

@@ -558,17 +558,12 @@ static u32 whisky_nt_security_file_operation(
     return status;
 }
 
-static u32 WHISKY_NT_MS_ABI whisky_nt_ObSetSecurityObjectByPointer(
-    void *body, u32 information, const void *descriptor)
+static u32 whisky_nt_set_object_security(struct whisky_nt_object *object,
+                                         u32 information, const void *descriptor)
 {
-    struct whisky_nt_object *object;
+    void *body = object->native_body;
     u32 status;
 
-    whisky_nt_xstate_suspend();
-    object = whisky_reference_native_body_state(body, 0, true);
-    status = WHISKY_NT_STATUS_INVALID_HANDLE;
-    if (!object)
-        goto out;
     if (!object->type_descriptor) {
         status = WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
     } else if (object->type_descriptor->type_info.security_procedure) {
@@ -609,8 +604,78 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ObSetSecurityObjectByPointer(
     } else {
         status = whisky_nt_security_replace_object(object, information, descriptor);
     }
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ObSetSecurityObjectByPointer(
+    void *body, u32 information, const void *descriptor)
+{
+    struct whisky_nt_object *object;
+    u32 status = WHISKY_NT_STATUS_INVALID_HANDLE;
+
+    whisky_nt_xstate_suspend();
+    object = whisky_reference_native_body_state(body, 0, true);
+    if (object) {
+        status = whisky_nt_set_object_security(object, information, descriptor);
+        whisky_object_put(object);
+    }
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+/* NtSetSecurityObject, 19041.2965 RVA 0x5e30e0 and access mapping at 0x5e3418. */
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetSecurityObject(
+    unsigned long handle, u32 information, const void *descriptor)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    struct whisky_nt_security_descriptor_relative *captured = NULL;
+    struct whisky_task_context *context;
+    struct whisky_nt_object *object;
+    u32 length, status, access = 0;
+    int error;
+
+    if (!descriptor)
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (information & 0x10000U) { /* BACKUP_SECURITY_INFORMATION */
+        information |= 0x7fU;
+        access = WHISKY_NT_ACCESS_SYSTEM_SECURITY | WHISKY_NT_WRITE_OWNER | 0x40000U;
+    }
+    if (information & 0x13U)
+        access |= WHISKY_NT_WRITE_OWNER;
+    if (information & 4U)
+        access |= 0x40000U; /* WRITE_DAC */
+    if ((information & 0x1e8U) ||
+        ((information & 0x1f8U) && (information & 0x50000000U)))
+        access |= WHISKY_NT_ACCESS_SYSTEM_SECURITY;
+
+    whisky_nt_xstate_suspend();
+    context = whisky_find_task_context_get(current);
+    object = whisky_reference_handle_ex(context ? context->process : NULL,
+                                         handle, 0, access, true,
+                                         &status, NULL, NULL);
+    if (!object)
+        goto out;
+
+    error = whisky_nt_capture_security_descriptor_kernel(descriptor,
+                                                         (void **)&captured, &length);
+    if (error) {
+        status = error == -ENOMEM ? WHISKY_NT_STATUS_NO_MEMORY :
+                 error == -EFAULT ? WHISKY_NT_STATUS_ACCESS_VIOLATION :
+                                    WHISKY_NT_STATUS_INVALID_SECURITY_DESCR;
+    } else {
+        if ((information & 0x10000U) && !(captured->control & WHISKY_NT_SD_DACL_PRESENT))
+            information &= ~0x1f8U;
+        if (((information & 1U) && !captured->owner) ||
+            ((information & 2U) && !captured->group))
+            status = WHISKY_NT_STATUS_INVALID_SECURITY_DESCR;
+        else
+            status = whisky_nt_set_object_security(object, information, captured);
+    }
+    kfree(captured);
     whisky_object_put(object);
 out:
+    if (context)
+        whisky_context_put(context);
     whisky_nt_xstate_resume();
     return status;
 }
