@@ -694,7 +694,7 @@ The project currently does not provide complete NT executive semantics, general 
         <img src="https://github.com/retroman464.png?size=160" width="80" height="80" alt="retroman464"><br>
         <strong>retroman464</strong>
       </a><br>
-      <sub>Contributor</sub>
+      <sub>Small Contributor</sub>
     </td>
   </tr>
 </table>
