@@ -5,6 +5,9 @@ typedef int32_t NTSTATUS;
 #ifndef WHISKY_PNP_ID_MODE
 #define WHISKY_PNP_ID_MODE 0
 #endif
+#ifndef WHISKY_PNP_EJECT_TEST
+#define WHISKY_PNP_EJECT_TEST 0
+#endif
 __declspec(dllimport) NTSTATUS IoReportDetectedDevice(
     void *, uint32_t, uint32_t, uint32_t, void *, void *, uint8_t, void **);
 __declspec(dllimport) NTSTATUS IoCreateDevice(
@@ -14,6 +17,7 @@ __declspec(dllimport) void *IoAttachDeviceToDeviceStack(void *, void *);
 __declspec(dllimport) void IoDetachDevice(void *);
 __declspec(dllimport) void IoInvalidateDeviceRelations(void *, uint32_t);
 __declspec(dllimport) void IoInvalidateDeviceState(void *);
+__declspec(dllimport) void IoRequestDeviceEject(void *);
 __declspec(dllimport) void *ExAllocatePoolWithTag(uint32_t, uint64_t, uint32_t);
 __declspec(dllimport) uintptr_t ObfReferenceObject(void *);
 __declspec(dllimport) void ObfDereferenceObject(void *);
@@ -57,6 +61,11 @@ static volatile uint32_t query_mode;
 static volatile uint32_t identity_count;
 static volatile uint32_t bus_information_count;
 static volatile uint32_t removal_count;
+#if WHISKY_PNP_EJECT_TEST
+static volatile uint32_t eject_query_count, eject_cancel_count, eject_count;
+static volatile uint32_t eject_veto = 1;
+static volatile uint32_t eject_relation_count;
+#endif
 static volatile uint32_t usage_count;
 static volatile uint32_t usage_in_path;
 static _Alignas(8) uint8_t delay_event[0x18];
@@ -288,7 +297,41 @@ static NTSTATUS dispatch(void *device, void *irp)
     NTSTATUS status = (NTSTATUS)0xc00000bb;
     void *information = 0;
     uint8_t minor = stack[1];
-    if (stack[0] == 0x1b && device == parent_fdo && minor == 7) {
+#if WHISKY_PNP_EJECT_TEST
+    if (stack[0] == 0x1b && device == child_pdo && minor == 7 &&
+        *(uint32_t *)(stack + 8) == 1) {
+        struct {
+            uint32_t count, padding;
+            void *objects[2];
+        } *relations = ExAllocatePoolWithTag(1, sizeof(*relations), 0x526e7050);
+
+        if (relations) {
+            relations->count = 2;
+            relations->objects[0] = relations->objects[1] = device;
+            ObfReferenceObject(device);
+            ObfReferenceObject(device);
+            information = relations;
+            status = 0;
+            ++eject_relation_count;
+        } else {
+            status = (NTSTATUS)0xc000009a;
+        }
+    } else if (stack[0] == 0x1b && device == child_pdo && minor == 1) {
+        ++eject_query_count;
+        status = eject_veto ? (NTSTATUS)0xc0000022 : 0;
+    } else if (stack[0] == 0x1b && device == child_pdo && minor == 3) {
+        ++eject_cancel_count;
+        status = 0;
+    } else if (stack[0] == 0x1b && device == child_pdo && minor == 0x11) {
+        if (removal_count != 1)
+            ++callback_errors;
+        query_mode = 2;
+        ++eject_count;
+        status = 0;
+    } else
+#endif
+    if (stack[0] == 0x1b && device == parent_fdo && minor == 7 &&
+        *(uint32_t *)(stack + 8) == 0) {
         struct relations {
             uint32_t count;
             uint32_t padding;
@@ -396,7 +439,8 @@ static NTSTATUS dispatch(void *device, void *irp)
     *(NTSTATUS *)((uint8_t *)irp + 0x30) = status;
     IofCompleteRequest(irp, 0);
     if (device == child_pdo && minor == 2) {
-        IoDeleteDevice(device);
+        if (!WHISKY_PNP_EJECT_TEST)
+            IoDeleteDevice(device);
         ++removal_count;
     }
     return status;
@@ -573,12 +617,40 @@ NTSTATUS DriverEntry(void *driver, void *registry)
             node_pointer(child_pdo) != node || identity_count != 4 || removal_count)
             return (NTSTATUS)(0xc0020302 + mode);
     }
+#if WHISKY_PNP_EJECT_TEST
+    IoRequestDeviceEject(child_pdo);
+    for (unsigned retry = 0; retry < 2000; ++retry) {
+        uintptr_t count = ObfReferenceObject(child_pdo);
+        ObfDereferenceObject(child_pdo);
+        if (eject_cancel_count == 1 && count == references)
+            break;
+        delay();
+    }
+    if (eject_query_count != 1 || eject_cancel_count != 1 ||
+        eject_relation_count != 1 || eject_count || removal_count ||
+        node_pointer(child_pdo) != node ||
+        *(uint32_t *)((uint8_t *)node + 0x12c) != 0x302)
+        return (NTSTATUS)0xc0020320;
+    eject_veto = 0;
+    IoRequestDeviceEject(child_pdo);
+    for (unsigned retry = 0; retry < 2000; ++retry) {
+        if (eject_count && !node_pointer(child_pdo))
+            break;
+        delay();
+    }
+    if (eject_count != 1 || eject_query_count != 2 || eject_cancel_count != 1 ||
+        eject_relation_count != 2 || removal_count != 1 ||
+        node_pointer(child_pdo) || callback_errors)
+        return (NTSTATUS)0xc0020321;
+    IoDeleteDevice(child_pdo);
+#else
     query_mode = 2;
     IoInvalidateDeviceRelations(parent_pdo, 0);
     for (unsigned retry = 0; retry < 2000 && !removal_count; ++retry)
         delay();
     if (removal_count != 1)
         return (NTSTATUS)0xc0020306;
+#endif
     if (*(void **)(parent_node + 8) || *(void **)(parent_node + 0x18))
         return (NTSTATUS)0xc0020309;
     child_pdo = 0;

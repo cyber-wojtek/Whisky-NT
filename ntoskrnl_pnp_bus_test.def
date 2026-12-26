@@ -12,6 +12,7 @@ EXPORTS
     IoDetachDevice
     IoInvalidateDeviceRelations
     IoInvalidateDeviceState
+    IoRequestDeviceEject
     IoGetDevicePropertyData
     IoGetDeviceProperty
     ExAllocatePoolWithTag

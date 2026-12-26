@@ -188,6 +188,12 @@ pnp-bus-semantic-test:
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_bus_semantic_test.obj ntoskrnl_pnp_bus_test.lib /out:pnp_bus_semantic_test.sys
 	for mode in 1 2 3; do clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -DWHISKY_PNP_ID_MODE=$$mode -c pnp_bus_semantic_test.c -o pnp_identity_$$mode.obj && lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_identity_$$mode.obj ntoskrnl_pnp_bus_test.lib /out:pnp_identity_$$mode.sys || exit 1; done
 
+.PHONY: pnp-eject-semantic-test
+pnp-eject-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -DWHISKY_PNP_EJECT_TEST=1 -c pnp_bus_semantic_test.c -o pnp_eject_semantic_test.obj
+	llvm-lib /def:ntoskrnl_pnp_bus_test.def /machine:x64 /out:ntoskrnl_pnp_bus_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_eject_semantic_test.obj ntoskrnl_pnp_bus_test.lib /out:pnp_eject_semantic_test.sys
+
 .PHONY: thread-affinity-semantic-test
 thread-affinity-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c thread_affinity_semantic_test.c -o thread_affinity_semantic_test.obj
