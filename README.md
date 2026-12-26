@@ -49,8 +49,8 @@ The project reconstructs Windows NT behavior from genuine Windows binaries. The 
 
 ## Objectives
 
-- Native execution of unmodified AMD64 Windows binaries.
-- Windows userspace and kernel-mode compatibility within a unified NT environment.
+- Native execution of selected unmodified AMD64 Windows kernel binaries.
+- Windows userspace and kernel-mode compatibility within a unified NT environment as a long-term objective.
 - Native execution and functional operation of Windows kernel drivers.
 - Implementation of Windows NT system calls and executive services.
 - Windows-compatible memory management, process management, object namespaces, security, and I/O.
@@ -145,7 +145,7 @@ The implementation includes:
 - Structured exception handling and AMD64 stack unwinding.
 - Selected Object Manager, Registry, security, HAL, ETW, and PnP interfaces.
 
-These subsystems are at different stages of implementation and validation. Whisky does not boot a Windows kernel as a guest operating system; it implements the NT environment required by Windows binaries while retaining Linux as the underlying kernel.
+These subsystems are at different stages of implementation and validation. Whisky does not boot a Windows kernel as a guest operating system. It implements selected NT services for Windows kernel binaries while retaining Linux as the underlying kernel.
 
 ### AMD64 structured exception handling
 
@@ -155,7 +155,7 @@ The implementation captures and restores AMD64 contexts, including validated `CO
 
 The semantic fixture exercises dynamic table registration and rundown, malformed metadata, prologue and epilogue unwinding, chained records, scope filters and `__finally`, selected hardware exceptions, XMM state, and software raises.
 
-This is a tested subset, not complete Windows SEH compatibility. Unsupported unwind operations and malformed metadata are rejected. If an exception is unhandled or an unwind cannot reach its target, the current kernel path panics rather than providing Windows-equivalent process recovery. The exact-target fixtures cover the paths listed above, while full Windows equivalence remains unverified.
+This is a tested subset, not complete Windows SEH compatibility. Unsupported unwind operations and malformed metadata are rejected. If an exception is unhandled or an unwind cannot reach its target, the current kernel path panics rather than providing Windows-equivalent process recovery. The pushed exact-target update expands coverage for epilogues, chained records, and control-flow forms. Full Windows equivalence remains unverified. Full integrated SEH on the documented TCG configuration retains the recorded `0xe8044009` result.
 
 ### NT executive
 
@@ -209,7 +209,7 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A fresh active-order replay using the Windows 10 19045.2965 images rejects Wdf01000 with nine unresolved `ntoskrnl.exe` imports in both native GS and translated FS modes after CNG `DriverEntry` succeeds. Earlier builds recorded Wdf01000 gates of 16 and 23 imports. The preceding release passed genuine partmgr admission and `DriverEntry` in native and translated modes with the exact kernel, HAL, WMILIB and partmgr images. The standalone replay stages the configured boot-volume context and preserves strict import admission. With pool diagnostics enabled, the serial trace confirms partmgr's registered reinitialization callback ran once with extension count 1. The attached disk-stack lifecycle remains open.
+The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. A strict replay tied to the current pushed source has not been recorded. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
 
 `IoOpenDriverRegistryKey` validates the service `Type` and opens
 `Parameters` with the target access mask. Persistent state resolves
@@ -221,11 +221,42 @@ handle closure, local and redirected state, and the state key owner, group
 and inherited ACE flags. Per-open key-body tags and creation of missing
 intermediate redirected ancestors remain open.
 
-The active Wdf01000 gate is `IoGetInitiatorProcess`,
-`IoRegisterLastChanceShutdownNotification`, `IoRegisterShutdownNotification`,
-`IoRequestDeviceEject`, `IoUnregisterShutdownNotification`,
-`ObOpenObjectByPointer`, `PoFxCompleteDirectedPowerDown`, `ZwCreateFile` and
-`ZwSetSecurityObject`, all from `ntoskrnl.exe`.
+The nine-name Wdf01000 gate recorded at the DMA bus-interface snapshot was
+`IoGetInitiatorProcess`, `IoRegisterLastChanceShutdownNotification`,
+`IoRegisterShutdownNotification`, `IoRequestDeviceEject`,
+`IoUnregisterShutdownNotification`, `ObOpenObjectByPointer`,
+`PoFxCompleteDirectedPowerDown`, `ZwCreateFile`, and `ZwSetSecurityObject`,
+all from `ntoskrnl.exe`. Later pushed source implements the shutdown
+notification, pointer-open, and shared CREATE paths, and adds the PnP eject
+path. Their presence in source does not establish that a current strict WDF
+replay resolves those imports or admits Wdf01000.
+
+The shutdown notification implementation retains device references, delivers
+ordinary notifications before last-chance notifications in LIFO order,
+waits for pending completion, and removes matching registrations on
+unregister or device deletion. Focused LTS fixtures cover duplicate
+registration, dispatch failure, cancellation from a live callback, allocation
+failure, and reference release in native and translated modes. Filesystem
+shutdown queues and ancillary registration ETW remain open.
+
+`ObOpenObjectByPointer` creates typed kernel handles with the requested
+access checks, and handle-based security updates publish the tested DACL
+changes. Focused fixtures cover access grants and denial, wrong object type,
+cleared failure output, invalid or closed handles, descriptor errors, and
+DACL updates in both modes. Supplied access-state audit bookkeeping,
+type-specific open callbacks, and advanced security auditing remain open.
+
+The shared file CREATE path carries disposition, options, attributes, share
+access, allocation size, and captured EA data through IRP dispatch. Focused
+native and translated fixtures cover six dispositions, pending completion,
+malformed EA entries, dispatch failure, output-fault rollback, and cleanup
+after handle-publication failure. Full CREATE security context,
+filesystem-relative handles, and reparse continuation remain open.
+
+The PnP eject path queues orderly work for a PDO and performs removal through
+the device stack. Focused native and translated eject and bus fixtures passed
+with clean unloads. This does not establish a complete attached storage
+lifecycle or physical device handoff.
 
 `IoGetDmaAdapter` sends the version-1 `GUID_BUS_INTERFACE_STANDARD` request
 through the referenced PnP stack, calls the provider's `GetDmaAdapter`, and
@@ -349,7 +380,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with nine unresolved imports. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. The integrated nested-migration fixture passes in both modes. The affinity fixture passes with host-mask restoration and unload verified. Full SEH returns the existing TCG `0xe8044009` result.
+Whisky executes genuine Windows AMD64 kernel binaries. The recorded Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with nine unresolved imports at the earlier DMA bus-interface snapshot. Later pushed source changes have focused fixture coverage, but no strict WDF replay tied to the current pushed source is recorded here. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. Integrated nested migration and affinity fixtures pass in both modes. Full integrated SEH retains the TCG `0xe8044009` result.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -386,7 +417,7 @@ handling exposed by other query-state masks remain incomplete.
 | Kernel synchronization and execution semantics | Partial implementation |
 | AMD64 SEH and unwinding | Tested subset passes exact-target semantic and integrated regression fixtures; broader equivalence remains unverified |
 | HAL infrastructure | Partial implementation |
-| PnP and power management | BusRelations reconciliation and focused child removal pass; native devnode/DRIPS contracts pass focused and integrated tests. PCI root interface passes bounded focused tests. Resource assignment, started-stack removal and complete teardown remain incomplete |
+| PnP and power management | BusRelations reconciliation, focused child removal, and bounded eject/device-stack fixtures pass. Native devnode/DRIPS contracts pass focused and integrated tests. PCI root interface passes bounded focused tests. Resource assignment, attached storage lifecycle, and complete teardown remain incomplete |
 | General Windows userspace compatibility | Incomplete |
 | General Windows driver compatibility | Incomplete |
 
@@ -588,7 +619,7 @@ cmake --build build
 
 ### Windows-target semantic fixtures
 
-The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These commands build two of the fixtures.
+The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These targets build focused SEH and Registry fixtures.
 
 ```sh
 make seh-semantic-test
@@ -618,6 +649,10 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `driver_registry_key_semantic_test.sys` | Driver Parameters access and handle lifetime, state redirection and security on new Registry keys |
 | `dma_interface_semantic_test.sys` | Bus-interface query, provider reference lifetime and DMA adapter negotiation |
+| `shutdown_notification_semantic_test.sys` | Ordered device shutdown notification delivery, unregister, cancellation, and teardown |
+| `object_security_semantic_test.sys` | Typed pointer opens, kernel-handle access, descriptor validation, and handle-based DACL updates |
+| `irp_semantic_test.sys` | IRP and file CREATE dispositions, EA capture, completion, and output rollback |
+| `pnp_eject_semantic_test.sys` | Focused orderly PnP eject and device-stack removal behavior |
 | `dispatcher_graph_test` | NT dispatcher integration |
 | `nt_dispatch_test` | NT dispatch and executive integration, including Registry, ETW, PnP, SEH, IRP, pool, section, Object Manager, syscall-dispatch, processor migration, nested callback migration, and CPU hotplug regressions |
 | `hal_query_semantic_test.sys` | HAL information classes, power-memory storage, SleepStudy helper, and TTM terminal and queue contracts |
