@@ -6,7 +6,7 @@ This declaration covers the kernel module, assembly helpers, userspace probes, s
 
 ## Reverse engineering and source provenance
 
-Whisky is a reimplementation of the Windows NT environment developed through reverse engineering of genuine Windows binaries, analysis of debugging symbols and type information, documented interfaces, and runtime observations.
+Whisky is a Windows NT compatibility project developed through reverse engineering of genuine Windows binaries, analysis of debugging symbols and type information, documented interfaces, and runtime observations. The current implementation focuses on kernel-mode execution and NT executive services.
 
 The project's license applies to the Whisky material distributed in this repository. It does not grant rights to proprietary Microsoft Windows binaries, debugging symbols, installation images, or other materials used as compatibility references.
 

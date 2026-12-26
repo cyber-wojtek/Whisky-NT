@@ -1,6 +1,6 @@
 # Contributing to Whisky-NT
 
-Whisky is an experimental implementation of the Windows NT environment integrated directly into Linux, encompassing both userspace and kernel-mode compatibility.
+Whisky is an experimental Windows NT compatibility project integrated into Linux. Its current implementation focuses on Windows kernel drivers and NT executive behavior. General Windows userspace compatibility remains a development goal.
 
 Contributions are welcome across the entire project, including NT executive semantics, Linux integration, native Windows execution, driver infrastructure, semantic verification, build infrastructure, and documentation.
 
@@ -37,7 +37,7 @@ Relevant evidence includes:
 - Reproducible semantic tests.
 - Genuine Windows binary execution.
 
-The current executive regression covers Registry, RTL bitmap and range-list behavior, ETW lifecycle, PnP interface replay and rundown, target-device relation callbacks, SEH, IRP completion, pool, sections, Object Manager access, and syscall-dispatch restoration. Changes to these contracts should preserve that integrated baseline.
+The repository has focused semantic fixtures and integrated regressions for NT executive behavior. Their coverage and current results are recorded in the README. Changes should identify the affected fixtures and preserve relevant regression coverage.
 
 Document relevant symbol names, structure layouts, parameter semantics, observable side effects, and build-specific dependencies where applicable.
 

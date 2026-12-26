@@ -1,8 +1,8 @@
 # Security Policy
 
-Whisky-NT is an experimental Windows NT compatibility environment integrated directly into Linux, encompassing both userspace and kernel-mode execution.
+Whisky-NT is experimental Windows NT compatibility software integrated into Linux. Its current implementation focuses on executing selected Windows kernel drivers and providing NT executive services. General Windows userspace compatibility remains incomplete.
 
-Its implementation includes security-sensitive components such as Windows-compatible memory management, native PE execution, NT syscall handling, executive services, and Windows kernel driver execution.
+The implementation includes security-sensitive components such as PE loading, Windows kernel driver execution, NT executive services, and kernel-integrated system-call handling.
 
 ## Security model
 
