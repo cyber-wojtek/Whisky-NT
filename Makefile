@@ -264,6 +264,12 @@ driver-registry-key-semantic-test:
 	llvm-lib /def:ntoskrnl_driver_registry_key_test.def /machine:x64 /out:ntoskrnl_driver_registry_key_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_registry_key_semantic_test.obj ntoskrnl_driver_registry_key_test.lib /out:driver_registry_key_semantic_test.sys
 
+.PHONY: shutdown-notification-semantic-test
+shutdown-notification-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c shutdown_notification_semantic_test.c -o shutdown_notification_semantic_test.obj
+	llvm-lib /def:ntoskrnl_shutdown_notification_test.def /machine:x64 /out:ntoskrnl_shutdown_notification_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 shutdown_notification_semantic_test.obj ntoskrnl_shutdown_notification_test.lib /out:shutdown_notification_semantic_test.sys
+
 .PHONY: dma-interface-semantic-test
 dma-interface-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c dma_interface_semantic_test.c -o dma_interface_semantic_test.obj

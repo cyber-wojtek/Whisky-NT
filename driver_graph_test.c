@@ -1141,10 +1141,28 @@ int main(int argc, char **argv)
 
             if (!start_result &&
                 !start.entry_status && start.driver_object) {
+                bool shutdown_passed = true;
+
+                if (getenv("WHISKY_STANDALONE_SHUTDOWN")) {
+                    if (ioctl(fd, WHISKY_NTMM_SHUTDOWN_IO,
+                              (unsigned long)WHISKY_NTMM_SHUTDOWN_LAST_CHANCE) != -1 ||
+                        errno != EINVAL ||
+                        ioctl(fd, WHISKY_NTMM_SHUTDOWN_IO,
+                              (unsigned long)WHISKY_NTMM_SHUTDOWN_ORDINARY) ||
+                        ioctl(fd, WHISKY_NTMM_SHUTDOWN_IO,
+                              (unsigned long)WHISKY_NTMM_SHUTDOWN_ORDINARY) ||
+                        ioctl(fd, WHISKY_NTMM_SHUTDOWN_IO,
+                              (unsigned long)WHISKY_NTMM_SHUTDOWN_LAST_CHANCE) ||
+                        ioctl(fd, WHISKY_NTMM_SHUTDOWN_IO,
+                              (unsigned long)WHISKY_NTMM_SHUTDOWN_LAST_CHANCE)) {
+                        perror("I/O shutdown phases");
+                        shutdown_passed = false;
+                    }
+                }
                 stop.driver_object = start.driver_object;
                 stop_result = ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &stop);
                 stop_errno = stop_result < 0 ? errno : 0;
-                passed = !stop_result && stop.unload_called;
+                passed = shutdown_passed && !stop_result && stop.unload_called;
             } else {
                 fprintf(stderr,
                         "Standalone PE DriverEntry failed status=0x%08x object=%p ioctl=%ld\n",

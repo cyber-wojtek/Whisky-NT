@@ -3467,6 +3467,7 @@ static DEFINE_HASHTABLE(whisky_nt_native_bodies, 8);
 static DEFINE_SPINLOCK(whisky_nt_native_body_lock);
 static DEFINE_MUTEX(whisky_nt_native_lock);
 static DEFINE_SPINLOCK(whisky_nt_device_lock);
+static void whisky_nt_shutdown_remove_device(struct whisky_nt_object *object);
 static LIST_HEAD(whisky_nt_permanent_objects);
 
 struct whisky_nt_process {
@@ -17366,6 +17367,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoOpenDeviceRegistryKey(
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetAttachedDeviceReference(void *device);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetDmaAdapter(
     void *pdo, const void *description, u32 *map_registers);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoRegisterShutdownNotification(void *device);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoRegisterLastChanceShutdownNotification(void *device);
+static void WHISKY_NT_MS_ABI whisky_nt_IoUnregisterShutdownNotification(void *device);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetLowerDeviceObject(void *device);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceAttachmentBaseRef(void *device);
 static long WHISKY_NT_MS_ABI whisky_nt_ObfDereferenceObject(void *body);
@@ -19845,6 +19849,11 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoOpenDeviceRegistryKey", whisky_nt_IoOpenDeviceRegistryKey },
     { "IoGetAttachedDeviceReference", whisky_nt_IoGetAttachedDeviceReference },
     { "IoGetDmaAdapter", whisky_nt_IoGetDmaAdapter },
+    { "IoRegisterShutdownNotification", whisky_nt_IoRegisterShutdownNotification },
+    { "IoRegisterLastChanceShutdownNotification",
+      whisky_nt_IoRegisterLastChanceShutdownNotification },
+    { "IoUnregisterShutdownNotification",
+      whisky_nt_IoUnregisterShutdownNotification },
     { "IoWMIRegistrationControl", whisky_nt_IoWMIRegistrationControl },
     { "IoWMIDeviceObjectToProviderId", whisky_nt_IoWMIDeviceObjectToProviderId },
     { "IoWMIWriteEvent", whisky_nt_IoWMIWriteEvent },
@@ -47487,6 +47496,7 @@ static void whisky_nt_IoDeleteDevice_impl(void *device_body)
         list_del_init(&object->native_owner_node);
     mutex_unlock(&whisky_nt_native_lock);
     whisky_nt_arc_registration_remove_device(device_body);
+    whisky_nt_shutdown_remove_device(object);
     whisky_nt_pnp_retire_device_node(device_body);
     whisky_nt_dependency_cleanup_device(object);
     whisky_wmi_registration_cleanup(object);
@@ -67007,6 +67017,8 @@ out:
     return status;
 }
 
+#include "whisky_nt_shutdown.h"
+
 static long whisky_ntmm_ioctl_impl(struct file *file, unsigned int command,
                                    unsigned long argument)
 {
@@ -67592,6 +67604,13 @@ registry_set_out:
             return -EFAULT;
         return 0;
     }
+    case WHISKY_NTMM_SHUTDOWN_IO:
+        if (!context || !context->authorized || context->task != current)
+            return -EPERM;
+        result = whisky_nt_check_image_execution();
+        if (result)
+            return result;
+        return whisky_nt_shutdown_io(argument);
     default:
         return -ENOTTY;
     }
@@ -67604,7 +67623,9 @@ static long whisky_ntmm_ioctl(struct file *file, unsigned int command,
     unsigned long flags;
     long result;
 
-    if (command != WHISKY_NTMM_DRIVER_START && command != WHISKY_NTMM_DRIVER_STOP)
+    if (command != WHISKY_NTMM_DRIVER_START &&
+        command != WHISKY_NTMM_DRIVER_STOP &&
+        command != WHISKY_NTMM_SHUTDOWN_IO)
         return whisky_ntmm_ioctl_impl(file, command, argument);
     context = file->private_data;
     if (!context)

@@ -243,6 +243,11 @@ struct whisky_ntmm_pci_claim {
 #define WHISKY_NTMM_PNP_BIND_FIRMWARE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x13, struct whisky_ntmm_pnp_bind_firmware)
 #define WHISKY_NTMM_PCI_CLAIM _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x14, struct whisky_ntmm_pci_device)
 #define WHISKY_NTMM_PCI_RELEASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x15, struct whisky_ntmm_pci_device)
+/* The immediate ioctl argument selects the I/O shutdown phase. Complete
+ * filesystem shutdown between the ordinary and last-chance calls. */
+#define WHISKY_NTMM_SHUTDOWN_IO _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x1f)
+#define WHISKY_NTMM_SHUTDOWN_ORDINARY 0u
+#define WHISKY_NTMM_SHUTDOWN_LAST_CHANCE 1u
 
 #define WHISKY_NTMM_EM_WIRE_MAGIC 0x314d4557u /* WEM1 */
 #define WHISKY_NTMM_EM_WIRE_VERSION 1u

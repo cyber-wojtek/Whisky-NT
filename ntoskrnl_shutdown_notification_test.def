@@ -1,0 +1,19 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoCreateDevice
+    IoDeleteDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IoRegisterShutdownNotification
+    IoRegisterLastChanceShutdownNotification
+    IoUnregisterShutdownNotification
+    ObfReferenceObject
+    ObfDereferenceObject
+    IofCompleteRequest
+    IoAllocateWorkItem
+    IoFreeWorkItem
+    IoQueueWorkItem
+    KeGetCurrentIrql
+    PsGetCurrentProcess
+    PsGetProcessId
+    DbgPrintEx
