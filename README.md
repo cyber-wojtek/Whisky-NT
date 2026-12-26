@@ -209,7 +209,46 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-Current strict pre-entry gates are ACPI 16, Wdf01000 13 and partmgr 4 imports.
+The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A fresh active-order replay using the Windows 10 19045.2965 images rejects Wdf01000 with 10 unresolved `ntoskrnl.exe` imports in both native GS and translated FS modes after CNG `DriverEntry` succeeds. Earlier builds recorded Wdf01000 gates of 16 and 23 imports. Genuine partmgr admission and `DriverEntry` pass in native and translated modes with the exact kernel, HAL, WMILIB and partmgr images. The standalone replay stages the configured boot-volume context and preserves strict import admission. With pool diagnostics enabled, the serial trace confirms partmgr's registered reinitialization callback ran once with extension count 1. The attached disk-stack lifecycle remains open.
+
+`IoOpenDriverRegistryKey` validates the service `Type` and opens
+`Parameters` with the target access mask. Persistent state resolves
+`DriverStatePath` through the shared Registry redirection map, then opens or
+creates the `State` child. New state keys and redirected service leaves publish
+their initial security descriptors with the key. Both modes verify missing
+and malformed values, failure output preservation, the granted access mask,
+handle closure, local and redirected state, and the state key owner, group
+and inherited ACE flags. Per-open key-body tags and creation of missing
+intermediate redirected ancestors remain open.
+
+The active Wdf01000 gate is `IoGetDmaAdapter`, `IoGetInitiatorProcess`,
+`IoRegisterLastChanceShutdownNotification`, `IoRegisterShutdownNotification`,
+`IoRequestDeviceEject`, `IoUnregisterShutdownNotification`,
+`ObOpenObjectByPointer`, `PoFxCompleteDirectedPowerDown`, `ZwCreateFile` and
+`ZwSetSecurityObject`, all from `ntoskrnl.exe`. The target DMA path queries
+`GUID_BUS_INTERFACE_STANDARD` through the attached PnP stack and calls the
+provider's `GetDmaAdapter`. DMA adapter operations and Linux backing remain
+open.
+
+The 19041.2965 `IoCreateArcName` export takes a device object and returns the status from its device-control and ARC-link work. Target disassembly confirms storage-number, geometry and extended-layout requests, a 4 KiB initial layout buffer, pending completion, and a retry on `STATUS_BUFFER_TOO_SMALL`. The Whisky registration is keyed by device object, shared by concurrent callers and removed during device teardown. The controlled native and translated fixture covers successful and pending replies, short geometry, failed storage-number requests, layout-buffer retry, repeat calls and device deletion. Actual Linux disk backing and its geometry and partition layout remain unconnected, so the fixture does not establish a real storage handoff.
+
+`PsUpdateComponentPower` uses the target's process, operation and 64-bit amount arguments. The exact target reads `EPROCESS.EnergyContext` at offset `0x8e8` and returns before consuming the other arguments when that pointer is null. The cold-boot Whisky process model leaves it null, and the null-process System-process case is covered. Non-null energy contexts and component accounting are not implemented because Whisky does not create those contexts.
+
+The current integrated nested-migration and activity/ETW fixtures pass in both modes. The integrated SEH run returns the known TCG status `0xe8044009` in both modes and unloads cleanly. The vector-prefix fixture now accepts the expected translated FS prefix as well as native GS while retaining its VEX payload check.
+
+The stock LTS 6.18.66-1-lts replay passed nested migration, timer interrupt,
+CPU hotplug and SEH restore in native and translated modes. Stock Arch
+7.3.6-arch1-2 was build-tested. These runs used exact Windows 10 19045.2965
+images and the active SYSTEM snapshot.
+
+| Artifact | SHA-256 |
+|---|---|
+| `whisky_ntmm_core.c` | `10116b9dbddc2d7b22864b0e1053e883dcf346a649227bc28efd550f6bbe22e1` |
+| LTS `whisky_ntmm.ko` | `817f7281f68d53a774c6ba1c51dbeb16dc86ff033730ac69f723b7d47a020657` |
+| `driver_graph_test` | `e55a23cef7c99a83a674cb40abc998f3cea1db803992344e1e94287605d84d02` |
+| `driver_registry_key_semantic_test.sys` | `4e8a13fa02cf851d923b8f5e90280ffa38814b2c7ae1b25423ea129b8642b83f` |
+| `ntoskrnl.exe` | `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b` |
+| `Wdf01000.sys` | `6ec1b4b6da86876590b869ffca093a8630b185a1ab502c3e6495055fcd89fb10` |
 
 `IoAllocateErrorLogEntry` and `IoWriteErrorLogEntry` implement the measured
 19041.2965 header, quota, reference and queue ownership contract. The staged
@@ -303,7 +342,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 ordered replay completes CNG DriverEntry in native GS and translated FS on stock Linux 6.18.66-1-lts, then reaches Wdf01000 with 16 unresolved imports. A separate genuine partmgr replay reaches its executable admission gate with 7 unresolved imports. The selected integrated, DPC and SEH restore suites pass in both modes. Full SEH reproduces the TCG `0xe8044009` result with clean unload.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with 10 unresolved imports. Genuine partmgr strict admission and standalone `DriverEntry` pass in both modes. The integrated nested-migration fixture passes in both modes. The affinity fixture passes with host-mask restoration and unload verified. Full SEH returns the existing TCG `0xe8044009` result.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -311,7 +350,7 @@ Processor-index and group-affinity queries share persistent processor identities
 
 Power requests retain a reserved IRP stack slot through requester completion. The Executive serializes set and query requests per device, defers pageable dispatch at DISPATCH_LEVEL, and shares the normal IRP cancellation path. PoFx registrations own a reusable packet with two queued set-power requests. Both execution modes cover concurrent requests, wait-wake flags, cancellation, device removal, allocation failure, and Registry-backed watchdog timing. Platform suspend and resume integration and watchdog crash-dump delivery remain open.
 
-Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete. Genuine ACPI currently stops before entry on 18 unresolved imports.
+Assigned line interrupts use a native multi-line facade, complete vector-property records and persistent per-CPU KINTERRUPT objects. Registration owns image and device references through handler rundown and rolls back partial connection and output-publication failures. Independent two-line PE ISR fixtures verify all six CPUs, supplied and allocated locks, synchronization, native stack limits, SSE preservation and disconnect in both modes. Firmware interrupt authorization follows the PDO's assigned SCI resource and is revoked during removal. Passive and message interrupt registration, higher-priority nesting, physical routing notifications and PCI interrupt handoff remain incomplete.
 
 Earlier builds reached ACPI and PCI DriverEntry, PCI-root AddDevice and StartDevice, resource filtering and assigned-function enumeration. A relinquished guest display completed PCI's genuine synchronized configuration probe and received a native PDO with target-derived instance Registry state. Linux-owned PCI functions appear through separate native bridge PDOs with actual identity, topology and read-only physical configuration access. Explicit ownership gates physical writes. Focused handoff testing verifies bridge removal and Linux driver reattachment.
 
@@ -323,9 +362,7 @@ failed-query preservation, device-usage Registry properties and notifications,
 resource-interface ownership and copied resource-list replacement. Focused
 native/translated fixtures and the integrated Arch regression pass. Problem-code
 subtree transitions, Configuration Manager event delivery and reset-removal
-handling exposed by other query-state masks remain incomplete. The current
-ACPI/WDF/partmgr import gates above precede `DriverEntry` and do not indicate
-successful ACPI initialization.
+handling exposed by other query-state masks remain incomplete.
 
 | Component | Status |
 |---|---|
@@ -572,6 +609,7 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 | `pe_loader_test` | PE image handling and metadata validation |
 | `provider_graph_test` | Image dependencies and import-provider relationships |
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
+| `driver_registry_key_semantic_test.sys` | Driver Parameters access and handle lifetime, state redirection and security on new Registry keys |
 | `dispatcher_graph_test` | NT dispatcher integration |
 | `nt_dispatch_test` | NT dispatch and executive integration, including Registry, ETW, PnP, SEH, IRP, pool, section, Object Manager, syscall-dispatch, processor migration, nested callback migration, and CPU hotplug regressions |
 | `hal_query_semantic_test.sys` | HAL information classes, power-memory storage, SleepStudy helper, and TTM terminal and queue contracts |

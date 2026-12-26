@@ -14,7 +14,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test ex-work-item-semantic-test error-log-allocation-semantic-test
+.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test activity-trace-semantic-test io-create-arc-name-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test ex-work-item-semantic-test error-log-allocation-semantic-test
 
 probe-test:
 	$(CC) -O2 -Wall -Wextra -I. probe_test.c -o probe_test
@@ -188,6 +188,12 @@ pnp-bus-semantic-test:
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_bus_semantic_test.obj ntoskrnl_pnp_bus_test.lib /out:pnp_bus_semantic_test.sys
 	for mode in 1 2 3; do clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -DWHISKY_PNP_ID_MODE=$$mode -c pnp_bus_semantic_test.c -o pnp_identity_$$mode.obj && lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 pnp_identity_$$mode.obj ntoskrnl_pnp_bus_test.lib /out:pnp_identity_$$mode.sys || exit 1; done
 
+.PHONY: thread-affinity-semantic-test
+thread-affinity-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c thread_affinity_semantic_test.c -o thread_affinity_semantic_test.obj
+	llvm-lib /def:ntoskrnl_thread_affinity_test.def /machine:x64 /out:ntoskrnl_thread_affinity_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no thread_affinity_semantic_test.obj ntoskrnl_thread_affinity_test.lib /out:thread_affinity_semantic_test.sys
+
 error-log-allocation-semantic-test:
 	llvm-lib /def:ntoskrnl_error_log_test.def /machine:x64 /out:ntoskrnl_error_log_test.lib
 	for state in enabled disabled missing extended; do \
@@ -252,6 +258,12 @@ registry-semantic-test:
 	llvm-lib /def:ntoskrnl_registry_test.def /machine:x64 /out:ntoskrnl_registry_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 registry_semantic_test.obj ntoskrnl_registry_test.lib /out:registry_semantic_test.sys
 
+.PHONY: driver-registry-key-semantic-test
+driver-registry-key-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c driver_registry_key_semantic_test.c -o driver_registry_key_semantic_test.obj
+	llvm-lib /def:ntoskrnl_driver_registry_key_test.def /machine:x64 /out:ntoskrnl_driver_registry_key_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 driver_registry_key_semantic_test.obj ntoskrnl_driver_registry_key_test.lib /out:driver_registry_key_semantic_test.sys
+
 rtl-string-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c rtl_string_semantic_test.c -o rtl_string_semantic_test.obj
 	llvm-lib /def:ntoskrnl_registry_test.def /machine:x64 /out:ntoskrnl_registry_test.lib
@@ -261,6 +273,16 @@ etw-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c etw_semantic_test.c -o etw_semantic_test.obj
 	llvm-lib /def:ntoskrnl_etw_test.def /machine:x64 /out:ntoskrnl_etw_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 etw_semantic_test.obj ntoskrnl_etw_test.lib /out:etw_semantic_test.sys
+
+activity-trace-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c activity_trace_semantic_test.c -o activity_trace_semantic_test.obj
+	llvm-lib /def:ntoskrnl_etw_test.def /machine:x64 /out:ntoskrnl_etw_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no activity_trace_semantic_test.obj ntoskrnl_etw_test.lib /out:activity_trace_semantic_test.sys
+
+io-create-arc-name-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c io_create_arc_name_semantic_test.c -o io_create_arc_name_semantic_test.obj
+	llvm-lib /def:ntoskrnl_arc_test.def /machine:x64 /out:ntoskrnl_arc_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no io_create_arc_name_semantic_test.obj ntoskrnl_arc_test.lib /out:io_create_arc_name_semantic_test.sys
 
 pnp-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-jump-tables -c pnp_semantic_test.c -o pnp_semantic_test.obj

@@ -1309,10 +1309,16 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (!entry || !image_base)
         return (NTSTATUS)0xc0020002;
     RtlCaptureContext(&context);
-    if (!context.rip || !context.rsp || !(context.eflags & 0x200) ||
-        *(USHORT *)((unsigned char *)&context + 0x38) != 0x10 ||
-        *(USHORT *)((unsigned char *)&context + 0x42) != 0x18)
+    if (!context.rip)
         return (NTSTATUS)0xc0020014;
+    if (!context.rsp)
+        return (NTSTATUS)0xc0020015;
+    if (!(context.eflags & 0x200))
+        return (NTSTATUS)0xc0020016;
+    if (*(USHORT *)((unsigned char *)&context + 0x38) != 0x10)
+        return (NTSTATUS)0xc0020017;
+    if (*(USHORT *)((unsigned char *)&context + 0x42) != 0x18)
+        return (NTSTATUS)0xc0020018;
     {
         NTSTATUS status = seh_run_extended_context_fixture();
 

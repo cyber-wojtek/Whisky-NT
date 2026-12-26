@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoOpenDriverRegistryKey
+    ZwCreateKey
+    ZwDeleteKey
+    ZwClose
+    ZwQueryValueKey
+    ZwSetValueKey
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ObGetObjectSecurity
+    ObReleaseObjectSecurity

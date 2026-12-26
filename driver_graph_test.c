@@ -15,6 +15,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sched.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
@@ -189,11 +190,13 @@ static uint32_t read_u32(FILE *file)
 static void stage_registry_snapshot(int fd, void *gateway, const char *path)
 {
     char magic[4];
-    FILE *file = fopen(path, "rb");
+    FILE *file;
     uint32_t value_count;
     uint32_t metadata_count = 0;
     bool has_metadata;
 
+    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    file = fopen(path, "rb");
     if (!file) {
         perror(path);
         exit(EXIT_FAILURE);
@@ -208,8 +211,8 @@ static void stage_registry_snapshot(int fd, void *gateway, const char *path)
     value_count = read_u32(file);
     if (has_metadata)
         metadata_count = read_u32(file);
-    trace_progress("staging active SYSTEM Registry branches\n");
-    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    fputs("staging active SYSTEM Registry branches\n", stderr);
+    fflush(stderr);
     for (uint32_t index = 0; index < value_count; ++index) {
         struct whisky_ntmm_registry_value request = {};
         uint16_t *key_path;
@@ -1060,6 +1063,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (getenv("WHISKY_STANDALONE_PE")) {
+        stage_boot_volume(fd, gateway, &volume_stat);
         if (getenv("WHISKY_STANDALONE_HAL")) {
             stage(fd, gateway, "ntoskrnl.exe", kernel_data, kernel_size,
                   WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER,
@@ -1067,6 +1071,11 @@ int main(int argc, char **argv)
             stage(fd, gateway, "hal.dll", hal_data, hal_size,
                   WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER,
                   &hal, "\\SystemRoot\\System32\\hal.dll");
+            stage(fd, gateway, "wmilib.sys", wmilib_data, wmilib_size,
+                  WHISKY_NTMM_PE_KERNEL_IMAGE |
+                      WHISKY_NTMM_PE_EXPORT_PROVIDER |
+                      WHISKY_NTMM_PE_EXECUTABLE,
+                  &wmilib, "\\SystemRoot\\System32\\drivers\\wmilib.sys");
         }
         if (registry_snapshot)
             stage_registry_snapshot(fd, gateway, registry_snapshot);
@@ -1077,10 +1086,17 @@ int main(int argc, char **argv)
             .flags = WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXECUTABLE,
         };
         static const uint16_t name[] = u"\\Driver\\WhiskyStandalone";
+        static const uint16_t service_path[] =
+            u"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\WhiskyStandalone";
         struct whisky_ntmm_unicode_string object_name = {
             .length = sizeof(name) - sizeof(name[0]),
             .maximum_length = sizeof(name),
             .buffer = (uintptr_t)name,
+        };
+        struct whisky_ntmm_unicode_string service_key = {
+            .length = sizeof(service_path) - sizeof(service_path[0]),
+            .maximum_length = sizeof(service_path),
+            .buffer = (uintptr_t)service_path,
         };
         const char *image_kind = getenv("WHISKY_STANDALONE_IMAGE_KIND");
 
@@ -1093,25 +1109,42 @@ int main(int argc, char **argv)
             else if (strcmp(image_kind, "kernel"))
                 return 2;
         }
+        cpu_set_t host_affinity_before;
+        cpu_set_t host_affinity_after;
+        bool host_affinity_saved =
+            sched_getaffinity(0, sizeof(host_affinity_before),
+                              &host_affinity_before) == 0;
         long result = ioctl(fd, WHISKY_NTMM_PE_LOAD, &fixture);
+        int load_errno = result < 0 ? errno : 0;
         int rejection = getenv("WHISKY_STANDALONE_DENIED") ? EPERM :
                         getenv("WHISKY_STANDALONE_REJECT") ? EOPNOTSUPP : 0;
         bool passed = false;
+        bool host_affinity_restored = false;
+        long start_result = -1;
+        int start_errno = 0;
+        long stop_result = -1;
+        int stop_errno = 0;
+        long image_unload_result = 0;
+        int image_unload_errno = 0;
 
         if (result < 0 && rejection && errno == rejection) {
             passed = true;
         } else if (!result && !rejection && fixture.executable && !fixture.unresolved_imports) {
             start.image_id = fixture.image_id;
             start.driver_name = (uintptr_t)&object_name;
+            if (getenv("WHISKY_STANDALONE_DRIVER_KEY"))
+                start.registry_path = (uintptr_t)&service_key;
             if (getenv("WHISKY_STANDALONE_BOOT"))
                 start.flags = WHISKY_NTMM_DRIVER_START_SYSTEM;
-            long start_result = ioctl(fd, WHISKY_NTMM_DRIVER_START, &start);
+            start_result = ioctl(fd, WHISKY_NTMM_DRIVER_START, &start);
+            start_errno = start_result < 0 ? errno : 0;
 
             if (!start_result &&
                 !start.entry_status && start.driver_object) {
                 stop.driver_object = start.driver_object;
-                passed = !ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &stop) &&
-                         stop.unload_called;
+                stop_result = ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &stop);
+                stop_errno = stop_result < 0 ? errno : 0;
+                passed = !stop_result && stop.unload_called;
             } else {
                 fprintf(stderr,
                         "Standalone PE DriverEntry failed status=0x%08x object=%p ioctl=%ld\n",
@@ -1119,9 +1152,21 @@ int main(int argc, char **argv)
                         (void *)(uintptr_t)start.driver_object, start_result);
             }
         }
-        if (fixture.image_id && ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &fixture.image_id))
+        if (fixture.image_id) {
+            image_unload_result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD,
+                                        &fixture.image_id);
+            image_unload_errno = image_unload_result < 0 ? errno : 0;
+        }
+        if (image_unload_result)
             passed = false;
         if (hal.image_id && unload_image(fd, &hal.image_id, "hal.dll"))
+            passed = false;
+        if (host_affinity_saved &&
+            !sched_getaffinity(0, sizeof(host_affinity_after),
+                               &host_affinity_after))
+            host_affinity_restored =
+                CPU_EQUAL(&host_affinity_before, &host_affinity_after);
+        if (!host_affinity_restored)
             passed = false;
         if (kernel.image_id && unload_image(fd, &kernel.image_id, "ntoskrnl.exe"))
             passed = false;
@@ -1129,9 +1174,15 @@ int main(int argc, char **argv)
         if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
             prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
             passed = false;
-        printf("Standalone PE %s%s%s %s\n", rejection ? "rejection" : "lifecycle",
-               image_kind ? " " : "", image_kind ?: "",
-               passed ? "PASS" : "FAIL");
+        printf("Standalone PE %s%s%s %s load=%ld/%d executable=%u unresolved=%u "
+               "entry=%08x object=%p start=%ld/%d stop=%ld/%d unload_called=%u "
+               "image_unload=%ld/%d host_mask_restored=%u\n",
+               rejection ? "rejection" : "lifecycle", image_kind ? " " : "",
+               image_kind ?: "", passed ? "PASS" : "FAIL", result, load_errno,
+               fixture.executable, fixture.unresolved_imports, start.entry_status,
+               (void *)(uintptr_t)start.driver_object, start_result, start_errno,
+               stop_result, stop_errno, stop.unload_called, image_unload_result,
+               image_unload_errno, host_affinity_restored);
         return passed ? 0 : 1;
     }
     if (getenv("WHISKY_CHECK_IMPORT_ADMISSION")) {

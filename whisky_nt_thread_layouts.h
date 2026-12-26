@@ -393,6 +393,7 @@ static_assert(offsetof(struct whisky_nt_eprocess_layout, image_file_name) == 0x5
 static_assert(offsetof(struct whisky_nt_eprocess_layout, se_audit_process_creation_info) == 0x5c0);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, thread_list_head) == 0x5e0);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, exit_status) == 0x7d4);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, energy_context) == 0x8e8);
 
 struct whisky_nt_ularge_integer_parts_layout {
     u32 low_part;
@@ -1213,6 +1214,7 @@ static_assert(offsetof(struct whisky_nt_kthread_layout, apc_state) == 0x098);
 static_assert(offsetof(struct whisky_nt_kthread_layout, timer) == 0x100);
 static_assert(offsetof(struct whisky_nt_kthread_layout, wait_block) == 0x140);
 static_assert(offsetof(struct whisky_nt_kthread_layout, process) == 0x220);
+static_assert(offsetof(struct whisky_nt_kthread_layout, user_affinity) == 0x228);
 static_assert(offsetof(struct whisky_nt_kthread_layout, affinity) == 0x240);
 static_assert(offsetof(struct whisky_nt_kthread_layout, saved_apc_state) == 0x258);
 static_assert(offsetof(struct whisky_nt_kthread_layout, scheduler_apc) == 0x288);

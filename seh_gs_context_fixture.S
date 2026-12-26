@@ -186,6 +186,9 @@ seh_gs_vector_prefix_fixture:
     sete %al
     cmpb $WHISKY_SEH_GS_PREFIX, 8(%rcx)
     sete %dl
+    cmpb $0x64, 8(%rcx)
+    sete %r8b
+    orb %r8b, %dl
     andb %dl, %al
     retq
 .Lseh_gs_vector_stream:

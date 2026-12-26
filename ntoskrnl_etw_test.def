@@ -6,6 +6,9 @@ EXPORTS
     EtwEventEnabled
     EtwWrite
     EtwWriteTransfer
+    IoIsActivityTracingEnabled
+    PoEnergyEstimationEnabled
+    PsUpdateComponentPower
     KeDelayExecutionThread
     KeInitializeEvent
     KeLowerIrql
