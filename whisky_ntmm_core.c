@@ -17570,9 +17570,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetIoPriorityHint(void *irp);
 static void WHISKY_NT_MS_ABI whisky_nt_IoSetMasterIrpStatus(void *irp,
                                                         u32 status);
 static u32 whisky_file_dispatch_irp(struct whisky_nt_object *file_object,
-                                    u8 major, u32 irp_flags,
-                                    u32 desired_access, u32 share_access,
-                                    u32 create_options);
+                                    u8 major, u32 irp_flags);
 static u8 WHISKY_NT_MS_ABI whisky_nt_IoCancelIrp(void *irp);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateMdl(
     void *virtual_address, u32 length, u8 secondary_buffer,
@@ -19059,6 +19057,11 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
     unsigned long *handle, u32 access,
     const struct whisky_nt_object_attributes_header *attributes,
     u64 *iosb, u32 share, u32 options);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateFile(
+    unsigned long *handle, u32 access,
+    const struct whisky_nt_object_attributes_header *attributes,
+    u64 *iosb, const s64 *allocation_size, u32 file_attributes, u32 share,
+    u32 disposition, u32 options, const void *ea_buffer, u32 ea_length);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryKey(
     unsigned long handle, u32 information_class, void *information,
     u32 length, u32 *result_length);
@@ -19754,6 +19757,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "ZwCreateKey", whisky_nt_ZwCreateKey },
     { "ZwCreateDirectoryObject", whisky_nt_ZwCreateDirectoryObject },
     { "ZwOpenFile", whisky_nt_ZwOpenFile },
+    { "ZwCreateFile", whisky_nt_ZwCreateFile },
     { "ZwQueryKey", whisky_nt_ZwQueryKey },
     { "ZwEnumerateKey", whisky_nt_ZwEnumerateKey },
     { "ZwEnumerateValueKey", whisky_nt_ZwEnumerateValueKey },
@@ -41677,7 +41681,7 @@ static void whisky_release_object_handle(struct whisky_nt_object *object)
     mutex_unlock(&whisky_nt_namespace_lock);
     if (last_handle && object->type == WHISKY_NT_OBJECT_FILE &&
         object->file_create_succeeded && !object->file_cleanup_complete) {
-        whisky_file_dispatch_irp(object, 0x12, 0x404, 0, 0, 0);
+        whisky_file_dispatch_irp(object, 0x12, 0x404);
         object->file_cleanup_complete = true;
     }
     if (prune)
@@ -46636,10 +46640,21 @@ struct whisky_nt_io_security_context {
     u32 full_create_options;
 };
 
+struct whisky_nt_file_create_parameters {
+    s64 allocation_size;
+    void *ea_buffer;
+    u32 ea_length;
+    u32 attributes;
+    u32 share;
+    u32 disposition;
+    u32 options;
+};
+
 static u32 whisky_file_dispatch_irp_ex(struct whisky_nt_object *file_object,
                                        u8 major, u32 irp_flags,
-                                       u32 desired_access, u32 share_access,
-                                       u32 create_options, u64 *information)
+                                       u32 desired_access,
+                                       const struct whisky_nt_file_create_parameters *create,
+                                       u64 *information)
 {
     struct whisky_nt_file_object_layout *file = file_object->native_body;
     struct whisky_nt_device_object_layout *device =
@@ -46651,7 +46666,7 @@ static u32 whisky_file_dispatch_irp_ex(struct whisky_nt_object *file_object,
     u32 status;
     struct whisky_nt_io_security_context security = {
         .desired_access = desired_access,
-        .full_create_options = create_options,
+        .full_create_options = create ? create->options : 0,
     };
 
     if (!device) {
@@ -46683,8 +46698,13 @@ static u32 whisky_file_dispatch_irp_ex(struct whisky_nt_object *file_object,
     WRITE_ONCE(*(u32 *)((u8 *)irp + WHISKY_NT_IRP_FLAGS_OFFSET), irp_flags);
     if (major == 0) {
         WRITE_ONCE(*(void **)(stack + 0x08), &security);
-        WRITE_ONCE(*(u32 *)(stack + 0x10), create_options | 0x01000000U);
-        WRITE_ONCE(*(u16 *)(stack + 0x1a), share_access);
+        WRITE_ONCE(*(u32 *)(stack + 0x10), create->options | (create->disposition << 24));
+        WRITE_ONCE(*(u16 *)(stack + 0x18), create->attributes);
+        WRITE_ONCE(*(u16 *)(stack + 0x1a), create->share);
+        WRITE_ONCE(*(u32 *)(stack + 0x20), create->ea_length);
+        WRITE_ONCE(*(s64 *)((u8 *)irp + 0x58), create->allocation_size);
+        WRITE_ONCE(*(void **)((u8 *)irp + WHISKY_NT_IRP_ASSOCIATED_IRP_OFFSET),
+                   create->ea_buffer);
     }
     WRITE_ONCE(*(void **)((u8 *)irp + 0xc0), file);
     WRITE_ONCE(*(void **)(stack + 0x30), file);
@@ -46700,7 +46720,9 @@ static u32 whisky_file_dispatch_irp_ex(struct whisky_nt_object *file_object,
                 (struct whisky_nt_dispatch_event *)file->event,
                 0, 0, 0, NULL);
         if ((s32)status >= 0)
-            status = READ_ONCE(file->final_status);
+            status = READ_ONCE(*(u32 *)((u8 *)irp + 0x30));
+        if (information)
+            *information = READ_ONCE(*(u64 *)((u8 *)irp + 0x38));
         pr_info("whisky_ntmm: file CREATE complete device=%px file=%px status=%08x iosb=%08x final=%08x info=%llu\n",
                 device, file, status, READ_ONCE(*(u32 *)iosb),
                 READ_ONCE(file->final_status),
@@ -46713,17 +46735,13 @@ static u32 whisky_file_dispatch_irp_ex(struct whisky_nt_object *file_object,
      * close-style packets whose completion path leaves ownership with the
      * initiating thread through event publication. */
     whisky_nt_IoFreeIrp(irp);
-    if (information)
-        *information = iosb[1];
     return status;
 }
 
 static u32 whisky_file_dispatch_irp(struct whisky_nt_object *object,
-                                    u8 major, u32 flags, u32 access,
-                                    u32 share, u32 options)
+                                    u8 major, u32 flags)
 {
-    return whisky_file_dispatch_irp_ex(object, major, flags, access, share,
-                                          options, NULL);
+    return whisky_file_dispatch_irp_ex(object, major, flags, 0, NULL, NULL);
 }
 
 static struct whisky_nt_irp_meta *whisky_irp_meta_get(void *irp);
@@ -46879,7 +46897,7 @@ static void whisky_destroy_native_file(struct whisky_nt_object *object)
                          !whisky_nt_context_apcs_disabled(context, true);
         rcu_read_unlock();
         if (caller_context) {
-            whisky_file_dispatch_irp(object, 2, 0x404, 0, 0, 0);
+            whisky_file_dispatch_irp(object, 2, 0x404);
             whisky_device_close_io_reference(object->file_device_ref);
             object->file_device_ref = NULL;
             goto free_name;
@@ -46920,7 +46938,7 @@ static void whisky_nt_file_teardown_drain(void)
         list_del_init(&object->file_teardown_node);
         if (object->file_device_ref) {
             whisky_file_dispatch_irp(object, object->file_teardown_major,
-                                     object->file_teardown_flags, 0, 0, 0);
+                                     object->file_teardown_flags);
             whisky_device_close_io_reference(object->file_device_ref);
             object->file_device_ref = NULL;
         }
@@ -47040,7 +47058,8 @@ static u32 whisky_open_native_device_file(
     struct whisky_nt_process *process,
     const struct whisky_nt_object_attributes_header *attributes,
     const struct whisky_nt_kernel_unicode_string *name, u32 desired_access,
-    u32 share, u32 options, struct whisky_nt_object **object_out,
+    const struct whisky_nt_file_create_parameters *create,
+    struct whisky_nt_object **object_out,
     struct whisky_nt_device_object_layout **device_out, u64 *information)
 {
     struct whisky_nt_object *device_object;
@@ -47133,8 +47152,8 @@ static u32 whisky_open_native_device_file(
     file->type = 5;
     file->size = sizeof(*file);
     file->device = device_object->native_body;
-    file->flags = options & 0x30 ? 2 : 0; /* FO_SYNCHRONOUS_IO */
-    if (options & 0x10)
+    file->flags = create->options & 0x30 ? 2 : 0; /* FO_SYNCHRONOUS_IO */
+    if (create->options & 0x10)
         file->flags |= 4; /* FO_ALERTABLE_IO */
     file->file_name.buffer = path;
     file->file_name.length = path_length;
@@ -47148,7 +47167,7 @@ static u32 whisky_open_native_device_file(
     mutex_unlock(&whisky_nt_native_lock);
     device = whisky_nt_IoGetRelatedDeviceObject(file);
     status = whisky_file_dispatch_irp_ex(file_object, 0, 0x884,
-                                         desired_access, share, options,
+                                         desired_access, create,
                                          information);
     if ((s32)status < 0) {
         pr_info("whisky_ntmm: IoGetDeviceObjectPointer create dispatch failed name=%px file=%px device=%px related=%px status=%08x\n",
@@ -47186,6 +47205,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceObjectPointer(
         .length = sizeof(attributes),
         .attributes = WHISKY_NT_OBJ_KERNEL_HANDLE | WHISKY_NT_OBJ_CASE_INSENSITIVE,
     };
+    const struct whisky_nt_file_create_parameters create = {
+        .share = 3, .disposition = 1, .options = 0x40,
+    };
     struct whisky_nt_object *object;
     struct whisky_task_context *context;
     u32 status;
@@ -47197,12 +47219,12 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceObjectPointer(
     whisky_nt_xstate_suspend();
     context = whisky_find_task_context_get(current);
     status = whisky_open_native_device_file(context ? context->process : NULL,
-        &attributes, name, access, 3, 0x40, &object, device_out, NULL);
+        &attributes, name, access, &create, &object, device_out, NULL);
     if ((s32)status >= 0) {
         *file_out = object->native_body;
         /* IoGetDeviceObjectPointer closes its temporary open handle after
          * retaining the file pointer. Last-handle CLEANUP precedes return. */
-        whisky_file_dispatch_irp(object, 0x12, 0x404, 0, 0, 0);
+        whisky_file_dispatch_irp(object, 0x12, 0x404);
         object->file_cleanup_complete = true;
     }
     if (context)
@@ -57847,12 +57869,40 @@ out:
     return status;
 }
 
-static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
+static bool whisky_nt_validate_create_ea(const void *buffer, u32 length, u32 *error_offset)
+{
+    const u8 *entry = buffer;
+    u32 remaining = length;
+
+    while (remaining >= 8) {
+        u32 name_length = entry[5];
+        u32 size = 9 + name_length + get_unaligned_le16(entry + 6);
+        u32 next = get_unaligned_le32(entry);
+
+        if (size > remaining || entry[8 + name_length])
+            break;
+        if (!next)
+            return true;
+        if (next != ALIGN(size, 4) || next > remaining)
+            break;
+        remaining -= next;
+        entry += next;
+    }
+    *error_offset = length - remaining;
+    return false;
+}
+
+static u32 whisky_nt_create_file_handle(
     unsigned long *handle, u32 access,
     const struct whisky_nt_object_attributes_header *attributes,
-    u64 *iosb, u32 share, u32 options)
+    u64 *iosb, const s64 *allocation_size, u32 file_attributes, u32 share,
+    u32 disposition, u32 options, const void *ea_buffer, u32 ea_length)
 {
     WHISKY_NT_SERVICE_MODE_SCOPE;
+    struct whisky_nt_file_create_parameters create = {
+        .ea_length = ea_length, .attributes = file_attributes, .share = share,
+        .disposition = disposition, .options = options,
+    };
     struct whisky_nt_object_attributes_header captured;
     struct whisky_task_context *context = NULL;
     struct whisky_nt_process *process;
@@ -57865,10 +57915,11 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
     u64 information = 0;
     u32 status;
 
-    if (!handle || !attributes || !iosb || (share & ~7U) ||
+    if (!handle || !attributes || !iosb || (share & ~7U) || disposition > 5 ||
+        (file_attributes & 0xffa50048U) ||
         (options & ~0x00ffffffU) || (options & 0x30) == 0x30 ||
         ((options & 0x30) && !(access & 0x10100000U)) ||
-        (options & 0x41) == 0x41)
+        (options & 0x41) == 0x41 || ea_length > S32_MAX)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
     whisky_nt_xstate_suspend();
     if (copy_from_kernel_nofault(&captured, attributes, sizeof(captured))) {
@@ -57878,6 +57929,36 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
     if (captured.length != sizeof(captured) || !captured.object_name) {
         status = WHISKY_NT_STATUS_INVALID_PARAMETER;
         goto out;
+    }
+    if (allocation_size &&
+        copy_from_kernel_nofault(&create.allocation_size, allocation_size,
+                                  sizeof(create.allocation_size))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto out;
+    }
+    if (create.allocation_size < 0) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    if (ea_length) {
+        u32 error_offset;
+
+        create.ea_buffer = kvmalloc(ea_length, GFP_KERNEL);
+        if (!create.ea_buffer) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto out;
+        }
+        if (copy_from_kernel_nofault(create.ea_buffer, ea_buffer, ea_length)) {
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            goto out;
+        }
+        if (!whisky_nt_validate_create_ea(create.ea_buffer, ea_length, &error_offset)) {
+            const u64 error_iosb[] = { 0x80000014U, error_offset };
+
+            status = whisky_copy_to_kernel_nofault(iosb, error_iosb, sizeof(error_iosb)) ?
+                WHISKY_NT_STATUS_ACCESS_VIOLATION : 0x80000014U;
+            goto out;
+        }
     }
     context = whisky_find_task_context_get(current);
     process = context ? context->process : NULL;
@@ -57889,14 +57970,16 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
         goto out;
     }
     status = whisky_open_native_device_file(process, &captured,
-        (const void *)(unsigned long)captured.object_name, access, share,
-        options, &object, &device, &information);
+        (const void *)(unsigned long)captured.object_name, access, &create,
+        &object, &device, &information);
     if ((s32)status < 0)
         goto out;
     result = whisky_open_object_handle(table, object, access, false, false,
                                        captured.attributes, &entry_status);
     if (!result) {
         status = entry_status;
+        whisky_file_dispatch_irp(object, 0x12, 0x404);
+        object->file_cleanup_complete = true;
         whisky_object_put(object);
         goto out;
     }
@@ -57913,10 +57996,31 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
     }
     whisky_object_put(object);
 out:
+    kvfree(create.ea_buffer);
     if (context)
         whisky_context_put(context);
     whisky_nt_xstate_resume();
     return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenFile(
+    unsigned long *handle, u32 access,
+    const struct whisky_nt_object_attributes_header *attributes,
+    u64 *iosb, u32 share, u32 options)
+{
+    return whisky_nt_create_file_handle(handle, access, attributes, iosb,
+                                        NULL, 0, share, 1, options, NULL, 0);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateFile(
+    unsigned long *handle, u32 access,
+    const struct whisky_nt_object_attributes_header *attributes,
+    u64 *iosb, const s64 *allocation_size, u32 file_attributes, u32 share,
+    u32 disposition, u32 options, const void *ea_buffer, u32 ea_length)
+{
+    return whisky_nt_create_file_handle(handle, access, attributes, iosb,
+                                        allocation_size, file_attributes, share,
+                                        disposition, options, ea_buffer, ea_length);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwClose(unsigned long handle)

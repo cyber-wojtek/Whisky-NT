@@ -49,6 +49,24 @@ __declspec(dllimport) UCHAR IoIsFileOriginRemote(const void *file);
 __declspec(dllimport) NTSTATUS IoSetFileOrigin(void *file, UCHAR remote);
 __declspec(dllimport) NTSTATUS IoGetDeviceObjectPointer(
     UNICODE_STRING *name, ULONG desired_access, void **file, void **device);
+struct object_attributes {
+    ULONG length;
+    void *root;
+    UNICODE_STRING *name;
+    ULONG attributes;
+    void *security;
+    void *quality_of_service;
+};
+__declspec(dllimport) NTSTATUS ZwCreateFile(
+    void **handle, ULONG access, const struct object_attributes *attributes,
+    unsigned long long *iosb, const long long *allocation_size,
+    ULONG file_attributes, ULONG share, ULONG disposition, ULONG options,
+    const void *ea, ULONG ea_length);
+__declspec(dllimport) NTSTATUS ZwClose(void *handle);
+__declspec(dllimport) void *IoAllocateWorkItem(void *device);
+__declspec(dllimport) void IoFreeWorkItem(void *work);
+__declspec(dllimport) void IoQueueWorkItem(
+    void *work, void (*routine)(void *, void *), ULONG queue, void *context);
 __declspec(dllimport) void IofCompleteRequest(void *irp, UCHAR priority_boost);
 NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject,
                      UNICODE_STRING *RegistryPath);
@@ -289,6 +307,148 @@ cleanup:
     expected_create_status = 0;
     expected_file_name.Length = 0;
     expected_file_name.MaximumLength = 0;
+    return result;
+}
+
+static const unsigned char create_ea[] = {
+    12, 0, 0, 0, 0, 1, 1, 0, 'A', 0, 0x56, 0,
+    0, 0, 0, 0, 0, 1, 1, 0, 'B', 0, 0x57,
+};
+static const long long create_allocation_size = 0x123456789LL;
+static unsigned int create_disposition;
+static unsigned int create_dispatch_calls, create_cleanup_calls;
+static volatile unsigned int create_close_calls;
+static NTSTATUS create_dispatch_status;
+static void *create_work_item;
+
+static void complete_create(void *irp, NTSTATUS status)
+{
+    *(NTSTATUS *)((unsigned char *)irp + 0x30) = status;
+    *(unsigned long long *)((unsigned char *)irp + 0x38) = status ? 0 : 2;
+    IofCompleteRequest(irp, 0);
+}
+
+static void create_work(void *device, void *irp)
+{
+    (void)device;
+    IoFreeWorkItem(create_work_item);
+    complete_create(irp, 0);
+}
+
+static NTSTATUS create_file_dispatch(void *device, void *irp)
+{
+    unsigned char *body = irp;
+    unsigned char *stack = *(unsigned char **)(body + 0xb8);
+    const unsigned char *payload = *(const unsigned char **)(body + 0x18);
+    const unsigned char *security = *(const unsigned char **)(stack + 8);
+    NTSTATUS status = create_dispatch_status;
+
+    if (stack[0] == 0x12) {
+        ++create_cleanup_calls;
+    } else if (stack[0] == 2) {
+        ++create_close_calls;
+    } else {
+        ++create_dispatch_calls;
+        if (stack[0] || !security || *(const ULONG *)(security + 0x10) != 0x100080 ||
+            *(const ULONG *)(security + 0x14) != 0x20 ||
+            *(ULONG *)(stack + 0x10) != ((create_disposition << 24) | 0x20) ||
+            *(USHORT *)(stack + 0x18) != 0x80 || *(USHORT *)(stack + 0x1a) != 3 ||
+            *(ULONG *)(stack + 0x20) != sizeof(create_ea) ||
+            *(long long *)(body + 0x58) != create_allocation_size ||
+            body[0x40] || !payload || payload == create_ea)
+            status = (NTSTATUS)0xc00100d1;
+        if (status != (NTSTATUS)0xc00100d1)
+            for (unsigned int index = 0; index < sizeof(create_ea); ++index)
+                if (payload[index] != create_ea[index])
+                    status = (NTSTATUS)0xc00100d2;
+        if (!status && create_disposition == 3) {
+            create_work_item = IoAllocateWorkItem(device);
+            if (create_work_item) {
+                stack[3] |= 1; /* IoMarkIrpPending */
+                IoQueueWorkItem(create_work_item, create_work, 0, irp);
+                return 0x103;
+            }
+            status = (NTSTATUS)0xc00100d3;
+        }
+    }
+    complete_create(irp, status);
+    return status;
+}
+
+static NTSTATUS test_zw_create_file(DRIVER_OBJECT *driver)
+{
+    static unsigned short name_buffer[] = L"\\Device\\WhiskyCreateSemantic";
+    UNICODE_STRING name = {
+        sizeof(name_buffer) - sizeof(USHORT), sizeof(name_buffer), 0, name_buffer
+    };
+    const struct object_attributes attributes = {sizeof(attributes), NULL, &name, 0x240};
+    unsigned long long iosb[2], event[3];
+    long long interval = -10000;
+    unsigned char malformed[sizeof(create_ea)];
+    void **major = (void **)((unsigned char *)driver + 0x70);
+    void *previous_create = major[0], *previous_close = major[2];
+    void *previous_cleanup = major[0x12];
+    void *device = NULL, *handle = NULL;
+    NTSTATUS result = 0, status;
+
+    status = IoCreateDevice(driver, 0, &name, 0x22, 0, 0, &device);
+    if (status)
+        return status;
+    *(ULONG *)((unsigned char *)device + 0x30) &= ~0x80UL;
+    major[0] = major[2] = major[0x12] = create_file_dispatch;
+    KeInitializeEvent(event, 0, 0);
+    for (create_disposition = 0; create_disposition <= 5; ++create_disposition) {
+        iosb[0] = iosb[1] = ~0ULL;
+        status = ZwCreateFile(&handle, 0x100080, &attributes, iosb,
+            &create_allocation_size, 0x80, 3, create_disposition, 0x20,
+            create_ea, sizeof(create_ea));
+        if (status || (long long)handle >= 0 || iosb[0] || iosb[1] != 2) {
+            result = status ? status : (NTSTATUS)(0xc00100e0 + create_disposition);
+            goto out;
+        }
+        status = ZwClose(handle);
+        handle = NULL;
+        if (status) {
+            result = status;
+            goto out;
+        }
+    }
+    for (unsigned int index = 0; index < sizeof(malformed); ++index)
+        malformed[index] = create_ea[index];
+    malformed[21] = 1;
+    status = ZwCreateFile(&handle, 0x100080, &attributes, iosb,
+        &create_allocation_size, 0x80, 3, 1, 0x20, malformed, sizeof(malformed));
+    if (status != (NTSTATUS)0x80000014 || handle || iosb[0] != 0x80000014 ||
+        iosb[1] != 12 || create_dispatch_calls != 6) {
+        result = (NTSTATUS)0xc00100e6;
+        goto out;
+    }
+    create_disposition = 1;
+    create_dispatch_status = (NTSTATUS)0xc0000022;
+    status = ZwCreateFile(&handle, 0x100080, &attributes, iosb,
+        &create_allocation_size, 0x80, 3, 1, 0x20, create_ea, sizeof(create_ea));
+    create_dispatch_status = 0;
+    if (status != (NTSTATUS)0xc0000022 || handle || create_dispatch_calls != 7) {
+        result = (NTSTATUS)0xc00100e7;
+        goto out;
+    }
+    status = ZwCreateFile((void **)1, 0x100080, &attributes, iosb,
+        &create_allocation_size, 0x80, 3, 1, 0x20, create_ea, sizeof(create_ea));
+    if (status != (NTSTATUS)0xc0000005 || create_dispatch_calls != 8 ||
+        create_cleanup_calls != 7)
+        result = (NTSTATUS)0xc00100e8;
+out:
+    if (handle)
+        ZwClose(handle);
+    for (unsigned int attempt = 0; attempt < 2000 && create_close_calls < create_cleanup_calls;
+         ++attempt)
+        KeWaitForSingleObject(event, 0, 0, 0, &interval);
+    if (!result && create_close_calls != 7)
+        result = (NTSTATUS)0xc00100e9;
+    major[0] = previous_create;
+    major[2] = previous_close;
+    major[0x12] = previous_cleanup;
+    IoDeleteDevice(device);
     return result;
 }
 
@@ -584,6 +744,9 @@ NTSTATUS DriverEntry(DRIVER_OBJECT *DriverObject, UNICODE_STRING *RegistryPath)
         if (status)
             return status;
     }
+    status = test_zw_create_file(DriverObject);
+    if (status)
+        return status;
     if (IoAllocateIrp(0, 0) != 0)
         return (NTSTATUS)0xc000000d;
     irp = IoAllocateIrp(2, 0);

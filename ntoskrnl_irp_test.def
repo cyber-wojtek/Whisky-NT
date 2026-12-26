@@ -1,5 +1,6 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
+    memset
     IoAllocateIrp
     IoFreeIrp
     IoInitializeIrp
@@ -19,6 +20,11 @@ EXPORTS
     IoIsFileOriginRemote
     IoSetFileOrigin
     IoGetDeviceObjectPointer
+    ZwCreateFile
+    ZwClose
+    IoAllocateWorkItem
+    IoFreeWorkItem
+    IoQueueWorkItem
     IofCompleteRequest
     ObGetObjectType
     IoFileObjectType
