@@ -2523,8 +2523,13 @@ int main(void)
                 gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_START,
                 (long)(uintptr_t)&callback_query, 0, 0, 0);
             if (query_result != 0 ||
-                (int32_t)callback_query.entry_status < 0)
-                fail("query SEH callback rundown state");
+                (int32_t)callback_query.entry_status < 0) {
+                fprintf(stderr, "query SEH callback rundown state: "
+                        "attempt=%u ioctl=%ld entry=%#x previous=%#x\n",
+                        attempt, query_result, callback_query.entry_status,
+                        callback_state);
+                exit(EXIT_FAILURE);
+            }
             callback_state = callback_query.entry_status;
             callback_query_stop.driver_object = callback_query.driver_object;
             if (call_gateway(gateway, SYS_ioctl, fd,

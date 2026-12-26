@@ -1065,6 +1065,265 @@ static NTSTATUS seh_run_null_record_target_unwind_fixture(void)
     return 0;
 }
 
+static NTSTATUS seh_run_epilogue_matrix(void)
+{
+    static const struct {
+        UCHAR bytes[12];
+        UCHAR length, frame_register, first_slot, rbx_slot;
+    } cases[] = {
+        {{0xc3}, 1, 0, 0, 0},
+        {{0xc2, 0x20, 0}, 3, 0, 0, 0},
+        {{0xf3, 0xc3}, 2, 0, 0, 0},
+        {{0xf2, 0xc3}, 2, 0, 0, 0},
+        {{0x48, 0x8d, 0x65, 0xe0, 0x5b, 0xc3}, 6, 5, 5, 4},
+        {{0x49, 0x8d, 0xa5, 0x20, 0, 0, 0, 0x5b, 0xc3}, 9, 13, 5, 4},
+        {{0x48, 0x81, 0xc4, 0x20, 0, 0, 0, 0x5b, 0xc3}, 9, 0, 5, 4},
+        {{0x41, 0x5c, 0x5b, 0xc3}, 4, 0, 2, 1},
+        {{0xeb, 0x7f}, 2, 0, 0, 0},
+        {{0xe9, 0x50, 0, 0, 0}, 5, 0, 0, 0},
+        {{0xeb, 0xee}, 2, 0, 0, 0}, /* To the primary entry. */
+        {{0xeb, 0xef}, 2, 0, 4, 0}, /* Into the current body. */
+        {{0xff, 0x25, 0, 0, 0, 0}, 6, 0, 0, 0},
+        {{0xf2, 0xff, 0x25, 0, 0, 0, 0}, 7, 0, 0, 0},
+        {{0x48, 0xff, 0x20}, 3, 0, 0, 0},
+        {{0x49, 0xff, 0xe0}, 3, 0, 0, 0},
+        {{0x48, 0xff, 0x24, 0x25, 0, 0, 0, 0}, 8, 0, 0, 0},
+        {{0x48, 0xff, 0x60, 0x20}, 4, 0, 0, 0},
+        {{0x48, 0xff, 0xa0, 0x20, 0, 0, 0}, 7, 0, 0, 0},
+        {{0xff, 0xe0}, 2, 0, 4, 0}, /* No REX.W and not RIP-relative. */
+        {{0xe9, 0, 0}, 3, 0, 4, 0}, /* Truncated relative branch. */
+        {{0x48, 0x83, 0xc4, 8, 0x48, 0x83, 0xc4, 8, 0xc3}, 9, 0, 4, 0},
+        {{0x48, 0x8d, 0x63, 0, 0xc3}, 5, 5, 4, 0}, /* Wrong frame register. */
+    };
+    static __declspec(align(16)) UCHAR image[0x180];
+    static __declspec(align(16)) struct seh_context context;
+    struct seh_context_pointers pointers;
+    ULONG64 stack[12], frame;
+    ULONG64 base = (ULONG64)(void *)image;
+
+    for (ULONG index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        struct runtime_function entry = {0, 0x10 + cases[index].length, 0x100};
+        ULONG slot = cases[index].first_slot;
+        void *handler_data = (void *)1;
+        volatile UCHAR *pointer_bytes = (volatile UCHAR *)&pointers;
+
+        for (ULONG j = 0; j < sizeof(pointers); ++j)
+            pointer_bytes[j] = 0;
+        for (ULONG j = 0; j < 12; ++j)
+            stack[j] = 0x9876000000000000ULL + j;
+        for (ULONG j = 0; j < cases[index].length; ++j)
+            image[0x10 + j] = cases[index].bytes[j];
+        image[0] = 0x90;
+        image[0x100] = 1;
+        image[0x101] = 4;
+        image[0x102] = 1;
+        image[0x103] = cases[index].frame_register;
+        *(USHORT *)(void *)(image + 0x104) = 0x3204;
+        context.rip = base; /* The epilogue scanner must use ControlPc. */
+        context.rsp = (ULONG64)(void *)stack;
+        context.rbp = (ULONG64)(void *)&stack[8];
+        context.r13 = (ULONG64)(void *)stack;
+        context.rbx = 0;
+        context.r12 = 0;
+        pointers.integer[4] = &stack[11];
+        if (RtlVirtualUnwind(0, base, base + 0x10, &entry, &context,
+                             &handler_data, &frame, &pointers) || handler_data != (void *)1 ||
+            context.rip != stack[slot] || context.rsp != (ULONG64)(void *)&stack[slot + 1] ||
+            pointers.integer[4] != &stack[11])
+            return (NTSTATUS)(0xc0028500U | index);
+        if (cases[index].rbx_slot &&
+            (context.rbx != stack[cases[index].rbx_slot] ||
+             pointers.integer[3] != &stack[cases[index].rbx_slot]))
+            return (NTSTATUS)(0xc0028600U | index);
+        if (index == 7 && (context.r12 != stack[0] || pointers.integer[12] != stack))
+            return (NTSTATUS)0xc0028607U;
+    }
+    {
+        struct runtime_function entry = {0, 0x100, 0x100};
+        void *handler_data = (void *)1;
+
+        image[0x100] = 2;
+        image[0x101] = 4;
+        image[0x102] = 3;
+        image[0x103] = 0;
+        *(USHORT *)(void *)(image + 0x104) = 0x1603; /* Scope at end, 3 bytes. */
+        *(USHORT *)(void *)(image + 0x106) = 0x0600;
+        *(USHORT *)(void *)(image + 0x108) = 0xc004; /* PUSH R12. */
+        for (ULONG offset = 0; offset <= 2; offset += 2) {
+            context.rip = base + 0xfd + offset;
+            context.rsp = (ULONG64)(void *)&stack[0];
+            context.r12 = 0;
+            if (RtlVirtualUnwind(0, base, context.rip, &entry, &context,
+                                 &handler_data, &frame, 0) || handler_data != (void *)1 ||
+                context.rip != stack[!offset] ||
+                context.rsp != (ULONG64)(void *)&stack[1 + !offset] ||
+                context.r12 != (offset ? 0 : stack[0]))
+                return (NTSTATUS)(0xc0028700U | offset);
+        }
+    }
+    return 0;
+}
+
+static NTSTATUS seh_run_unwind_metadata_matrix(void)
+{
+    static __declspec(align(16)) UCHAR image[0x400];
+    static __declspec(align(16)) struct seh_context context;
+    struct seh_context_pointers pointers;
+    volatile UCHAR *pointer_bytes = (volatile UCHAR *)&pointers;
+    struct runtime_function primary = {0, 0x40, 0x140};
+    struct runtime_function chained = {0x50, 0x80, 0x100};
+    ULONG64 stack[16], frame;
+    ULONG64 base = (ULONG64)(void *)image;
+    void *handler_data;
+
+    for (ULONG index = 0; index < sizeof(pointers); ++index)
+        pointer_bytes[index] = 0;
+    for (ULONG index = 0; index < 16; ++index)
+        stack[index] = 0xa987000000000000ULL + index;
+    image[4] = image[0x20] = image[0x58] = 0x90;
+    /* The primary saves RSI against its established frame. The chained
+     * fragment adds an RBX save without establishing another frame. */
+    *(ULONG *)(void *)(image + 0x140) = 0x25050c09;
+    *(USHORT *)(void *)(image + 0x144) = 0x640c;
+    *(USHORT *)(void *)(image + 0x146) = 3;
+    *(USHORT *)(void *)(image + 0x148) = 0x0308;
+    *(USHORT *)(void *)(image + 0x14a) = 0x3204;
+    *(USHORT *)(void *)(image + 0x14c) = 0x5001;
+    *(ULONG *)(void *)(image + 0x150) = 0x190;
+    *(ULONG *)(void *)(image + 0x100) = 0x25020221;
+    *(USHORT *)(void *)(image + 0x104) = 0x3402;
+    *(USHORT *)(void *)(image + 0x106) = 2;
+    *(struct runtime_function *)(void *)(image + 0x108) = primary;
+
+    context.rip = base + 4;
+    context.rsp = (ULONG64)(void *)stack;
+    context.rbp = (ULONG64)(void *)&stack[4];
+    context.rsi = 0;
+    handler_data = (void *)1;
+    if (RtlVirtualUnwind(1, base, context.rip, &primary, &context,
+                         &handler_data, &frame, &pointers) || handler_data != (void *)1 ||
+        context.rsi || context.rip != stack[5] || context.rbp != stack[4] ||
+        frame != (ULONG64)(void *)stack || pointers.integer[6])
+        return (NTSTATUS)0xc0028801U;
+
+    context.rip = base + 0x58;
+    context.rsp = (ULONG64)(void *)&stack[12];
+    context.rbp = (ULONG64)(void *)&stack[4];
+    context.rbx = context.rsi = 0;
+    handler_data = 0;
+    if (RtlVirtualUnwind(1, base, context.rip, &chained, &context,
+                         &handler_data, &frame, &pointers) != image + 0x190 ||
+        handler_data != image + 0x154 || frame != (ULONG64)(void *)stack ||
+        context.rip != stack[5] || context.rsp != (ULONG64)(void *)&stack[6] ||
+        context.rbx != stack[2] || context.rsi != stack[3] ||
+        pointers.integer[3] != &stack[2] || pointers.integer[6] != &stack[3] ||
+        pointers.integer[5] != &stack[4])
+        return (NTSTATUS)0xc0028802U;
+
+    /* Malformed chained metadata must not publish any partial register or
+     * pointer updates from the valid fragment. */
+    image[0x140] = 3;
+    context.rip = base + 0x58;
+    context.rsp = (ULONG64)(void *)&stack[12];
+    context.rbp = (ULONG64)(void *)&stack[4];
+    context.rbx = 0;
+    pointers.integer[3] = &stack[15];
+    frame = 1;
+    if (RtlVirtualUnwind(1, base, context.rip, &chained, &context,
+                         &handler_data, &frame, &pointers) || handler_data ||
+        context.rip != base + 0x58 || context.rsp != (ULONG64)(void *)&stack[12] ||
+        context.rbx || pointers.integer[3] != &stack[15] || frame != 1)
+        return (NTSTATUS)0xc0028803U;
+
+    for (ULONG error_code = 0; error_code <= 1; ++error_code) {
+        *(ULONG *)(void *)(image + 0x140) = 0x00010001;
+        *(USHORT *)(void *)(image + 0x144) = 0x0a00 | (error_code << 12);
+        context.rip = base + 0x20;
+        context.rsp = (ULONG64)(void *)stack;
+        if (RtlVirtualUnwind(0, base, context.rip, &primary, &context,
+                             &handler_data, &frame, 0) ||
+            context.rip != stack[error_code] || context.rsp != stack[error_code + 3])
+            return (NTSTATUS)(0xc0028810U | error_code);
+    }
+    {
+        struct runtime_function traps = {0, 0x40, 0x180};
+        static const USHORT codes[] = {
+            0x040e, 6,           /* SAVE RAX at +0x30. */
+            0x250d, 0x38, 0,    /* SAVE FAR RDX at +0x38. */
+            0x080c, 4,           /* SAVE XMM0 at +0x40. */
+            0x590b, 0x50, 0,    /* SAVE FAR XMM5 at +0x50. */
+            0x5308,             /* SET_FPREG with OpInfo 5. */
+            0x0704, 0xffff, 0,  /* Ignored three-slot spare code. */
+            0x1002,             /* PUSH RCX. */
+        };
+        ULONG64 *xmm0 = (void *)(context.floating_save + 0xa0);
+        ULONG64 *xmm5 = xmm0 + 10;
+
+        *(ULONG *)(void *)(image + 0x180) = 0x550f0e01;
+        for (ULONG index = 0; index < sizeof(codes) / sizeof(codes[0]); ++index)
+            *(USHORT *)(void *)(image + 0x184 + index * 2) = codes[index];
+        context.rip = base + 0x20;
+        context.rsp = (ULONG64)(void *)&stack[15];
+        context.rbp = (ULONG64)(void *)&stack[10];
+        context.rax = context.rcx = context.rdx = 0;
+        pointers.integer[2] = &stack[14];
+        handler_data = (void *)1;
+        if (RtlVirtualUnwind(0, base, context.rip, &traps, &context,
+                             &handler_data, &frame, &pointers) ||
+            handler_data != (void *)1 || frame != (ULONG64)(void *)stack ||
+            context.rax != stack[6] || context.rdx != stack[7] ||
+            context.rcx != stack[0] || context.rip != stack[1] ||
+            context.rsp != (ULONG64)(void *)&stack[2] ||
+            xmm0[0] != stack[8] || xmm0[1] != stack[9] ||
+            xmm5[0] != stack[10] || xmm5[1] != stack[11] ||
+            pointers.integer[0] != &stack[6] || pointers.integer[1] != &stack[0] ||
+            pointers.integer[2] != &stack[14] ||
+            pointers.floating[0] != &stack[8] || pointers.floating[5] != &stack[10])
+            return (NTSTATUS)0xc0028812U;
+    }
+    {
+        struct runtime_function v2 = {0, 0x300, 0x380};
+        static const struct {
+            ULONG pc;
+            ULONG restored_register;
+            ULONG return_slot;
+        } cases[] = {
+            {0x101, 0, 1}, /* Earlier POP. */
+            {0x102, 16, 0}, /* Earlier terminator. */
+            {0x103, 3, 4}, /* First byte after the scope. */
+            {0x2ef, 3, 4}, /* Last byte before the later scope. */
+            {0x2f0, 0, 1}, /* Later POP. */
+            {0x2f1, 16, 0}, /* Later terminator. */
+            {0x2f2, 3, 4}, /* First byte after the later scope. */
+        };
+
+        *(ULONG *)(void *)(image + 0x380) = 0x00060402;
+        *(USHORT *)(void *)(image + 0x384) = 0x0602; /* Shared length. */
+        *(USHORT *)(void *)(image + 0x386) = 0x0610; /* Last scope. */
+        *(USHORT *)(void *)(image + 0x388) = 0x16ff; /* Earlier scope. */
+        *(USHORT *)(void *)(image + 0x38a) = 0x0600; /* Descriptor padding. */
+        *(USHORT *)(void *)(image + 0x38c) = 0x2204; /* ALLOC_SMALL 24. */
+        *(USHORT *)(void *)(image + 0x38e) = 0x3001;
+        for (ULONG index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+            ULONG reg_slot = cases[index].restored_register;
+            ULONG return_slot = cases[index].return_slot;
+
+            context.rip = base + cases[index].pc;
+            context.rsp = (ULONG64)(void *)stack;
+            context.rbx = 0;
+            pointers.integer[3] = &stack[15];
+            if (RtlVirtualUnwind(0, base, context.rip, &v2, &context,
+                                 &handler_data, &frame, &pointers) ||
+                context.rip != stack[return_slot] ||
+                context.rbx != (reg_slot < 16 ? stack[reg_slot] : 0) ||
+                context.rsp != (ULONG64)(void *)&stack[return_slot + 1] ||
+                pointers.integer[3] != &stack[reg_slot < 16 ? reg_slot : 15])
+                return (NTSTATUS)(0xc0028820U | index);
+        }
+    }
+    return 0;
+}
+
 NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
 {
     ULONG64 image_base = 0;
@@ -1079,6 +1338,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     static struct seh_context context;
 
     (void)driver_object;
+    if (registry_path && registry_path->length == sizeof(unsigned short) &&
+        registry_path->buffer && registry_path->buffer[0] == 'E') {
+        NTSTATUS status = seh_run_epilogue_matrix();
+
+        return status ? status : seh_run_unwind_metadata_matrix();
+    }
     static unsigned short raise_registry_marker[] = { 'R' };
     static unsigned short restore_records_marker[] = { 'J' };
     static unsigned short callback_install_marker[] = { 'I' };
@@ -1273,6 +1538,14 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         registry_path->buffer &&
         registry_path->buffer[0] == raise_registry_marker[0])
         return seh_run_pool_raise_fixture();
+    {
+        NTSTATUS status = seh_run_epilogue_matrix();
+
+        if (!status)
+            status = seh_run_unwind_metadata_matrix();
+        if (status)
+            return status;
+    }
     {
         for (ULONG selector = 0; selector < 256; ++selector)
             if (seh_switch_copy_fixture(selector))
@@ -1551,8 +1824,11 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             &dynamic_table[0] || image_base != dynamic_base)
         return (NTSTATUS)0xc0020088;
     image_base = 0;
-    if (RtlLookupFunctionEntry(dynamic_base + 0x24, &image_base, 0))
-        return (NTSTATUS)0xc0020089;
+    entry = RtlLookupFunctionEntry(dynamic_base + 0x24, &image_base, 0);
+    if (entry && image_base == dynamic_base)
+        return entry == &dynamic_table[0] ? (NTSTATUS)0xc0028901 :
+               entry == &dynamic_table[1] ? (NTSTATUS)0xc0028902 :
+                                             (NTSTATUS)0xc00289ff;
     if (!RtlDeleteFunctionTable(dynamic_table))
         return (NTSTATUS)0xc002008a;
     {
@@ -1582,7 +1858,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
                              &handler_data, &frame, 0) ||
             malformed_context.rip != malformed_return ||
             malformed_context.rsp != original_rsp + sizeof(ULONG64) ||
-            handler_data)
+            handler_data != (void *)1)
             return (NTSTATUS)0xc002006e;
 
         malformed_unwind[0] = 3;
@@ -1608,12 +1884,12 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
                 { 1, 0, 0, 1, 0 }, /* Volatile frame register. */
                 { 1, 0, 1, 0, 0x0101 }, /* Code offset beyond prologue. */
                 { 1, 0, 1, 0, 0x2100 }, /* Invalid ALLOC_LARGE OpInfo. */
-                { 1, 0, 1, 0, 0x1000 }, /* Truncated ALLOC_LARGE slots. */
-                { 1, 0, 1, 0, 0x0000 }, /* Volatile PUSH_NONVOL register. */
-                { 1, 0, 1, 0x55, 0x5300 }, /* SET_FPREG OpInfo is reserved. */
-                { 1, 0, 3, 0, 0x0500 }, /* Volatile SAVE_NONVOL_FAR register. */
-                { 1, 0, 3, 0, 0x5900 }, /* SAVE_XMM128_FAR below XMM6. */
-                { 1, 0, 2, 0, 0x4900 }, /* SAVE_XMM128 below XMM6. */
+                { 1, 0, 1, 0, 0x1100 }, /* Truncated ALLOC_LARGE slots. */
+                { 1, 0, 1, 0, 0x5300 }, /* SET_FPREG without a frame register. */
+                { 1, 0, 2, 0, 0x0500 }, /* Truncated SAVE_NONVOL_FAR. */
+                { 1, 0, 2, 0, 0x5900 }, /* Truncated SAVE_XMM128_FAR. */
+                { 1, 0, 1, 0, 0x4900 }, /* Truncated SAVE_XMM128. */
+                { 1, 0, 2, 0, 0x0700 }, /* Truncated spare code. */
                 { 1, 0, 1, 0, 0x2a00 }, /* PUSH_MACHFRAME OpInfo > 1. */
                 { 0x81, 0, 0, 0, 0 }, /* Reserved version/flag bits. */
             };
@@ -1680,7 +1956,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         v2_epilogue_unwind[1] = 0;
         v2_epilogue_unwind[2] = 1;
         v2_epilogue_unwind[3] = 0;
-        *(USHORT *)(void *)(v2_epilogue_unwind + 4) = 0x1605;
+        *(USHORT *)(void *)(v2_epilogue_unwind + 4) = 0x1601;
         dynamic_table[0].begin_address = (ULONG)(
             (ULONG64)(void *)seh_v2_epilogue_fixture - epilogue_base);
         dynamic_table[0].end_address = (ULONG)(
@@ -1693,8 +1969,8 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             return (NTSTATUS)0xc0020072;
         epilogue_stack[1] = seh_v2_epilogue_return;
         *(ULONG *)(void *)&epilogue_context = 0x0010000f;
-        epilogue_context.rip = (ULONG64)(void *)&seh_v2_epilogue_start;
-        epilogue_context.rsp = (ULONG64)(void *)&epilogue_stack[0];
+        epilogue_context.rip = (ULONG64)(void *)&seh_v2_epilogue_end - 1;
+        epilogue_context.rsp = (ULONG64)(void *)&epilogue_stack[1];
         handler_data = (void *)1;
         RtlVirtualUnwind(0, epilogue_base, epilogue_context.rip,
                          &dynamic_table[0], &epilogue_context,
@@ -1704,7 +1980,7 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
         if (epilogue_context.rsp != (ULONG64)(void *)&epilogue_stack[2])
             return (NTSTATUS)(0xc0027600 |
                               ((ULONG)epilogue_context.rsp & 0xff));
-        if (handler_data)
+        if (handler_data != (void *)1)
             return (NTSTATUS)0xc0020077;
         if (!RtlDeleteFunctionTable(dynamic_table))
             return (NTSTATUS)0xc0020074;
@@ -1803,9 +2079,9 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
                 context_pointer_failures |= 1U << 2;
             if (context.rbx != pointer_stack[4])
                 context_pointer_failures |= 1U << 3;
-            if (context_pointers.integer[3] != &pointer_stack[4])
+            if (context_pointers.integer[3])
                 context_pointer_failures |= 1U << 4;
-            if (context_pointers.integer[4] != &pointer_stack[0])
+            if (context_pointers.integer[4])
                 context_pointer_failures |= 1U << 5;
             if (context_pointers.floating[6] != &pointer_stack[8])
                 context_pointer_failures |= 1U << 6;
@@ -1949,9 +2225,9 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             context_pointer_failures |= 1U << 2;
         if (context.rbx != pointer_stack[4])
             context_pointer_failures |= 1U << 3;
-        if (context_pointers.integer[3] != &pointer_stack[4])
+        if (context_pointers.integer[3])
             context_pointer_failures |= 1U << 4;
-        if (context_pointers.integer[4] != &pointer_stack[0])
+        if (context_pointers.integer[4])
             context_pointer_failures |= 1U << 5;
         if (context_pointers.floating[6] != &pointer_stack[8])
             context_pointer_failures |= 1U << 6;

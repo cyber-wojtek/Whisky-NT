@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/list.h>
+#include <linux/overflow.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
@@ -637,163 +638,224 @@ static bool whisky_seh_nonvolatile_register(u8 number)
            (number >= 12 && number <= 15);
 }
 
-struct whisky_seh_epilogue_workspace {
-    struct whisky_seh_context restored;
-    u64 saved_registers[16];
-    bool restored_register[16];
+struct whisky_seh_epilogue {
+    u64 pops;
+    u64 terminator;
+    s64 displacement;
+    u8 stack_base;
 };
 
-static bool whisky_seh_try_epilogue_inner(
-    u64 image_base, const struct whisky_seh_runtime_function *entry,
-    struct whisky_seh_context *context,
-    struct whisky_seh_epilogue_workspace *workspace)
+static bool whisky_seh_read_instruction(u64 pc, u64 end, void *bytes, size_t size)
 {
-    struct whisky_seh_context *restored = &workspace->restored;
-    u64 *saved_registers = workspace->saved_registers;
-    bool *restored_register = workspace->restored_register;
-    u64 pc = context->rip;
-    u64 function_end = image_base + entry->end_address;
-    unsigned int instruction_count = 0;
-    bool changed_stack = false;
+    return pc < end && size <= end - pc &&
+           !whisky_seh_read((const void *)(unsigned long)pc, bytes, size);
+}
 
-    while (instruction_count++ < 16 && pc < function_end) {
-        u8 opcode[6];
-        u8 first;
+static bool whisky_seh_primary_function(u64 base,
+    struct whisky_seh_runtime_function entry, u32 *primary_begin)
+{
+    for (unsigned int link = 0; link <= 32; ++link) {
+        struct whisky_seh_unwind_info info;
+        u64 address;
 
-        if (whisky_seh_read((void *)(unsigned long)pc, opcode, 1))
+        if ((entry.unwind_info_address & 3) ||
+            check_add_overflow(base, (u64)entry.unwind_info_address, &address) ||
+            whisky_seh_read((const void *)(unsigned long)address, &info, sizeof(info)))
             return false;
-        first = opcode[0];
-        if (first == 0x48) {
-            if (whisky_seh_read((void *)(unsigned long)pc, opcode, 3))
-                return false;
-            if (opcode[1] == 0x83 && opcode[2] == 0xc4) {
-                u8 amount;
-
-                if (whisky_seh_read((void *)(unsigned long)(pc + 3),
-                                    &amount, sizeof(amount)))
-                    return false;
-                restored->rsp += (s64)(s8)amount;
-                pc += 4;
-                changed_stack = true;
-                continue;
-            }
-            if (opcode[1] == 0x81 && opcode[2] == 0xc4) {
-                s32 amount;
-
-                if (whisky_seh_read((void *)(unsigned long)(pc + 3),
-                                    &amount, sizeof(amount)))
-                    return false;
-                restored->rsp += (s64)amount;
-                pc += 7;
-                changed_stack = true;
-                continue;
-            }
-        }
-
-        {
-            u8 register_number;
-            u64 *register_value;
-
-            if ((first & 0xf8) == 0x58) {
-                register_number = first & 7;
-                pc += 1;
-            } else if (first == 0x41 &&
-                       !whisky_seh_read((void *)(unsigned long)(pc + 1),
-                                        opcode + 1, 1) &&
-                       (opcode[1] & 0xf8) == 0x58) {
-                register_number = (opcode[1] & 7) + 8;
-                pc += 2;
-            } else {
-                register_number = 0xff;
-            }
-            if (register_number != 0xff) {
-                if (!whisky_seh_nonvolatile_register(register_number) ||
-                    whisky_seh_read_u64(
-                        (void *)(unsigned long)restored->rsp,
-                        &saved_registers[register_number]))
-                    return false;
-                register_value = whisky_seh_context_register(
-                    restored, register_number);
-                if (!register_value)
-                    return false;
-                restored_register[register_number] = true;
-                restored->rsp += sizeof(u64);
-                changed_stack = true;
-                continue;
-            }
-        }
-
-        if (first == 0xf3) {
-            if (whisky_seh_read((void *)(unsigned long)(pc + 1),
-                                opcode + 1, 1))
-                return false;
-            if (opcode[1] == 0xc3)
-                pc += 1;
-        }
-        if (opcode[0] == 0xc3 || (first == 0xf3 && opcode[1] == 0xc3)) {
-            if (!changed_stack ||
-                whisky_seh_read_u64((void *)(unsigned long)restored->rsp,
-                                    &restored->rip))
-                return false;
-            restored->rsp += sizeof(u64);
-            for (u8 number = 0; number < 16;
-                 ++number) {
-                u64 *register_value;
-
-                if (!restored_register[number])
-                    continue;
-                register_value = whisky_seh_context_register(restored, number);
-                if (!register_value)
-                    return false;
-                *register_value = saved_registers[number];
-            }
-            *context = *restored;
+        if (!(info.version_flags & (WHISKY_SEH_UNW_FLAG_CHAININFO << 3))) {
+            *primary_begin = entry.begin_address;
             return true;
         }
-        if (first == 0xc2) {
-            u16 pop_bytes;
-
-            if (!changed_stack ||
-                whisky_seh_read((void *)(unsigned long)(pc + 1),
-                                &pop_bytes, sizeof(pop_bytes)) ||
-                whisky_seh_read_u64((void *)(unsigned long)restored->rsp,
-                                    &restored->rip))
-                return false;
-            restored->rsp += sizeof(u64) + pop_bytes;
-            for (u8 number = 0; number < 16;
-                 ++number) {
-                u64 *register_value;
-
-                if (!restored_register[number])
-                    continue;
-                register_value = whisky_seh_context_register(restored, number);
-                if (!register_value)
-                    return false;
-                *register_value = saved_registers[number];
-            }
-            *context = *restored;
-            return true;
-        }
-        return false;
+        address += sizeof(info) + 2 * ALIGN(info.code_count, 2);
+        if (whisky_seh_read((const void *)(unsigned long)address, &entry, sizeof(entry)) ||
+            entry.begin_address >= entry.end_address)
+            return false;
     }
     return false;
 }
 
-static bool whisky_seh_try_epilogue(
-    u64 image_base, const struct whisky_seh_runtime_function *entry,
-    struct whisky_seh_context *context)
+/* A branch within a logical function remains part of its body. A jump to
+ * its primary entry is a new activation, including a recursive tail call. */
+static bool whisky_seh_is_relative_tail(u64 base, u64 destination,
+    const struct whisky_seh_runtime_function *entry, bool chained)
 {
-    struct whisky_seh_epilogue_workspace *workspace;
-    bool result;
+    struct whisky_seh_runtime_function *target;
+    struct whisky_seh_runtime_function target_entry;
+    u32 current_primary, target_primary;
+    u64 target_base = 0;
 
-    workspace = kzalloc(sizeof(*workspace), whisky_seh_allocation_flags());
-    if (!workspace)
+    if (destination >= base + entry->begin_address &&
+        destination < base + entry->end_address)
+        return destination == base + entry->begin_address && !chained;
+    target = whisky_seh_RtlLookupFunctionEntry(destination, &target_base, NULL);
+    if (!target || target_base != base)
+        return true;
+    if (whisky_seh_read(target, &target_entry, sizeof(target_entry)) ||
+        !whisky_seh_primary_function(base, *entry, &current_primary) ||
+        !whisky_seh_primary_function(base, target_entry, &target_primary))
         return false;
-    workspace->restored = *context;
-    result = whisky_seh_try_epilogue_inner(image_base, entry, context,
-                                            workspace);
-    kfree(workspace);
-    return result;
+    return target_primary != current_primary || destination == base + current_primary;
+}
+
+static bool whisky_seh_epilogue_pop(u64 *pc, u64 end, u8 *number)
+{
+    u8 rex = 0, opcode;
+    u64 cursor = *pc;
+
+    if (!whisky_seh_read_instruction(cursor, end, &opcode, 1))
+        return false;
+    if ((opcode & 0xf0) == 0x40) {
+        rex = opcode;
+        if (!whisky_seh_read_instruction(++cursor, end, &opcode, 1))
+            return false;
+    }
+    if ((opcode & 0xf8) != 0x58)
+        return false;
+    *number = (opcode & 7) | ((rex & 1) << 3);
+    *pc = cursor + 1;
+    return true;
+}
+
+static bool whisky_seh_epilogue_terminal(u64 pc, u64 end, u64 base,
+    const struct whisky_seh_runtime_function *entry, bool chained)
+{
+    u8 bytes[7];
+    size_t length;
+    s32 displacement;
+    u8 modrm;
+
+    if (!whisky_seh_read_instruction(pc, end, bytes, 1))
+        return false;
+    if (bytes[0] == 0xf2 && !whisky_seh_read_instruction(++pc, end, bytes, 1))
+        return false;
+    switch (bytes[0]) {
+    case 0xc3:
+        return true;
+    case 0xc2:
+        return whisky_seh_read_instruction(pc, end, bytes, 3);
+    case 0xf3:
+        return whisky_seh_read_instruction(pc, end, bytes, 2) && bytes[1] == 0xc3;
+    case 0xeb:
+    case 0xe9:
+        length = bytes[0] == 0xeb ? 2 : 5;
+        if (!whisky_seh_read_instruction(pc, end, bytes, length))
+            return false;
+        if (length == 2)
+            displacement = (s8)bytes[1];
+        else
+            memcpy(&displacement, bytes + 1, sizeof(displacement));
+        return whisky_seh_is_relative_tail(base, pc + length + displacement, entry, chained);
+    case 0xff:
+        return whisky_seh_read_instruction(pc, end, bytes, 6) && bytes[1] == 0x25;
+    default:
+        if ((bytes[0] & 0xf8) != 0x48 ||
+            !whisky_seh_read_instruction(pc, end, bytes, 3) || bytes[1] != 0xff)
+            return false;
+        modrm = bytes[2];
+        if ((modrm & 0x38) != 0x20)
+            return false;
+        length = 3;
+        if (modrm < 0xc0 && (modrm & 7) == 4) {
+            if (!whisky_seh_read_instruction(pc, end, bytes, ++length))
+                return false;
+            if (modrm < 0x40 && (bytes[3] & 7) == 5)
+                length += 4;
+        } else if (modrm < 0x40 && (modrm & 7) == 5) {
+            length += 4;
+        }
+        if ((modrm & 0xc0) == 0x40)
+            ++length;
+        else if ((modrm & 0xc0) == 0x80)
+            length += 4;
+        return length <= end - pc;
+    }
+}
+
+/* RtlpxVirtualUnwind version-1 scanner, 19041.2965 RVA 0x22862d. */
+static bool whisky_seh_find_epilogue(u64 base, u64 pc,
+    const struct whisky_seh_runtime_function *entry,
+    const struct whisky_seh_unwind_info *info, struct whisky_seh_epilogue *epilogue)
+{
+    u64 end = base + entry->end_address;
+    u8 frame_register = info->frame_register_offset & 0xf;
+    u8 bytes[7], number;
+
+    epilogue->stack_base = 4;
+    if (whisky_seh_read_instruction(pc, end, bytes, 3)) {
+        if (bytes[0] == 0x48 && bytes[1] == 0x83 && bytes[2] == 0xc4 &&
+            whisky_seh_read_instruction(pc, end, bytes, 4)) {
+            epilogue->displacement = (s8)bytes[3];
+            pc += 4;
+        } else if (bytes[0] == 0x48 && bytes[1] == 0x81 && bytes[2] == 0xc4 &&
+                   whisky_seh_read_instruction(pc, end, bytes, 7)) {
+            s32 displacement;
+
+            memcpy(&displacement, bytes + 3, sizeof(displacement));
+            epilogue->displacement = displacement;
+            pc += 7;
+        } else if ((bytes[0] & 0xfe) == 0x48 && bytes[1] == 0x8d && frame_register &&
+                   ((bytes[2] & 7) | ((bytes[0] & 1) << 3)) == frame_register &&
+                   (bytes[2] & 7) != 4) {
+            if ((bytes[2] & 0xf8) == 0x60 &&
+                whisky_seh_read_instruction(pc, end, bytes, 4)) {
+                epilogue->stack_base = frame_register;
+                epilogue->displacement = (s8)bytes[3];
+                pc += 4;
+            } else if ((bytes[2] & 0xf8) == 0xa0 &&
+                       whisky_seh_read_instruction(pc, end, bytes, 7)) {
+                s32 displacement;
+
+                memcpy(&displacement, bytes + 3, sizeof(displacement));
+                epilogue->stack_base = frame_register;
+                epilogue->displacement = displacement;
+                pc += 7;
+            }
+        }
+    }
+    epilogue->pops = pc;
+    while (whisky_seh_epilogue_pop(&pc, end, &number))
+        continue;
+    epilogue->terminator = pc;
+    return whisky_seh_epilogue_terminal(pc, end, base, entry,
+        info->version_flags & (WHISKY_SEH_UNW_FLAG_CHAININFO << 3));
+}
+
+static int whisky_seh_unwind_return(struct whisky_seh_context *context)
+{
+    if (whisky_seh_read_u64((void *)(unsigned long)context->rsp, &context->rip))
+        return -EFAULT;
+    context->rsp += sizeof(u64);
+    return 0;
+}
+
+static int whisky_seh_unwind_pop(struct whisky_seh_context *context, u8 reg,
+                                 void *context_pointers)
+{
+    u64 address = context->rsp;
+
+    if (whisky_seh_read_u64((void *)(unsigned long)address,
+                            whisky_seh_context_register(context, reg)))
+        return -EFAULT;
+    whisky_seh_context_pointer_set(context_pointers, false, reg, address);
+    context->rsp += sizeof(u64);
+    return 0;
+}
+
+static int whisky_seh_unwind_epilogue(const struct whisky_seh_epilogue *epilogue,
+    struct whisky_seh_context *context, void *context_pointers)
+{
+    u64 pc = epilogue->pops;
+    u8 reg;
+
+    context->rsp = *whisky_seh_context_register(context, epilogue->stack_base) +
+                   epilogue->displacement;
+    while (pc < epilogue->terminator) {
+        if (!whisky_seh_epilogue_pop(&pc, epilogue->terminator, &reg) ||
+            whisky_seh_unwind_pop(context, reg, context_pointers))
+            return -EFAULT;
+    }
+    /* The virtual unwind returns to the caller even at a tail jump or RET n. */
+    return whisky_seh_unwind_return(context);
 }
 
 static int whisky_seh_decode_unwind(const void *unwind_address,
@@ -801,334 +863,349 @@ static int whisky_seh_decode_unwind(const void *unwind_address,
                                     struct whisky_seh_decoded_operation *ops,
                                     u32 *operation_count)
 {
-    u8 bytes[4];
+    static const u8 operation_slots[] = {1, 2, 1, 1, 2, 3, 1, 3, 2, 3, 1};
+    unsigned int previous_offset = U8_MAX;
+    bool reading_epilogues;
     u32 decoded = 0;
-    u32 index;
 
-    if (whisky_seh_read(unwind_address, bytes, sizeof(bytes)))
+    if (whisky_seh_read(unwind_address, info, sizeof(*info)))
         return -EFAULT;
-    info->version_flags = bytes[0];
-    info->prolog_size = bytes[1];
-    info->code_count = bytes[2];
-    info->frame_register_offset = bytes[3];
-    if (((info->version_flags & 7) != 1 &&
-         (info->version_flags & 7) != 2) ||
-        ((info->version_flags >> 3) & ~0x07) || info->code_count > 255 ||
+    if (((info->version_flags & 7) != 1 && (info->version_flags & 7) != 2) ||
+        ((info->version_flags >> 3) & ~0x07) ||
         (((info->version_flags >> 3) & WHISKY_SEH_UNW_FLAG_CHAININFO) &&
          ((info->version_flags >> 3) &
           (WHISKY_SEH_UNW_FLAG_EHANDLER | WHISKY_SEH_UNW_FLAG_UHANDLER))) ||
-        (!(info->frame_register_offset & 0x0f) &&
-         (info->frame_register_offset >> 4)) ||
-         ((info->frame_register_offset & 0x0f) &&
-         !whisky_seh_nonvolatile_register(
-             info->frame_register_offset & 0x0f))) {
+        (!(info->frame_register_offset & 0x0f) && (info->frame_register_offset >> 4)) ||
+        ((info->frame_register_offset & 0x0f) &&
+         !whisky_seh_nonvolatile_register(info->frame_register_offset & 0x0f)))
         return -ENOEXEC;
-    }
-    for (index = 0; index < info->code_count; ++index) {
+    reading_epilogues = (info->version_flags & 7) == 2;
+    for (u32 index = 0; index < info->code_count;) {
+        struct whisky_seh_decoded_operation *op = &ops[decoded];
+        const u8 *slot = (const u8 *)unwind_address + sizeof(*info) + 2 * index;
         u16 code;
-        u8 operation;
-        u8 slots;
 
-        if (whisky_seh_read_u16((const u8 *)unwind_address + 4 + index * 2,
-                                &code))
+        if (whisky_seh_read_u16(slot, &code))
             return -EFAULT;
-        operation = code >> 8 & 0x0f;
-        slots = 1;
-        if (operation > WHISKY_SEH_UWOP_PUSH_MACHFRAME) {
+        op->code_offset = code & 0xff;
+        op->operation = (code >> 8) & 0x0f;
+        op->info = code >> 12;
+        op->extra = 0;
+        if (op->operation >= ARRAY_SIZE(operation_slots))
             return -EOPNOTSUPP;
+        op->slots = operation_slots[op->operation];
+        if (op->operation == WHISKY_SEH_UWOP_EPILOG) {
+            if (!reading_epilogues || (!index && (!op->code_offset || op->info > 1)))
+                return -ENOEXEC;
+        } else {
+            reading_epilogues = false;
+            if (op->operation == WHISKY_SEH_UWOP_ALLOC_LARGE) {
+                if (op->info > 1)
+                    return -ENOEXEC;
+                op->slots += op->info;
+            }
+            /* The target's trap stubs use volatile register saves and
+             * SET_FPREG records with nonzero OpInfo. The frame register
+             * and displacement belong to the header. */
+            if (op->code_offset > info->prolog_size || op->code_offset > previous_offset ||
+                (op->operation == WHISKY_SEH_UWOP_SET_FPREG &&
+                 !(info->frame_register_offset & 0xf)) ||
+                (op->operation == WHISKY_SEH_UWOP_PUSH_MACHFRAME && op->info > 1))
+                return -ENOEXEC;
+            previous_offset = op->code_offset;
         }
-        if (operation == WHISKY_SEH_UWOP_ALLOC_LARGE)
-            slots = (code >> 12) ? 3 : 2;
-        else if (operation == WHISKY_SEH_UWOP_SAVE_NONVOL ||
-                 operation == WHISKY_SEH_UWOP_SAVE_XMM128)
-            slots = 2;
-        else if (operation == WHISKY_SEH_UWOP_SAVE_NONVOL_FAR ||
-                 operation == WHISKY_SEH_UWOP_SAVE_XMM128_FAR)
-            slots = 3;
-        if (index + slots > info->code_count ||
-            (operation != WHISKY_SEH_UWOP_EPILOG &&
-             (code & 0xff) > info->prolog_size) ||
-            (operation > WHISKY_SEH_UWOP_PUSH_MACHFRAME &&
-             (operation != WHISKY_SEH_UWOP_EPILOG ||
-              (info->version_flags & 7) != 2)) ||
-            (operation == WHISKY_SEH_UWOP_ALLOC_LARGE &&
-             (code >> 12) > 1) ||
-            ((operation == WHISKY_SEH_UWOP_PUSH_NONVOL ||
-              operation == WHISKY_SEH_UWOP_SAVE_NONVOL ||
-              operation == WHISKY_SEH_UWOP_SAVE_NONVOL_FAR) &&
-             !whisky_seh_nonvolatile_register(code >> 12)) ||
-            (operation == WHISKY_SEH_UWOP_SET_FPREG &&
-             (code >> 12) != 0) ||
-            (operation == WHISKY_SEH_UWOP_PUSH_MACHFRAME &&
-             (code >> 12) > 1) ||
-            ((operation == WHISKY_SEH_UWOP_SAVE_XMM128 ||
-              operation == WHISKY_SEH_UWOP_SAVE_XMM128_FAR) &&
-             ((code >> 12) < 6 || (code >> 12) > 15))) {
+        if (index + op->slots > info->code_count)
             return -ENOEXEC;
-        }
-        ops[decoded].code_offset = code & 0xff;
-        ops[decoded].operation = operation;
-        ops[decoded].info = code >> 12;
-        ops[decoded].slots = slots;
-        ops[decoded].extra = 0;
-        if (slots == 2) {
+        if (op->slots == 2) {
             u16 extra;
-            if (whisky_seh_read_u16((const u8 *)unwind_address + 4 +
-                                    (index + 1) * 2, &extra))
+
+            if (whisky_seh_read_u16(slot + 2, &extra))
                 return -EFAULT;
-            ops[decoded].extra = extra;
-        } else if (slots == 3) {
-            u32 extra;
-            if (whisky_seh_read_u32((const u8 *)unwind_address + 4 +
-                                    (index + 1) * 2, &extra))
-                return -EFAULT;
-            ops[decoded].extra = extra;
+            op->extra = extra;
+        } else if (op->slots == 3 && whisky_seh_read_u32(slot + 2, &op->extra)) {
+            return -EFAULT;
         }
-        index += slots - 1;
+        index += op->slots;
         ++decoded;
     }
     *operation_count = decoded;
     return 0;
 }
 
+/* The leading v2 record describes the common epilogue length. Subsequent
+ * records specify a 12-bit offset back from EndAddress. A zero offset pads
+ * the descriptor array. RtlpxVirtualUnwind selects a half-open range. */
+static int whisky_seh_v2_epilogue_offset(const struct whisky_seh_runtime_function *entry,
+    u32 control_rva, const struct whisky_seh_decoded_operation *ops, u32 count,
+    u32 *epilogue_offset)
+{
+    u32 length, offset;
+    bool matched = false;
+
+    if (!count || ops[0].operation != WHISKY_SEH_UWOP_EPILOG)
+        return 0;
+    length = ops[0].code_offset;
+    offset = ops[0].info ? length : 0;
+    for (u32 index = 0; index < count && ops[index].operation == WHISKY_SEH_UWOP_EPILOG;
+         ++index) {
+        if (index) {
+            offset = ops[index].code_offset | ((u32)ops[index].info << 8);
+            if (!offset)
+                break;
+        }
+        if (!offset)
+            continue;
+        if (offset > entry->end_address - entry->begin_address || offset < length)
+            return -ENOEXEC;
+        if (control_rva - (entry->end_address - offset) < length) {
+            *epilogue_offset = control_rva - (entry->end_address - offset);
+            matched = true;
+        }
+    }
+    return matched;
+}
+
+static int whisky_seh_unwind_machine_frame(struct whisky_seh_context *context,
+                                           u8 error_code)
+{
+    u64 address = context->rsp + (error_code ? 8 : 0);
+
+    if (whisky_seh_read_u64((void *)(unsigned long)address, &context->rip) ||
+        whisky_seh_read_u64((void *)(unsigned long)(address + 0x18), &context->rsp))
+        return -EFAULT;
+    return 0;
+}
+
+/* RVA 0x330174 uses the remaining pop positions within the metadata
+ * scope. The stack deallocation precedes that scope. */
+static int whisky_seh_unwind_v2_epilogue(const struct whisky_seh_decoded_operation *ops,
+    u32 count, u32 offset, struct whisky_seh_context *context, void *pointers)
+{
+    u32 position = 0, index = 0;
+
+    while (index < count && ops[index].operation != WHISKY_SEH_UWOP_PUSH_NONVOL &&
+           ops[index].operation != WHISKY_SEH_UWOP_PUSH_MACHFRAME)
+        ++index;
+    while (index < count && ops[index].operation == WHISKY_SEH_UWOP_PUSH_NONVOL) {
+        u8 reg = ops[index++].info;
+        int result;
+
+        if (position >= offset) {
+            result = whisky_seh_unwind_pop(context, reg, pointers);
+            if (result)
+                return result;
+        }
+        position += reg < 8 ? 1 : 2;
+    }
+    if (index < count && ops[index].operation == WHISKY_SEH_UWOP_ALLOC_SMALL &&
+        ops[index].info == 0) {
+        if (position >= offset)
+            context->rsp += 8;
+        ++index;
+    }
+    if (index < count && ops[index].operation == WHISKY_SEH_UWOP_PUSH_MACHFRAME)
+        return whisky_seh_unwind_machine_frame(context, 0);
+    return whisky_seh_unwind_return(context);
+}
+
+struct whisky_seh_unwind_workspace {
+    struct whisky_seh_context context;
+    struct whisky_seh_nonvolatile_context_pointers pointers;
+    struct whisky_seh_decoded_operation operations[U8_MAX];
+};
+
 static int whisky_seh_virtual_unwind(u32 handler_type, u64 image_base,
                                      u64 control_pc,
-                                     struct whisky_seh_runtime_function *entry,
+                                     struct whisky_seh_runtime_function *entry_address,
                                      struct whisky_seh_context *context,
                                      void **handler_out, void **handler_data,
                                      u64 *frame,
                                      void *context_pointers,
                                      u32 depth)
 {
+    struct whisky_seh_unwind_workspace *workspace;
     struct whisky_seh_unwind_info info;
-    struct whisky_seh_runtime_function chained_entry;
+    struct whisky_seh_runtime_function entry;
+    struct whisky_seh_context *restored;
     struct whisky_seh_decoded_operation *ops;
-    u8 *unwind_address;
-    u32 operation_count;
-    u32 offset;
-    u32 index;
-    u64 original_rsp;
-    void *handler = NULL;
-    bool machine_frame;
+    struct whisky_seh_nonvolatile_context_pointers *pointers = NULL;
+    u64 establisher_frame, unwind_rva;
+    u32 operation_count, offset, epilogue_offset, control_rva;
+    bool machine_frame = false;
+    const u8 *unwind_address;
+    void *handler = NULL, *data = NULL;
     int result;
 
     if (!context)
         return -EINVAL;
-    if (!entry) {
+    if (!entry_address) {
         u64 return_slot = context->rsp;
 
-        if (whisky_seh_read_u64((void *)(unsigned long)return_slot,
-                                &context->rip))
-            return -EFAULT;
-        if (context_pointers) {
-            memset(context_pointers, 0,
-                   sizeof(struct whisky_seh_nonvolatile_context_pointers));
-            whisky_seh_context_pointer_set(context_pointers, false, 4,
-                                            return_slot);
-        }
+        result = whisky_seh_unwind_return(context);
+        if (result)
+            return result;
         if (frame)
-            *frame = context->rsp;
-        context->rsp += sizeof(u64);
+            *frame = return_slot;
         if (handler_out)
             *handler_out = NULL;
-        if (handler_data)
-            *handler_data = NULL;
         return 0;
     }
-    ops = kcalloc(256, sizeof(*ops), whisky_seh_allocation_flags());
-    if (!ops)
+    if (control_pc < image_base || control_pc - image_base > U32_MAX ||
+        whisky_seh_read(entry_address, &entry, sizeof(entry)))
+        return -EINVAL;
+    control_rva = control_pc - image_base;
+    if (control_rva < entry.begin_address || control_rva >= entry.end_address)
+        return -EINVAL;
+
+    workspace = kmalloc(sizeof(*workspace), whisky_seh_allocation_flags());
+    if (!workspace)
         return -ENOMEM;
-
-decode_entry:
-    if (depth >= 32) {
-        result = -EOPNOTSUPP;
-        goto out;
+    restored = &workspace->context;
+    *restored = *context;
+    ops = workspace->operations;
+    establisher_frame = context->rsp;
+    if (context_pointers) {
+        pointers = &workspace->pointers;
+        *pointers = *(struct whisky_seh_nonvolatile_context_pointers *)context_pointers;
     }
-    if (entry->unwind_info_address > 0xffffffffU - 4)
-        goto unwind_invalid;
-    machine_frame = false;
-    unwind_address = (u8 *)(unsigned long)(image_base +
-                                           entry->unwind_info_address);
-    result = whisky_seh_decode_unwind(unwind_address, &info, ops,
-                                      &operation_count);
-    if (result)
-        goto out;
-    original_rsp = context->rsp;
-    if (context_pointers)
-        memset(context_pointers, 0,
-               sizeof(struct whisky_seh_nonvolatile_context_pointers));
-    offset = control_pc > image_base + entry->begin_address
-                 ? (u32)(control_pc - (image_base + entry->begin_address))
-                 : 0;
-    if (frame) {
-        u8 frame_register = info.frame_register_offset & 0x0f;
-        bool frame_register_active = false;
+    for (u32 link = 0; ; ++link) {
+        const u8 *trailer;
 
-        if (frame_register) {
-            for (index = 0; index < operation_count; ++index) {
-                if (ops[index].operation == WHISKY_SEH_UWOP_SET_FPREG &&
-                    ops[index].code_offset <= offset) {
-                    frame_register_active = true;
-                    break;
-                }
-            }
+        if (link + depth > 32) {
+            result = -EOPNOTSUPP;
+            goto out;
         }
-        if (frame_register_active) {
-            u64 *frame_register_value = whisky_seh_context_register(
-                context, frame_register);
-
-            if (!frame_register_value)
-                goto unwind_invalid;
-            *frame = *frame_register_value -
-                     (u64)(info.frame_register_offset >> 4) * 16;
-        } else {
-            *frame = original_rsp;
-        }
-    }
-    if (whisky_seh_try_epilogue(image_base, entry, context)) {
-        if (handler_out)
-            *handler_out = NULL;
-        if (handler_data)
-            *handler_data = NULL;
-        goto out;
-    }
-    if (context_pointers)
-        memset(context_pointers, 0,
-               sizeof(struct whisky_seh_nonvolatile_context_pointers));
-    for (index = 0; index < operation_count; ++index) {
-        struct whisky_seh_decoded_operation *op = &ops[index];
-        u64 value;
-        u64 *reg;
-
-        if (op->code_offset > offset)
-            goto next;
-        switch (op->operation) {
-        case WHISKY_SEH_UWOP_PUSH_NONVOL:
-            {
-            u64 save_address = context->rsp;
-
-            if (whisky_seh_read_u64((void *)(unsigned long)save_address,
-                                    &value))
-                goto unwind_fault;
-            reg = whisky_seh_context_register(context, op->info);
-            if (!reg)
-                goto unwind_invalid;
-            whisky_seh_context_pointer_set(context_pointers, false,
-                                            op->info, save_address);
-            *reg = value;
-            context->rsp += 8;
-            }
-            break;
-        case WHISKY_SEH_UWOP_ALLOC_SMALL:
-            context->rsp += (u64)op->info * 8 + 8;
-            break;
-        case WHISKY_SEH_UWOP_ALLOC_LARGE:
-            context->rsp += op->info ? (u64)op->extra :
-                                       (u64)op->extra * 8;
-            break;
-        case WHISKY_SEH_UWOP_SET_FPREG:
-            reg = whisky_seh_context_register(context,
-                                              info.frame_register_offset & 0x0f);
-            if (!reg)
-                goto unwind_invalid;
-            context->rsp = *reg - ((u64)(info.frame_register_offset >> 4) * 16);
-            break;
-        case WHISKY_SEH_UWOP_SAVE_NONVOL:
-        case WHISKY_SEH_UWOP_SAVE_NONVOL_FAR:
-            reg = whisky_seh_context_register(context, op->info);
-            {
-                u64 slot = original_rsp +
-                    (op->operation == WHISKY_SEH_UWOP_SAVE_NONVOL
-                         ? (u64)op->extra * 8 : op->extra);
-
-                if (!reg || whisky_seh_read_u64(
-                                (void *)(unsigned long)slot, &value))
-                    goto unwind_fault;
-                whisky_seh_context_pointer_set(context_pointers, false,
-                                                op->info, slot);
-            }
-            if (!reg)
-                goto unwind_fault;
-            *reg = value;
-            break;
-        case WHISKY_SEH_UWOP_SAVE_XMM128:
-        case WHISKY_SEH_UWOP_SAVE_XMM128_FAR: {
-            u8 xmm_value[16];
-            u64 displacement =
-                op->operation == WHISKY_SEH_UWOP_SAVE_XMM128
-                    ? (u64)op->extra * 16 : op->extra;
-            if (whisky_seh_read((void *)(unsigned long)(original_rsp +
-                                    displacement), xmm_value,
-                                    sizeof(xmm_value)))
-                goto unwind_fault;
-            whisky_seh_context_pointer_set(context_pointers, true, op->info,
-                                            original_rsp + displacement);
-            memcpy(context->floating_save + 0xa0 + op->info * 16,
-                   xmm_value, sizeof(xmm_value));
-            break;
-        }
-        case WHISKY_SEH_UWOP_PUSH_MACHFRAME:
-            if (whisky_seh_read_u64((void *)(unsigned long)(context->rsp +
-                            (op->info ? 0x08 : 0x00)), &context->rip) ||
-                whisky_seh_read_u64((void *)(unsigned long)(context->rsp +
-                            (op->info ? 0x20 : 0x18)), &context->rsp))
-                goto unwind_fault;
-            machine_frame = true;
-            break;
-        default:
-            break;
-        }
-next:
-        continue;
-    }
-    if ((info.version_flags >> 3) & WHISKY_SEH_UNW_FLAG_CHAININFO) {
-        u32 aligned_slots = (info.code_count + 1) & ~1U;
-        const void *chain_address = unwind_address + 4 + aligned_slots * 2;
-
-        if (whisky_seh_read(chain_address, &chained_entry,
-                            sizeof(chained_entry)) ||
-            chained_entry.begin_address >= chained_entry.end_address ||
-            chained_entry.unwind_info_address > 0xffffffffU - 4) {
+        if (entry.begin_address >= entry.end_address || (entry.unwind_info_address & 3) ||
+            entry.unwind_info_address > U32_MAX - sizeof(info) ||
+            check_add_overflow(image_base, (u64)entry.unwind_info_address, &unwind_rva)) {
             result = -ENOEXEC;
             goto out;
         }
-        control_pc = image_base + chained_entry.end_address - 1;
-        entry = &chained_entry;
-        ++depth;
-        goto decode_entry;
-    }
-    if (!machine_frame) {
-        u64 return_slot = context->rsp;
+        unwind_address = (const u8 *)(unsigned long)unwind_rva;
+        result = whisky_seh_decode_unwind(unwind_address, &info, ops, &operation_count);
+        if (result)
+            goto out;
+        offset = control_rva - entry.begin_address;
+        if (!link) {
+            u8 frame_register = info.frame_register_offset & 0xf;
+            bool frame_active = offset >= info.prolog_size ||
+                (info.version_flags & (WHISKY_SEH_UNW_FLAG_CHAININFO << 3));
+            struct whisky_seh_epilogue epilogue = {};
 
-        if (whisky_seh_read_u64((void *)(unsigned long)return_slot,
-                                &context->rip))
-            goto unwind_fault;
-        whisky_seh_context_pointer_set(context_pointers, false, 4,
-                                        return_slot);
-        context->rsp += sizeof(u64);
+            if (frame_register && !frame_active)
+                for (u32 index = 0; index < operation_count; ++index)
+                    if (ops[index].operation == WHISKY_SEH_UWOP_SET_FPREG) {
+                        frame_active = ops[index].code_offset <= offset;
+                        break;
+                    }
+            if (frame_register && frame_active)
+                establisher_frame = *whisky_seh_context_register(restored, frame_register) -
+                                    (info.frame_register_offset & 0xf0);
+            if ((info.version_flags & 7) == 1) {
+                if (whisky_seh_find_epilogue(image_base, control_pc, &entry, &info, &epilogue)) {
+                    result = whisky_seh_unwind_epilogue(&epilogue, restored, pointers);
+                    goto out;
+                }
+            } else {
+                result = whisky_seh_v2_epilogue_offset(&entry, control_rva, ops,
+                                                        operation_count, &epilogue_offset);
+                if (result < 0)
+                    goto out;
+                if (result > 0) {
+                    result = whisky_seh_unwind_v2_epilogue(ops, operation_count,
+                                                          epilogue_offset, restored, pointers);
+                    goto out;
+                }
+            }
+        }
+        for (u32 index = 0; index < operation_count; ++index) {
+            const struct whisky_seh_decoded_operation *op = &ops[index];
+            u64 slot = establisher_frame;
+            u64 *reg;
+
+            if (op->operation == WHISKY_SEH_UWOP_EPILOG ||
+                op->operation == WHISKY_SEH_UWOP_SPARE_CODE || op->code_offset > offset)
+                continue;
+            switch (op->operation) {
+            case WHISKY_SEH_UWOP_PUSH_NONVOL:
+                result = whisky_seh_unwind_pop(restored, op->info, pointers);
+                if (result)
+                    goto out;
+                break;
+            case WHISKY_SEH_UWOP_ALLOC_SMALL:
+                restored->rsp += (u64)op->info * 8 + 8;
+                break;
+            case WHISKY_SEH_UWOP_ALLOC_LARGE:
+                restored->rsp += op->info ? (u64)op->extra : (u64)op->extra * 8;
+                break;
+            case WHISKY_SEH_UWOP_SET_FPREG:
+                reg = whisky_seh_context_register(restored, info.frame_register_offset & 0xf);
+                restored->rsp = *reg - (info.frame_register_offset & 0xf0);
+                break;
+            case WHISKY_SEH_UWOP_SAVE_NONVOL:
+            case WHISKY_SEH_UWOP_SAVE_NONVOL_FAR:
+                reg = whisky_seh_context_register(restored, op->info);
+                slot += op->operation == WHISKY_SEH_UWOP_SAVE_NONVOL ?
+                        (u64)op->extra * 8 : op->extra;
+                if (whisky_seh_read_u64((void *)(unsigned long)slot, reg))
+                    goto fault;
+                if (op->operation == WHISKY_SEH_UWOP_SAVE_NONVOL)
+                    whisky_seh_context_pointer_set(pointers, false, op->info, slot);
+                break;
+            case WHISKY_SEH_UWOP_SAVE_XMM128:
+            case WHISKY_SEH_UWOP_SAVE_XMM128_FAR:
+                slot += op->operation == WHISKY_SEH_UWOP_SAVE_XMM128 ?
+                        (u64)op->extra * 16 : op->extra;
+                if (whisky_seh_read((void *)(unsigned long)slot,
+                                    restored->floating_save + 0xa0 + op->info * 16, 16))
+                    goto fault;
+                whisky_seh_context_pointer_set(pointers, true, op->info, slot);
+                break;
+            case WHISKY_SEH_UWOP_PUSH_MACHFRAME:
+                result = whisky_seh_unwind_machine_frame(restored, op->info);
+                if (result)
+                    goto out;
+                machine_frame = true;
+                break;
+            default:
+                result = -EOPNOTSUPP;
+                goto out;
+            }
+        }
+        trailer = unwind_address + sizeof(info) + 2 * ALIGN(info.code_count, 2);
+        if (info.version_flags & (WHISKY_SEH_UNW_FLAG_CHAININFO << 3)) {
+            if (whisky_seh_read(trailer, &entry, sizeof(entry)))
+                goto fault;
+            continue;
+        }
+        if (!machine_frame && whisky_seh_unwind_return(restored))
+            goto fault;
+        if (offset >= info.prolog_size && ((info.version_flags >> 3) & handler_type)) {
+            u32 handler_rva;
+
+            if (whisky_seh_read_u32(trailer, &handler_rva))
+                goto fault;
+            handler = (void *)(unsigned long)(image_base + handler_rva);
+            data = (void *)(trailer + sizeof(handler_rva));
+        }
+        break;
     }
-    if (((info.version_flags >> 3) &
-         (WHISKY_SEH_UNW_FLAG_EHANDLER | WHISKY_SEH_UNW_FLAG_UHANDLER)) &
-        handler_type) {
-        u32 aligned_slots = (info.code_count + 1) & ~1U;
-        u32 handler_rva;
-        if (whisky_seh_read_u32(unwind_address + 4 + aligned_slots * 2,
-                                &handler_rva))
-            goto unwind_fault;
-        handler = (void *)(unsigned long)(image_base + handler_rva);
-        if (handler_data)
-            *handler_data = unwind_address + 4 + aligned_slots * 2 + 4;
-    }
-    if (handler_out)
-        *handler_out = handler;
 out:
-    kfree(ops);
+    if (!result) {
+        *context = *restored;
+        if (pointers)
+            *(struct whisky_seh_nonvolatile_context_pointers *)context_pointers = *pointers;
+        if (frame)
+            *frame = establisher_frame;
+        if (handler_out)
+            *handler_out = handler;
+        if (handler_data && handler)
+            *handler_data = data;
+    }
+    kfree(workspace);
     return result;
-unwind_fault:
+fault:
     result = -EFAULT;
-    goto out;
-unwind_invalid:
-    result = -EINVAL;
     goto out;
 }
 
@@ -1268,23 +1345,21 @@ void *whisky_seh_RtlVirtualUnwindImpl(
     struct whisky_seh_context *context, void **handler_data,
     u64 *establisher_frame, void *context_pointers, u32 *exception_status)
 {
-    (void)context_pointers;
+    void *handler = NULL;
+    int result;
+
     if (exception_status)
         *exception_status = 0;
-    if (handler_data)
-        *handler_data = NULL;
-    void *handler = NULL;
-
-    int result = whisky_seh_virtual_unwind(
+    result = whisky_seh_virtual_unwind(
         handler_type, image_base, control_pc, function_entry, context,
         &handler, handler_data, establisher_frame, context_pointers, 0);
     if (result == -EOPNOTSUPP && exception_status)
         *exception_status = 0xc00000ff;
     else if (result == -EFAULT && exception_status)
         *exception_status = 0xc0000005;
-    if (result)
-        return NULL;
-    return handler;
+    if (result && handler_data)
+        *handler_data = NULL;
+    return result ? NULL : handler;
 }
 
 bool whisky_seh_step_image_frame(struct whisky_seh_context *context, u64 image_base)
