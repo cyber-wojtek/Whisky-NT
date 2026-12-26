@@ -28,6 +28,8 @@ __declspec(dllimport) NTSTATUS ZwPowerInformation(
 __declspec(dllimport) NTSTATUS IoOpenDeviceRegistryKey(void *, uint32_t, uint32_t, uintptr_t *);
 __declspec(dllimport) NTSTATUS IoGetDevicePropertyData(
     void *, const void *, uint32_t, uint32_t, uint32_t, void *, uint32_t *, uint32_t *);
+__declspec(dllimport) NTSTATUS IoGetDeviceProperty(
+    void *, uint32_t, uint32_t, void *, uint32_t *);
 __declspec(dllimport) NTSTATUS ZwQueryValueKey(uintptr_t, const void *, uint32_t, void *, uint32_t, uint32_t *);
 __declspec(dllimport) NTSTATUS ZwSetValueKey(uintptr_t, const void *, uint32_t, uint32_t, const void *, uint32_t);
 __declspec(dllimport) NTSTATUS ZwClose(uintptr_t);
@@ -53,10 +55,18 @@ static uint32_t raw_resources[5] = {1, 0, 0x77, 0x10001, 0};
 static uint32_t translated_resources[5] = {1, 0, 0x88, 0x10001, 0};
 static volatile uint32_t query_mode;
 static volatile uint32_t identity_count;
+static volatile uint32_t bus_information_count;
 static volatile uint32_t removal_count;
 static volatile uint32_t usage_count;
 static volatile uint32_t usage_in_path;
 static _Alignas(8) uint8_t delay_event[0x18];
+static const struct {
+    uint32_t guid[4];
+    uint32_t interface_type;
+    uint32_t bus_number;
+} bus_information = {
+    { 0xc8ebdfb0, 0x11d0b510, 0xa000e580, 0xe34225c9 }, 5, 0x34,
+};
 
 static void copy_bytes(void *dst, const void *src, size_t length)
 {
@@ -297,8 +307,19 @@ static NTSTATUS dispatch(void *device, void *irp)
             status = mode == 1 ? (NTSTATUS)0xc0000001 : 0;
         }
         ++query_count;
-    } else if (stack[0] == 0x1b && device == child_pdo && minor == 9 &&
-               WHISKY_PNP_ID_MODE == 1) {
+    } else if (stack[0] == 0x1b && device == child_pdo && minor == 0x15) {
+        size_t length = WHISKY_PNP_ID_MODE == 1 ?
+            sizeof(bus_information) - sizeof(uint32_t) : sizeof(bus_information);
+
+        ++bus_information_count;
+        information = ExAllocatePoolWithTag(1, length, 0x496e7050);
+        if (information) {
+            copy_bytes(information, &bus_information, length);
+            status = 0;
+        } else {
+            status = (NTSTATUS)0xc000009a;
+        }
+    } else if (stack[0] == 0x1b && device == child_pdo && minor == 9) {
         uint8_t *capabilities = *(void **)(stack + 8);
         if (*(uint16_t *)capabilities != 64 ||
             *(uint16_t *)(capabilities + 2) != 1 ||
@@ -306,7 +327,8 @@ static NTSTATUS dispatch(void *device, void *irp)
             *(uint32_t *)(capabilities + 12) != UINT32_MAX)
             status = (NTSTATUS)0xc002030c;
         else {
-            *(uint32_t *)(capabilities + 4) = 0x40;
+            *(uint32_t *)(capabilities + 4) = WHISKY_PNP_ID_MODE == 1 ? 0x40 : 0;
+            *(uint32_t *)(capabilities + 8) = 0x00190001;
             status = 0;
         }
     } else if (stack[0] == 0x1b && device == child_pdo && minor == 0x13) {
@@ -426,6 +448,33 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     uint8_t *parent_node = node_pointer(parent_pdo);
     if (identity_count != 4 || !node)
         return (NTSTATUS)0xc0020301;
+    uint32_t value = 0, returned = 0, bus_guid[4];
+    if (bus_information_count != 1 ||
+        IoGetDeviceProperty(child_pdo, 16, sizeof(value), &value, &returned) ||
+        returned != sizeof(value) || value != 0x00190001)
+        return (NTSTATUS)0xc0020321;
+    if (WHISKY_PNP_ID_MODE == 1) {
+        if (IoGetDeviceProperty(child_pdo, 12, sizeof(bus_guid), bus_guid, &returned) !=
+                (NTSTATUS)0xc0000034 ||
+            *(uint32_t *)((uint8_t *)node + 0x1c8) != UINT32_MAX ||
+            *(uint32_t *)((uint8_t *)node + 0x1cc) != 0xfffffff0 ||
+            *(uint16_t *)((uint8_t *)node + 0x1d0) != UINT16_MAX)
+            return (NTSTATUS)0xc0020322;
+    } else {
+        if (IoGetDeviceProperty(child_pdo, 12, sizeof(bus_guid), bus_guid, &returned) ||
+            returned != sizeof(bus_guid) ||
+            IoGetDeviceProperty(child_pdo, 13, sizeof(value), &value, &returned) ||
+            returned != sizeof(value) || value != bus_information.interface_type ||
+            IoGetDeviceProperty(child_pdo, 14, sizeof(value), &value, &returned) ||
+            returned != sizeof(value) || value != bus_information.bus_number ||
+            *(uint32_t *)((uint8_t *)node + 0x1c8) != bus_information.interface_type ||
+            *(uint32_t *)((uint8_t *)node + 0x1cc) != bus_information.bus_number ||
+            *(uint16_t *)((uint8_t *)node + 0x1d0) == UINT16_MAX)
+            return (NTSTATUS)0xc0020323;
+        for (unsigned int index = 0; index < 4; ++index)
+            if (bus_guid[index] != bus_information.guid[index])
+                return (NTSTATUS)0xc0020324;
+    }
     IoInvalidateDeviceState(parent_pdo);
     if (!wait_state(1) || state_query_count != 1 || usage_count != 1 || !usage_in_path ||
         (*(uint32_t *)((uint8_t *)parent_node + 0x190) & 0x4a) != 0x4a ||
@@ -503,7 +552,6 @@ NTSTATUS DriverEntry(void *driver, void *registry)
             *(uint32_t *)(parent_node + 0x98) + 1 ||
         *(uint32_t *)((uint8_t *)node + 0x12c) != 0x302 ||
         *(uint32_t *)((uint8_t *)node + 0x1c0) != UINT32_MAX ||
-        *(uint16_t *)((uint8_t *)node + 0x1d0) != UINT16_MAX ||
         *(void **)((uint8_t *)node + 0x1e8) != (uint8_t *)node + 0x1e8 ||
         !verify_directed_drips(node) || !verify_instance(node))
         return (NTSTATUS)0xc0020308;

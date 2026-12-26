@@ -368,6 +368,19 @@ SYM_FUNC_START(whisky_call_nt_run_once)
 SYM_FUNC_END(whisky_call_nt_run_once)
 STACK_FRAME_NON_STANDARD whisky_call_nt_run_once
 
+/* Bus-provider GetDmaAdapter returns a full Windows pointer in RAX. */
+SYM_FUNC_START(whisky_call_nt_get_dma_adapter)
+	movq %rdi, %r11
+	movq %rcx, %r8
+	movq %rsi, %rcx
+	WHISKY_NT_CALL_FRAME 0x20
+	leaq 1f(%rip), %rax
+	WHISKY_NT_TRANSFER
+1:
+	WHISKY_NT_RETURN_FRAME
+SYM_FUNC_END(whisky_call_nt_get_dma_adapter)
+STACK_FRAME_NON_STANDARD whisky_call_nt_get_dma_adapter
+
 /* Invoke the three-argument ExCallback function using the Windows ABI. */
 SYM_FUNC_START(whisky_call_nt_callback)
 	movq %rdi, %r11

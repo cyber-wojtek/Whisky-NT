@@ -209,7 +209,7 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
-The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A fresh active-order replay using the Windows 10 19045.2965 images rejects Wdf01000 with 10 unresolved `ntoskrnl.exe` imports in both native GS and translated FS modes after CNG `DriverEntry` succeeds. Earlier builds recorded Wdf01000 gates of 16 and 23 imports. Genuine partmgr admission and `DriverEntry` pass in native and translated modes with the exact kernel, HAL, WMILIB and partmgr images. The standalone replay stages the configured boot-volume context and preserves strict import admission. With pool diagnostics enabled, the serial trace confirms partmgr's registered reinitialization callback ran once with extension count 1. The attached disk-stack lifecycle remains open.
+The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A fresh active-order replay using the Windows 10 19045.2965 images rejects Wdf01000 with nine unresolved `ntoskrnl.exe` imports in both native GS and translated FS modes after CNG `DriverEntry` succeeds. Earlier builds recorded Wdf01000 gates of 16 and 23 imports. The preceding release passed genuine partmgr admission and `DriverEntry` in native and translated modes with the exact kernel, HAL, WMILIB and partmgr images. The standalone replay stages the configured boot-volume context and preserves strict import admission. With pool diagnostics enabled, the serial trace confirms partmgr's registered reinitialization callback ran once with extension count 1. The attached disk-stack lifecycle remains open.
 
 `IoOpenDriverRegistryKey` validates the service `Type` and opens
 `Parameters` with the target access mask. Persistent state resolves
@@ -221,14 +221,20 @@ handle closure, local and redirected state, and the state key owner, group
 and inherited ACE flags. Per-open key-body tags and creation of missing
 intermediate redirected ancestors remain open.
 
-The active Wdf01000 gate is `IoGetDmaAdapter`, `IoGetInitiatorProcess`,
+The active Wdf01000 gate is `IoGetInitiatorProcess`,
 `IoRegisterLastChanceShutdownNotification`, `IoRegisterShutdownNotification`,
 `IoRequestDeviceEject`, `IoUnregisterShutdownNotification`,
 `ObOpenObjectByPointer`, `PoFxCompleteDirectedPowerDown`, `ZwCreateFile` and
-`ZwSetSecurityObject`, all from `ntoskrnl.exe`. The target DMA path queries
-`GUID_BUS_INTERFACE_STANDARD` through the attached PnP stack and calls the
-provider's `GetDmaAdapter`. DMA adapter operations and Linux backing remain
-open.
+`ZwSetSecurityObject`, all from `ntoskrnl.exe`.
+
+`IoGetDmaAdapter` sends the version-1 `GUID_BUS_INTERFACE_STANDARD` request
+through the referenced PnP stack, calls the provider's `GetDmaAdapter`, and
+releases the returned interface reference. Both modes exercised a missing
+provider, description normalization, pending completion, provider detachment
+and an injected interface-IRP allocation failure. Shared PnP enumeration now
+captures the bus GUID, legacy interface type, bus number and device address.
+Physical DMA adapter operations, map-register ownership and Linux DMA/IOMMU
+backing for claimed PCI functions remain open.
 
 The 19041.2965 `IoCreateArcName` export takes a device object and returns the status from its device-control and ARC-link work. Target disassembly confirms storage-number, geometry and extended-layout requests, a 4 KiB initial layout buffer, pending completion, and a retry on `STATUS_BUFFER_TOO_SMALL`. The Whisky registration is keyed by device object, shared by concurrent callers and removed during device teardown. The controlled native and translated fixture covers successful and pending replies, short geometry, failed storage-number requests, layout-buffer retry, repeat calls and device deletion. Actual Linux disk backing and its geometry and partition layout remain unconnected, so the fixture does not establish a real storage handoff.
 
@@ -243,10 +249,11 @@ images and the active SYSTEM snapshot.
 
 | Artifact | SHA-256 |
 |---|---|
-| `whisky_ntmm_core.c` | `10116b9dbddc2d7b22864b0e1053e883dcf346a649227bc28efd550f6bbe22e1` |
-| LTS `whisky_ntmm.ko` | `817f7281f68d53a774c6ba1c51dbeb16dc86ff033730ac69f723b7d47a020657` |
+| `whisky_ntmm_core.c` | `cd7312b36bbaaf8df4114d905b757ba77e201d2e201514f738e46903ff305837` |
+| LTS `whisky_ntmm.ko` | `bfdf3f31fc1845a9d414603c5386b8a1e2da411463f8d026672fbdab83fb9c56` |
 | `driver_graph_test` | `e55a23cef7c99a83a674cb40abc998f3cea1db803992344e1e94287605d84d02` |
 | `driver_registry_key_semantic_test.sys` | `4e8a13fa02cf851d923b8f5e90280ffa38814b2c7ae1b25423ea129b8642b83f` |
+| `dma_interface_semantic_test.sys` | `8c0da7a422bb029275e7be625f26f5bfbc5f2767dde2892dc76cb4ce75e3d50c` |
 | `ntoskrnl.exe` | `eace65a06bab6b67461ed29783cde9367c3ddd2a31b2594c59d22d77460d4f4b` |
 | `Wdf01000.sys` | `6ec1b4b6da86876590b869ffca093a8630b185a1ab502c3e6495055fcd89fb10` |
 
@@ -342,7 +349,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with 10 unresolved imports. Genuine partmgr strict admission and standalone `DriverEntry` pass in both modes. The integrated nested-migration fixture passes in both modes. The affinity fixture passes with host-mask restoration and unload verified. Full SEH returns the existing TCG `0xe8044009` result.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with nine unresolved imports. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. The integrated nested-migration fixture passes in both modes. The affinity fixture passes with host-mask restoration and unload verified. Full SEH returns the existing TCG `0xe8044009` result.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -610,6 +617,7 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 | `provider_graph_test` | Image dependencies and import-provider relationships |
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `driver_registry_key_semantic_test.sys` | Driver Parameters access and handle lifetime, state redirection and security on new Registry keys |
+| `dma_interface_semantic_test.sys` | Bus-interface query, provider reference lifetime and DMA adapter negotiation |
 | `dispatcher_graph_test` | NT dispatcher integration |
 | `nt_dispatch_test` | NT dispatch and executive integration, including Registry, ETW, PnP, SEH, IRP, pool, section, Object Manager, syscall-dispatch, processor migration, nested callback migration, and CPU hotplug regressions |
 | `hal_query_semantic_test.sys` | HAL information classes, power-memory storage, SleepStudy helper, and TTM terminal and queue contracts |

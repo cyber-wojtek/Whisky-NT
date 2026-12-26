@@ -7255,6 +7255,9 @@ static_assert(offsetof(struct whisky_nt_device_node_layout, physical_device_obje
 static_assert(offsetof(struct whisky_nt_device_node_layout, fx_remove_event) == 0x60);
 static_assert(offsetof(struct whisky_nt_device_node_layout, state) == 0x12c);
 static_assert(offsetof(struct whisky_nt_device_node_layout, resource_requirements) == 0x1b8);
+static_assert(offsetof(struct whisky_nt_device_node_layout, child_interface_type) == 0x1c8);
+static_assert(offsetof(struct whisky_nt_device_node_layout, child_bus_number) == 0x1cc);
+static_assert(offsetof(struct whisky_nt_device_node_layout, child_bus_type_index) == 0x1d0);
 static_assert(offsetof(struct whisky_nt_device_node_layout, flags) == 0x18c);
 static_assert(offsetof(struct whisky_nt_device_node_layout, numa_node_index) == 0x294);
 static_assert(offsetof(struct whisky_nt_device_node_layout, target_device_notify) == 0x1d8);
@@ -7277,6 +7280,9 @@ static_assert(sizeof(struct whisky_nt_pci_root_capability) == 0x24);
 
 #include "whisky_nt_power_layouts.h"
 #include "whisky_nt_pnp_layouts.h"
+
+static guid_t *whisky_nt_pnp_bus_types;
+static unsigned int whisky_nt_pnp_bus_type_count;
 
 struct whisky_nt_pnp_device_node {
     struct whisky_nt_device_node_layout native;
@@ -11077,6 +11083,7 @@ static void whisky_nt_pnp_native_initialize(
     native->child_interface_type = U32_MAX;
     native->child_bus_number = U32_MAX;
     native->child_bus_type_index = U16_MAX;
+    node->capabilities.address = U32_MAX;
     native->numa_node_index = U32_MAX;
     native->state = 0x301; /* DeviceNodeUninitialized */
     for (unsigned int index = 0; index < ARRAY_SIZE(lists); ++index) {
@@ -17357,6 +17364,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceProperty(
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoOpenDeviceRegistryKey(
     void *device, u32 key_type, u32 desired_access, unsigned long *key_handle);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetAttachedDeviceReference(void *device);
+static void *WHISKY_NT_MS_ABI whisky_nt_IoGetDmaAdapter(
+    void *pdo, const void *description, u32 *map_registers);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetLowerDeviceObject(void *device);
 static void *WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceAttachmentBaseRef(void *device);
 static long WHISKY_NT_MS_ABI whisky_nt_ObfDereferenceObject(void *body);
@@ -19835,6 +19844,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoGetDeviceProperty", whisky_nt_IoGetDeviceProperty },
     { "IoOpenDeviceRegistryKey", whisky_nt_IoOpenDeviceRegistryKey },
     { "IoGetAttachedDeviceReference", whisky_nt_IoGetAttachedDeviceReference },
+    { "IoGetDmaAdapter", whisky_nt_IoGetDmaAdapter },
     { "IoWMIRegistrationControl", whisky_nt_IoWMIRegistrationControl },
     { "IoWMIDeviceObjectToProviderId", whisky_nt_IoWMIDeviceObjectToProviderId },
     { "IoWMIWriteEvent", whisky_nt_IoWMIWriteEvent },
@@ -42315,6 +42325,11 @@ static void whisky_destroy_kernel_namespace(void)
     whisky_nt_driver_directory = NULL;
     whisky_nt_dos_directory = NULL;
     whisky_nt_object_types_directory = NULL;
+    mutex_lock(&whisky_nt_pnp_lock);
+    kfree(whisky_nt_pnp_bus_types);
+    whisky_nt_pnp_bus_types = NULL;
+    whisky_nt_pnp_bus_type_count = 0;
+    mutex_unlock(&whisky_nt_pnp_lock);
 }
 
 
@@ -50339,9 +50354,41 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceProperty(
         case 11: /* DevicePropertyPhysicalDeviceObjectName */
             status = whisky_nt_pnp_physical_name(object, capacity, output, required);
             break;
+        case 12: { /* DevicePropertyBusTypeGuid */
+            u16 index;
+            guid_t guid;
+            bool present;
+
+            mutex_lock(&whisky_nt_pnp_lock);
+            index = node->native.child_bus_type_index;
+            present = index < whisky_nt_pnp_bus_type_count;
+            if (present)
+                guid = whisky_nt_pnp_bus_types[index];
+            mutex_unlock(&whisky_nt_pnp_lock);
+            status = present ?
+                whisky_nt_pnp_copy_property(&guid, sizeof(guid), capacity,
+                                             output, required) :
+                WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
+            break;
+        }
         case 13: /* DevicePropertyLegacyBusType */
         case 14: { /* DevicePropertyBusNumber */
-            u32 value = property == 13 ? node->legacy_bus_type : node->bus_number;
+            u32 value;
+
+            mutex_lock(&whisky_nt_pnp_lock);
+            if (node->native.child_bus_type_index < whisky_nt_pnp_bus_type_count)
+                value = property == 13 ? node->native.child_interface_type :
+                                        node->native.child_bus_number;
+            else
+                value = property == 13 ? node->legacy_bus_type : node->bus_number;
+            mutex_unlock(&whisky_nt_pnp_lock);
+            status = value == U32_MAX ? WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND :
+                whisky_nt_pnp_copy_property(&value, sizeof(value), capacity,
+                                             output, required);
+            break;
+        }
+        case 16: { /* DevicePropertyAddress */
+            u32 value = READ_ONCE(node->capabilities.address);
 
             status = value == U32_MAX ? WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND :
                 whisky_nt_pnp_copy_property(&value, sizeof(value), capacity,
@@ -50378,6 +50425,8 @@ resume:
     whisky_nt_xstate_resume();
     return status;
 }
+
+#include "whisky_nt_dma.h"
 
 static void WHISKY_NT_MS_ABI whisky_nt_firmware_interface_reference(void *context)
 {
@@ -52342,6 +52391,78 @@ out:
 #include "whisky_nt_pnp_identity.h"
 #include "whisky_nt_root_bus.h"
 
+static void whisky_nt_pnp_query_bus_information(
+    struct whisky_nt_device_object_layout *top,
+    struct whisky_nt_pnp_device_node *node)
+{
+    struct whisky_nt_pnp_bus_information_layout reply;
+    struct whisky_nt_pool_allocation *allocation;
+    unsigned long flags;
+    unsigned int index;
+    bool valid = false;
+    void *irp, *reported;
+    u8 *stack;
+    u32 status;
+
+    irp = whisky_nt_IoAllocateIrp(READ_ONCE(top->stack_size), 0);
+    if (!irp)
+        return;
+    stack = whisky_nt_irp_next_stack(irp);
+    stack[0] = 0x1b; /* IRP_MJ_PNP */
+    stack[1] = 0x15; /* IRP_MN_QUERY_BUS_INFORMATION */
+    WRITE_ONCE(*(u32 *)((u8 *)irp + 0x30), WHISKY_NT_STATUS_NOT_SUPPORTED);
+    status = whisky_nt_IoSynchronousCallDriver(top, irp);
+    reported = READ_ONCE(*(void **)((u8 *)irp + 0x38));
+    whisky_nt_IoFreeIrp(irp);
+
+    if ((s32)status >= 0 && reported) {
+        /* The bus transfers a pool allocation on successful completion. */
+        spin_lock_irqsave(&whisky_nt_pool_lock, flags);
+        allocation = xa_load(&whisky_nt_pool_allocations,
+                             (unsigned long)reported >> 4);
+        if (allocation && allocation->user_pointer == reported) {
+            valid = allocation->requested_size >= sizeof(reply) &&
+                    !copy_from_kernel_nofault(&reply, reported, sizeof(reply));
+        } else {
+            reported = NULL;
+        }
+        spin_unlock_irqrestore(&whisky_nt_pool_lock, flags);
+        if (reported)
+            whisky_nt_pool_free(reported, 0, false, 0);
+    }
+
+    /* PnpQueryBusInformation (19041.2965 RVA 0x76871c) stores the legacy
+     * interface and bus at +0x1c8/+0x1cc and a shared GUID index at +0x1d0. */
+    mutex_lock(&whisky_nt_pnp_lock);
+    if (node->removed)
+        goto out;
+    if (!valid) {
+        node->native.child_interface_type = U32_MAX;
+        node->native.child_bus_number = 0xfffffff0U;
+        node->native.child_bus_type_index = U16_MAX;
+        goto out;
+    }
+
+    for (index = 0; index < whisky_nt_pnp_bus_type_count; ++index)
+        if (guid_equal(&whisky_nt_pnp_bus_types[index], &reply.bus_type))
+            break;
+    if (index == whisky_nt_pnp_bus_type_count && index < U16_MAX) {
+        guid_t *types = krealloc_array(whisky_nt_pnp_bus_types, index + 1,
+                                      sizeof(*types), GFP_KERNEL);
+
+        if (!types)
+            goto out;
+        whisky_nt_pnp_bus_types = types;
+        whisky_nt_pnp_bus_types[index] = reply.bus_type;
+        ++whisky_nt_pnp_bus_type_count;
+    }
+    node->native.child_interface_type = reply.legacy_bus_type;
+    node->native.child_bus_number = reply.bus_number;
+    node->native.child_bus_type_index = index;
+out:
+    mutex_unlock(&whisky_nt_pnp_lock);
+}
+
 static u32 whisky_nt_pnp_query_child_identity(
     struct whisky_nt_pnp_device_node *node)
 {
@@ -52365,6 +52486,7 @@ static u32 whisky_nt_pnp_query_child_identity(
     if ((s32)status < 0)
         goto put_top;
     capability_status = whisky_nt_pnp_capture_capabilities(top, &capabilities);
+    whisky_nt_pnp_query_bus_information(top, node);
     status = whisky_nt_pnp_capture_query_id(top, 3, &ids[3], &lengths[3]);
     if ((s32)status < 0 && status != WHISKY_NT_STATUS_NOT_SUPPORTED)
         goto put_top;

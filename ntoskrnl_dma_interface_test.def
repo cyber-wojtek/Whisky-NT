@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoReportDetectedDevice
+    IoCreateDevice
+    IoDeleteDevice
+    IoAttachDeviceToDeviceStack
+    IoDetachDevice
+    IofCompleteRequest
+    IoGetDmaAdapter
