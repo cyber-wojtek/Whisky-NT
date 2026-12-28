@@ -12,7 +12,7 @@ Windows kernel drivers execute natively with kernel privileges within the Linux 
 
 Windows-compatible address spaces, object namespaces, security descriptors, access tokens, and execution interfaces must not be interpreted as guarantees of isolation from the Linux host.
 
-The module requires an explicit supervisor IBT policy at initialization and currently rejects `legacy_bitmap`. The active policy can change Linux supervisor CET state across CPUs, including during hotplug and power-management transitions. Run policy qualification only in a disposable guest.
+The module requires an explicit supervisor IBT policy at initialization. `legacy_bitmap` requires active supervisor IBT and a compatible bitmap reservation. The active policy can change Linux supervisor CET state across CPUs, including during hotplug and power-management transitions. Run policy qualification only in a disposable guest.
 
 Whisky reconstructs Windows NT contracts through reverse engineering. Implemented security-related interfaces may reproduce selected Windows behaviours, but complete Windows security semantics and enforcement have not yet been established.
 

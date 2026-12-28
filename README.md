@@ -84,7 +84,7 @@ Whisky executes trusted Windows binaries on stock x86-64 Linux. The kernel modul
 
 Whisky's native backend runs trusted Windows kernel code at Linux's kernel privilege. Executable PE loading and driver start require `CAP_SYS_MODULE` and respect Linux module signature enforcement and lockdown. The loader refuses executable images with missing imports before publishing executable PE text. Incomplete images may still be inspected as NX PE mappings. Inspection counts resolved and unresolved imports without writing IAT targets or creating executable thunks. The native backend cannot isolate arbitrary privileged instructions, guest bugchecks, or corrupting writes after entry.
 
-Module initialization requires an explicit supervisor IBT policy. The module rejects `legacy_bitmap` at initialization. The policy affects Linux supervisor CET state across CPUs, including hotplug and power-management transitions. Supervisor IBT and user shadow stacks are separate controls. Use a disposable Linux guest for policy qualification.
+Module initialization requires an explicit supervisor IBT policy. Set `ibt_mode=legacy_bitmap` to keep supervisor IBT enabled and allow legacy indirect targets on Whisky-owned executable pages. This mode requires active supervisor IBT on every admitted CPU and a compatible kernel bitmap reservation. Set `ibt_mode=off` to disable supervisor IBT while Whisky is loaded. Both policies manage supervisor CET state across CPU hotplug and power-management transitions. Supervisor IBT and user shadow stacks are separate controls.
 
 
 The default `gs_mode=native` preserves Windows PE GS instructions. It runs on stock x86-64 Linux with `percpu_alloc=page` when Whisky can reserve the relevant vmalloc addresses. The module checks ownership of the full per-CPU windows and compares the active hardware GSBASE on each online CPU with the expected address. The windows hold NX Windows KPCR data at the original Linux GS bases. Windows uses ordinary positive KPCR displacements. Linux continues to use its original per-CPU offsets and interrupt, NMI, and exception entry.
@@ -227,6 +227,9 @@ P4D table only when five-level paging is active. LA57 hosts can keep
 five-level paging enabled. KUSER_SHARED_DATA keeps its fixed Windows
 address and uses the fault fallback when the host cannot publish the
 supervisor alias through an existing shared page-table path.
+
+The `legacy_bitmap` reservation uses the active paging depth for its size.
+LA57 bitmap runtime behavior remains unverified.
 
 The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. A strict replay tied to the current pushed source has not been recorded. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
 

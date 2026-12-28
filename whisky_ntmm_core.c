@@ -68906,11 +68906,9 @@ static int __init whisky_ntmm_init(void)
         return -EINVAL;
     if (!whisky_ibt_mode)
         return -EINVAL;
-    if (!strcmp(whisky_ibt_mode, "legacy_bitmap")) {
-        return -EOPNOTSUPP;
-    } else if (!strcmp(whisky_ibt_mode, "off")) {
+    if (!strcmp(whisky_ibt_mode, "off")) {
         whisky_ibt_mode_off = true;
-    } else {
+    } else if (strcmp(whisky_ibt_mode, "legacy_bitmap")) {
         return -EINVAL;
     }
     whisky_translate_gs = !strcmp(whisky_gs_mode, "translated");

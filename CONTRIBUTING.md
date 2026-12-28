@@ -17,7 +17,7 @@ Contributions should preserve Whisky's fundamental architectural objectives:
 
 The current kernel-integrated architecture supersedes the original ptrace-based implementation.
 
-The module requires an explicit supervisor IBT policy when it loads and currently rejects `legacy_bitmap`. Changes to that policy must preserve Linux protection across CPU hotplug and power-management transitions. Validate policy changes in the disposable guest workflow and keep qualification-only build options separate from ordinary module builds.
+The module requires an explicit supervisor IBT policy when it loads. Changes to `legacy_bitmap` must preserve Linux supervisor IBT across CPU hotplug and power-management transitions. Validate policy changes in the disposable guest workflow.
 
 New development should extend the current architecture rather than recreate the superseded syscall-supervision environment.
 
