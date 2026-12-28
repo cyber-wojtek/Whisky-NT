@@ -84,7 +84,7 @@ Whisky executes trusted Windows binaries on stock x86-64 Linux. The kernel modul
 
 Whisky's native backend runs trusted Windows kernel code at Linux's kernel privilege. Executable PE loading and driver start require `CAP_SYS_MODULE` and respect Linux module signature enforcement and lockdown. The loader refuses executable images with missing imports before publishing executable PE text. Incomplete images may still be inspected as NX PE mappings. Inspection counts resolved and unresolved imports without writing IAT targets or creating executable thunks. The native backend cannot isolate arbitrary privileged instructions, guest bugchecks, or corrupting writes after entry.
 
-The module reads supervisor CET state on available CPUs during initialization and rejects a configuration that has supervisor shadow stacks enabled. It leaves the host CET configuration intact. Linux IBT and user shadow-stack capability are separate from supervisor shadow-stack execution.
+This source snapshot requires an explicit supervisor IBT policy at module initialization. The policy affects Linux supervisor CET state across CPUs, including hotplug and power-management transitions. Supervisor IBT and user shadow stacks are separate controls. Use a disposable Linux guest for policy qualification.
 
 
 The default `gs_mode=native` preserves Windows PE GS instructions. It runs on stock x86-64 Linux with `percpu_alloc=page` when Whisky can reserve the relevant vmalloc addresses. The module checks ownership of the full per-CPU windows and compares the active hardware GSBASE on each online CPU with the expected address. The windows hold NX Windows KPCR data at the original Linux GS bases. Windows uses ordinary positive KPCR displacements. Linux continues to use its original per-CPU offsets and interrupt, NMI, and exception entry.
@@ -95,7 +95,7 @@ The native window embeds a persistent PRCB for each possible CPU, shared with th
 
 Executable pool, MDL aliases, and executable physical RAM mappings can run raw GS while an NT frame is active on a window-backed CPU. Whisky applies the final ROX permissions to the RAM I/O mapping before it is returned. Device MMIO remains NX. Their executable ranges are tracked from creation to retirement for hardware exception dispatch. Windows unwind metadata can be registered for off-image functions through the existing dynamic function table. This metadata describes unwinding and does not change mapping permissions.
 
-PE text and generated image thunks are mapped read-only executable. The GS windows are NX. Whisky refuses writable MDL and I/O mappings of the tracked executable PE backing pages. The existing writable executable-pool contract and other writable backing aliases remain outside alias-safe W^X. Windows code that changes GSBASE, installs descriptor tables or performs AP startup requires a separate execution model. Raw calls within an NT frame have wider coverage than callback registrations that require a PE owner. Linux IBT remains active. Kernel shadow-stack operation has not been verified.
+PE text and generated image thunks are mapped read-only executable. The GS windows are NX. Whisky refuses writable MDL and I/O mappings of the tracked executable PE backing pages. The existing writable executable-pool contract and other writable backing aliases remain outside alias-safe W^X. Windows code that changes GSBASE, installs descriptor tables or performs AP startup requires a separate execution model. Raw calls within an NT frame have wider coverage than callback registrations that require a PE owner. The active supervisor IBT policy governs enforcement of indirect targets. Kernel shadow-stack operation remains unverified.
 
 The exact guest `vmlinux` confirms that `kernel_fpu_begin_mask` increments the preemption count and that `__switch_to` saves the outgoing FSBASE and restores the incoming task's FSBASE. Whisky keeps direct Windows execution inside that preemption-protected frame. Native imports restore the host FSBASE before Linux implementations can block. Resume binds the task to the new CPU window and the import thunk reinstalls KPCR FSBASE. Migration and hotplug fixtures cover these transitions.
 
@@ -105,7 +105,7 @@ Exact ntoskrnl exception stubs also save and restore GS+`0x27a` and test bit 1 a
 
 GS translation decodes PE runtime-function ranges and follows reachable direct calls/branches and RIP-relative LEA targets rooted at the image entry, exports, validated Guard CF targets, and DIR64 relocation pointers into executable sections. This covers common leaf functions without unwind records and address-taken callbacks held in static data. Semantic fixtures verify leaf GS functions reached through a conditional branch, indirect tail dispatch, and a relocated static function pointer. Runtime-computed targets remain outside this static discovery pass. Native GS still uses the active KPCR window when those instructions execute.
 
-Host-originated callback targets pass through image-owned ENDBR thunks that jump directly to the original PE code. An earlier run on the reference guest reached a successful ACPI DriverEntry and then hit Linux's fatal #CP path during an internal PE indirect call to a target without ENDBR. The loader's support for selected switch tables is described below. The direct thunk covers entry from the host bridge but does not cover PE-to-PE indirect branches. Disabling Linux IBT during Windows execution would leave asynchronous Linux handlers running without that protection, so it is not part of the current model.
+Host-originated callback targets pass through image-owned ENDBR thunks that jump directly to the original PE code. An earlier run on the reference guest reached a successful ACPI DriverEntry and then hit Linux's fatal #CP path during an internal PE indirect call to a target without ENDBR. The loader's support for selected switch tables is described below. The direct thunk covers entry from the host bridge but does not cover PE-to-PE indirect branches. This snapshot moves supervisor IBT policy management out of individual Windows execution frames and into the module lifecycle.
 
 Processor-bank refresh is covered across blocking waits, ordinary CPU migration, CPU 1 offline/online while the NT frame is suspended, and a PE function-table callback that blocks inside a nested NT-to-Linux call before migrating. Hardware exception dispatch is covered by PE and generated-code fixtures. Nested exceptions during Windows-specific interrupt dispatch remain outside this coverage. The exact guest's NMI watchdog remains disabled because its enable control is unsupported by this guest.
 
@@ -178,6 +178,17 @@ The NT executive is central to Whisky's architecture. Its implementation is inte
 The table describes the design scope. See [Current development status](#current-development-status) for tested behavior.
 
 ## Current development status
+
+### December 28 source update
+
+The loader extends image-owned callback handling to imported provider targets.
+The import fixture builds providers with and without ENDBR entries to exercise
+that path. The update also expands Timer2, DPC snapshot, MDL, and work-item
+fixtures and fixes the dispatcher graph build to use its source in this checkout.
+
+Earlier Wdf01000 admission results below belong to their recorded source
+snapshots. The December 28 update has no new strict Windows 10 boot-replay
+result recorded here.
 
 Persisted-state locations resolve through the native Registry redirection maps
 for keys and files. Source identifiers, custom value names, defaults, cached
@@ -589,11 +600,7 @@ make KDIR=/lib/modules/$(uname -r)/build
 
 An alternative configured kernel build directory can be supplied through `KDIR`. The module must be built against the kernel on which it will be loaded.
 
-Load the module in the disposable Linux test environment before running probes that open `/dev/whisky_ntmm`.
-
-```sh
-sudo insmod ./whisky_ntmm.ko
-```
+Run probes that open `/dev/whisky_ntmm` only after loading a module built for the running kernel in the disposable test guest. This snapshot rejects a bare module load because supervisor IBT policy selection is required.
 
 The default build panics on an NT bugcheck. A build with `BUGCHECK_PANIC=0` spins at that point and can leave the test guest stuck.
 
@@ -619,7 +626,7 @@ cmake --build build
 
 ### Windows-target semantic fixtures
 
-The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. These commands build two of the fixtures.
+The Makefile uses Clang and LLVM to build AMD64 Windows semantic fixtures. The following targets include the updated PE import and Timer2 fixtures.
 
 ```sh
 make seh-semantic-test
@@ -627,6 +634,8 @@ make rtl-bitmap-semantic-test
 make handle-close-semantic-test
 make ex-work-item-semantic-test
 make feature-notification-semantic-test
+make module-import-ibt-test
+make timer2-semantic-test
 ```
 
 The fixture recipes invoke `clang`, `lld-link`, and `llvm-lib` from `PATH` and target `x86_64-pc-windows-msvc`.
@@ -645,7 +654,9 @@ Development tests use QEMU to isolate a Linux guest. Inside that guest, Whisky l
 |---|---|
 | `probe_test` | Memory-management infrastructure |
 | `pe_loader_test` | PE image handling and metadata validation |
-| `provider_graph_test` | Image dependencies and import-provider relationships |
+| `provider_graph_test` | Image dependencies, import-provider relationships, and callbacks returned by provider images |
+| `timer2_semantic_test.sys` | Timer2 callback delivery, periodic firing, and cancellation |
+| `dpc_snapshot_test` and `dpc_snapshot_semantic_test.sys` | Host and Windows-target checks for DPC snapshots and processor context |
 | `driver_graph_test` | Driver dependencies and initialization for `partmgr.sys`, ACPI, and PCI paths |
 | `driver_registry_key_semantic_test.sys` | Driver Parameters access and handle lifetime, state redirection and security on new Registry keys |
 | `dma_interface_semantic_test.sys` | Bus-interface query, provider reference lifetime and DMA adapter negotiation |

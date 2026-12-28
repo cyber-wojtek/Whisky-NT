@@ -67,6 +67,10 @@
 #include <linux/wait.h>
 #include <linux/jiffies.h>
 #include <linux/syscall_user_dispatch_types.h>
+#include <linux/suspend.h>
+#include <linux/vmalloc.h>
+#include <linux/xarray.h>
+#include <asm/pgalloc.h>
 #include <asm/paravirt.h>
 #include <asm/fpu/api.h>
 #include <asm/irq_stack.h>
@@ -139,6 +143,702 @@ static char *whisky_gs_mode = "native";
 module_param_named(gs_mode, whisky_gs_mode, charp, 0444);
 MODULE_PARM_DESC(gs_mode, "Windows kernel segment mode: native or translated");
 static bool whisky_translate_gs;
+
+static char *whisky_ibt_mode;
+module_param_named(ibt_mode, whisky_ibt_mode, charp, 0444);
+MODULE_PARM_DESC(ibt_mode,
+		 "Supervisor IBT mode: off or legacy_bitmap");
+static bool whisky_ibt_mode_off;
+static bool whisky_ibt_mode_legacy_bitmap;
+static int whisky_ibt_hotplug_state = -1;
+static bool whisky_ibt_pm_notifier_registered;
+static DEFINE_PER_CPU(bool, whisky_ibt_was_enabled);
+static DEFINE_PER_CPU(u64, whisky_ibt_saved_s_cet);
+static atomic_t whisky_ibt_pm_restore_failed = ATOMIC_INIT(0);
+
+#define WHISKY_IA32_S_CET_ENDBR_EN BIT_ULL(2)
+#define WHISKY_IA32_S_CET_LEG_IW_EN BIT_ULL(3)
+#define WHISKY_IA32_S_CET_SUPPRESS_DIS BIT_ULL(5)
+#define WHISKY_IA32_S_CET_BITMAP_BASE_MASK (~0xfffULL)
+static void whisky_tlb_callback(void *unused);
+static void whisky_nt_flush_kernel_tlb(void *unused);
+static void whisky_ibt_restore_cpu(unsigned int cpu);
+static struct mm_struct *whisky_nt_authoritative_init_mm;
+static bool whisky_nt_kuser_mm_is_init(struct mm_struct *mm);
+
+#define WHISKY_LCPB_LA48_SIZE (1ULL << 33)
+#define WHISKY_LCPB_LA57_SIZE (1ULL << 42)
+
+struct whisky_lcpb_owned_table {
+	struct list_head node;
+	struct page *page;
+};
+
+static void *whisky_lcpb_mapping;
+static struct vm_struct *whisky_lcpb_area;
+static struct page *whisky_lcpb_zero_page;
+static struct page *whisky_lcpb_pte_template;
+static struct page *whisky_lcpb_pmd_template;
+static struct page **whisky_lcpb_pud_tables;
+static unsigned int whisky_lcpb_pud_table_count;
+static LIST_HEAD(whisky_lcpb_owned_tables);
+static DEFINE_XARRAY(whisky_lcpb_pages);
+static bool whisky_lcpb_ready;
+static bool whisky_lcpb_root_published;
+static struct whisky_lcpb_owned_table *
+whisky_lcpb_alloc_detached_table(struct page *source, gfp_t flags)
+{
+	struct whisky_lcpb_owned_table *owned;
+	struct page *page = alloc_page(flags | __GFP_ZERO);
+
+	if (!page)
+		return NULL;
+	owned = kmalloc(sizeof(*owned), flags);
+	if (!owned) {
+		__free_page(page);
+		return NULL;
+	}
+	if (source)
+		memcpy(page_address(page), page_address(source), PAGE_SIZE);
+	owned->page = page;
+	return owned;
+}
+
+static void whisky_lcpb_free_detached_table(struct whisky_lcpb_owned_table *owned)
+{
+	if (!owned)
+		return;
+	__free_page(owned->page);
+	kfree(owned);
+}
+
+static struct page *whisky_lcpb_alloc_table(struct page *source, gfp_t flags)
+{
+	struct whisky_lcpb_owned_table *owned;
+
+	owned = whisky_lcpb_alloc_detached_table(source, flags);
+	if (!owned)
+		return NULL;
+	list_add_tail(&owned->node, &whisky_lcpb_owned_tables);
+	return owned->page;
+}
+
+/* These ABIs are qualified for exact stock builds only. The Arch build
+ * is reserved for isolated qualification; production admission remains off. */
+static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
+                                  unsigned long *bitmap_base)
+{
+	static const u8 lts_id[] = {
+		0x87, 0xc8, 0xf9, 0xd9, 0x4e, 0x4a, 0xfc, 0xcc, 0xd6, 0xef,
+		0x33, 0xc9, 0xaf, 0x72, 0x4d, 0xaa, 0x66, 0xa9, 0x64, 0x2c,
+	};
+	static const u8 arch_id[] = {
+		0xb9, 0xe6, 0xd7, 0x39, 0x7c, 0x55, 0x7a, 0xa4, 0xde, 0xc8,
+		0x65, 0x02, 0xd9, 0xcb, 0xc3, 0x2a, 0x06, 0x88, 0x4e, 0xa7,
+	};
+	static const unsigned long offsets[] = { 0 };
+	struct kprobe identity = { .symbol_name = "vmlinux_build_id" };
+	struct kprobe allocator = { .symbol_name = "pcpu_get_vm_areas" };
+	typedef struct vm_struct **(*reserve_lts_t)(const unsigned long *,
+			const size_t *, int, size_t);
+	typedef struct vm_struct **(*reserve_arch_t)(const unsigned long *,
+			const size_t *, int, size_t, gfp_t);
+	char symbol[KSYM_SYMBOL_LEN];
+	u8 build_id[sizeof(lts_id)];
+	struct vm_struct **areas;
+	struct vm_struct *area;
+	unsigned long target, base, end;
+	size_t span;
+	u32 entry;
+	bool arch_abi;
+	int status;
+
+	if (pgtable_l5_enabled() || !in_task() || !preemptible())
+		return -EOPNOTSUPP;
+	/* As for init_mm, registration rejects a data target after resolving
+	 * its address. Validate symbol identity before reading the object. */
+	status = register_kprobe(&identity);
+	if (!status)
+		unregister_kprobe(&identity);
+	if (!identity.addr)
+		return -EOPNOTSUPP;
+	sprint_symbol(symbol, (unsigned long)identity.addr);
+	if (strncmp(symbol, "vmlinux_build_id+0x0/",
+		    sizeof("vmlinux_build_id+0x0/") - 1) ||
+	    copy_from_kernel_nofault(build_id, identity.addr, sizeof(build_id)))
+		return -EOPNOTSUPP;
+	arch_abi = !memcmp(build_id, arch_id, sizeof(build_id));
+	if (!arch_abi && memcmp(build_id, lts_id, sizeof(build_id)))
+		return -EOPNOTSUPP;
+
+	status = register_kprobe(&allocator);
+	if (status)
+		return status;
+	target = (unsigned long)allocator.addr;
+	unregister_kprobe(&allocator);
+	sprint_symbol(symbol, target);
+	if (!strncmp(symbol, "pcpu_get_vm_areas+0x4/",
+		     sizeof("pcpu_get_vm_areas+0x4/") - 1))
+		target -= sizeof(entry);
+	sprint_symbol(symbol, target);
+	if (strncmp(symbol, "pcpu_get_vm_areas+0x0/",
+		    sizeof("pcpu_get_vm_areas+0x0/") - 1) ||
+	    copy_from_kernel_nofault(&entry, (void *)target, sizeof(entry)) ||
+	    entry != 0xfa1e0ff3U)
+		return -EOPNOTSUPP;
+
+	if (check_add_overflow(bitmap_size, alignment, &span) ||
+	    check_add_overflow(span, alignment, &span))
+		return -EOVERFLOW;
+	if (arch_abi)
+		areas = ((reserve_arch_t)target)(offsets, &span,
+					ARRAY_SIZE(offsets), alignment, GFP_KERNEL);
+	else
+		areas = ((reserve_lts_t)target)(offsets, &span,
+				       ARRAY_SIZE(offsets), alignment);
+	if (!areas)
+		return -ENOMEM;
+	area = areas[0];
+	/* Equal to the qualified private release path for one area. The
+	 * ownership of the reservation itself transfers to bitmap cleanup. */
+	kfree(areas);
+	base = (unsigned long)area->addr;
+	if (!IS_ALIGNED(base, alignment) || base < VMALLOC_START ||
+	    check_add_overflow(base, span, &end) || end > VMALLOC_END ||
+	    area->size != span || !(area->flags & VM_ALLOC) || area->pages ||
+	    area->nr_pages) {
+		free_vm_area(area);
+		return -EINVAL;
+	}
+	whisky_lcpb_area = area;
+	*bitmap_base = base + alignment;
+	return 0;
+}
+
+static unsigned long whisky_lcpb_bitmap_page_index(unsigned long address)
+{
+	unsigned int address_bits = pgtable_l5_enabled() ? 57 : 48;
+	unsigned long mask = (1UL << (address_bits - 27)) - 1;
+
+	return (address >> 27) & mask;
+}
+
+static void whisky_lcpb_cleanup(void);
+
+static int whisky_lcpb_initialize(void)
+{
+	struct mm_struct *mm = READ_ONCE(whisky_nt_authoritative_init_mm);
+	unsigned long bitmap_size = pgtable_l5_enabled() ?
+		WHISKY_LCPB_LA57_SIZE : WHISKY_LCPB_LA48_SIZE;
+	unsigned long alignment = pgtable_l5_enabled() ? P4D_SIZE : PUD_SIZE;
+	unsigned long base;
+	unsigned long flags;
+	unsigned int index;
+	int result;
+
+	if (!mm || !whisky_nt_kuser_mm_is_init(mm))
+		return -ENXIO;
+	result = whisky_lcpb_reserve_area(bitmap_size, alignment, &base);
+	if (result)
+		return result;
+	whisky_lcpb_mapping = (void *)base;
+	whisky_lcpb_zero_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+	if (!whisky_lcpb_zero_page) {
+		result = -ENOMEM;
+		goto fail;
+	}
+	whisky_lcpb_pte_template = whisky_lcpb_alloc_table(NULL, GFP_KERNEL);
+	whisky_lcpb_pmd_template = whisky_lcpb_alloc_table(NULL, GFP_KERNEL);
+	if (!whisky_lcpb_pte_template || !whisky_lcpb_pmd_template) {
+		result = -ENOMEM;
+		goto fail;
+	}
+	for (index = 0; index < PTRS_PER_PTE; ++index)
+		set_pte(&((pte_t *)page_address(whisky_lcpb_pte_template))[index],
+			mk_pte(whisky_lcpb_zero_page, PAGE_KERNEL_RO));
+	for (index = 0; index < PTRS_PER_PMD; ++index)
+		pmd_populate_kernel(mm,
+			&((pmd_t *)page_address(whisky_lcpb_pmd_template))[index],
+			page_address(whisky_lcpb_pte_template));
+
+	whisky_lcpb_pud_table_count = pgtable_l5_enabled() ?
+		bitmap_size / P4D_SIZE : 0;
+	if (whisky_lcpb_pud_table_count) {
+		whisky_lcpb_pud_tables = kcalloc(whisky_lcpb_pud_table_count,
+						 sizeof(*whisky_lcpb_pud_tables),
+						 GFP_KERNEL);
+		if (!whisky_lcpb_pud_tables) {
+			result = -ENOMEM;
+			goto fail;
+		}
+		for (index = 0; index < whisky_lcpb_pud_table_count; ++index) {
+			whisky_lcpb_pud_tables[index] =
+				whisky_lcpb_alloc_table(NULL, GFP_KERNEL);
+			if (!whisky_lcpb_pud_tables[index]) {
+				result = -ENOMEM;
+				goto fail;
+			}
+			for (unsigned int slot = 0; slot < PTRS_PER_PUD; ++slot)
+				pud_populate(mm,
+					&((pud_t *)page_address(
+						whisky_lcpb_pud_tables[index]))[slot],
+					page_address(whisky_lcpb_pmd_template));
+		}
+	}
+
+	spin_lock_irqsave(&mm->page_table_lock, flags);
+	/* The vmalloc top-level tables belong to Linux and must already be
+	 * shared. A TLB flush cannot propagate a new init_mm parent. */
+	for (index = 0; index < bitmap_size / alignment; ++index) {
+		unsigned long addr = base + index * alignment;
+		pgd_t *pgd = pgd_offset(mm, addr);
+		p4d_t *p4d = p4d_offset(pgd, addr);
+
+		if (pgd_none(*pgd) || pgd_leaf(*pgd) ||
+		    (!pgtable_l5_enabled() && (p4d_none(*p4d) || p4d_leaf(*p4d)))) {
+			result = -EADDRNOTAVAIL;
+			goto unlock_fail;
+		}
+		if (pgtable_l5_enabled() ? !p4d_none(*p4d) :
+		    !pud_none(*pud_offset(p4d, addr))) {
+			result = -EADDRINUSE;
+			goto unlock_fail;
+		}
+	}
+	smp_wmb();
+	for (index = 0; index < bitmap_size / alignment; ++index) {
+		unsigned long addr = base + index * alignment;
+		p4d_t *p4d = p4d_offset(pgd_offset(mm, addr), addr);
+
+		if (pgtable_l5_enabled())
+			p4d_populate(mm, p4d, page_address(whisky_lcpb_pud_tables[index]));
+		else
+			pud_populate(mm, pud_offset(p4d, addr),
+				     page_address(whisky_lcpb_pmd_template));
+	}
+	whisky_lcpb_root_published = true;
+	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+	on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+	xa_init_flags(&whisky_lcpb_pages, XA_FLAGS_ALLOC);
+	whisky_lcpb_ready = true;
+	return 0;
+
+unlock_fail:
+	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+fail:
+	whisky_lcpb_cleanup();
+	return result;
+}
+
+static int whisky_lcpb_install_data_page(unsigned long page_index,
+					 struct page *data_page)
+{
+	struct mm_struct *mm = READ_ONCE(whisky_nt_authoritative_init_mm);
+	unsigned long address = (unsigned long)whisky_lcpb_mapping +
+				(page_index << PAGE_SHIFT);
+	pgd_t *pgd = pgd_offset(mm, address);
+	p4d_t *p4d = p4d_offset(pgd, address);
+	pud_t *pud = pud_offset(p4d, address);
+	pmd_t *pmd;
+	pte_t *pte;
+	struct page *table_page;
+	struct whisky_lcpb_owned_table *pmd_clone = NULL;
+	struct whisky_lcpb_owned_table *pte_clone = NULL;
+	unsigned long flags;
+
+	spin_lock_irqsave(&mm->page_table_lock, flags);
+	table_page = pud_page(*pud);
+	if (table_page == whisky_lcpb_pmd_template) {
+		pmd_clone = whisky_lcpb_alloc_detached_table(table_page, GFP_ATOMIC);
+		if (!pmd_clone)
+			goto out_nomem;
+		pmd = (pmd_t *)page_address(pmd_clone->page) + pmd_index(address);
+	} else {
+		pmd = pmd_offset(pud, address);
+	}
+	table_page = pmd_page(*pmd);
+	if (table_page == whisky_lcpb_pte_template) {
+		pte_clone = whisky_lcpb_alloc_detached_table(table_page, GFP_ATOMIC);
+		if (!pte_clone)
+			goto out_nomem;
+		pte = (pte_t *)page_address(pte_clone->page) + pte_index(address);
+	} else {
+		pte = pte_offset_kernel(pmd, address);
+	}
+	/* Finish all fallible work before replacing any live entry. Populate
+	 * cloned children before exposing each new parent to page walkers. */
+	set_pte_at(mm, address, pte, mk_pte(data_page, PAGE_KERNEL_RO));
+	if (pte_clone) {
+		list_add_tail(&pte_clone->node, &whisky_lcpb_owned_tables);
+		smp_wmb();
+		pmd_populate(mm, pmd, pte_clone->page);
+	}
+	if (pmd_clone) {
+		list_add_tail(&pmd_clone->node, &whisky_lcpb_owned_tables);
+		smp_wmb();
+		pud_populate(mm, pud, page_address(pmd_clone->page));
+	}
+	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+	return 0;
+
+out_nomem:
+	spin_unlock_irqrestore(&mm->page_table_lock, flags);
+	whisky_lcpb_free_detached_table(pmd_clone);
+	return -ENOMEM;
+}
+
+static int whisky_lcpb_prepare_range(unsigned long first, unsigned long end,
+				     bool can_flush,
+				     bool *page_tables_changed)
+{
+	unsigned long address;
+	unsigned long previous = ULONG_MAX;
+
+	/* The caller owns whisky_nt_exec_range_lock. */
+
+	for (address = first; address < end; address += PAGE_SIZE) {
+		unsigned long page_index = whisky_lcpb_bitmap_page_index(address);
+		struct page *page;
+		int result;
+
+		if (page_index == previous)
+			continue;
+		previous = page_index;
+		page = xa_load(&whisky_lcpb_pages, page_index);
+		if (page)
+			continue;
+		if (!can_flush)
+			return -EWOULDBLOCK;
+		page = alloc_page(GFP_ATOMIC | __GFP_ZERO);
+		if (!page)
+			return -ENOMEM;
+		result = xa_insert(&whisky_lcpb_pages, page_index, page, GFP_ATOMIC);
+		if (result) {
+			__free_page(page);
+			return result;
+		}
+		result = whisky_lcpb_install_data_page(page_index, page);
+		if (result) {
+			xa_erase(&whisky_lcpb_pages, page_index);
+			__free_page(page);
+			return result;
+		}
+		*page_tables_changed = true;
+	}
+	return 0;
+}
+
+static void whisky_lcpb_set_address(unsigned long address, bool executable)
+{
+	unsigned long index = whisky_lcpb_bitmap_page_index(address);
+	struct page *page = xa_load(&whisky_lcpb_pages, index);
+	unsigned int byte_offset = (address >> 15) & (PAGE_SIZE - 1);
+	unsigned int bit = (address >> 12) & 7;
+	u8 *bytes;
+
+	if (WARN_ON_ONCE(!page))
+		return;
+	bytes = kmap_local_page(page);
+	if (executable)
+		bytes[byte_offset] |= BIT(bit);
+	else
+		bytes[byte_offset] &= ~BIT(bit);
+	kunmap_local(bytes);
+}
+
+static void whisky_lcpb_cleanup(void)
+{
+	struct mm_struct *mm = READ_ONCE(whisky_nt_authoritative_init_mm);
+	struct whisky_lcpb_owned_table *owned;
+	struct whisky_lcpb_owned_table *next;
+	struct page *page;
+	unsigned long index;
+	unsigned long flags;
+
+	if (whisky_lcpb_root_published && mm) {
+		spin_lock_irqsave(&mm->page_table_lock, flags);
+		if (pgtable_l5_enabled()) {
+			for (index = 0; index < whisky_lcpb_pud_table_count; ++index) {
+				unsigned long addr = (unsigned long)whisky_lcpb_mapping +
+					index * P4D_SIZE;
+
+				p4d_clear(p4d_offset(pgd_offset(mm, addr), addr));
+			}
+		} else {
+			for (index = 0; index < WHISKY_LCPB_LA48_SIZE / PUD_SIZE;
+			     ++index) {
+				unsigned long addr = (unsigned long)whisky_lcpb_mapping +
+					index * PUD_SIZE;
+				p4d_t *p4d = p4d_offset(pgd_offset(mm, addr), addr);
+
+				pud_clear(pud_offset(p4d, addr));
+			}
+		}
+		spin_unlock_irqrestore(&mm->page_table_lock, flags);
+		on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+		whisky_lcpb_root_published = false;
+	}
+	xa_for_each(&whisky_lcpb_pages, index, page)
+		__free_page(page);
+	if (whisky_lcpb_ready)
+		xa_destroy(&whisky_lcpb_pages);
+	list_for_each_entry_safe(owned, next, &whisky_lcpb_owned_tables, node) {
+		list_del(&owned->node);
+		__free_page(owned->page);
+		kfree(owned);
+	}
+	if (whisky_lcpb_pud_tables) {
+		kfree(whisky_lcpb_pud_tables);
+		whisky_lcpb_pud_tables = NULL;
+	}
+	if (whisky_lcpb_zero_page)
+		__free_page(whisky_lcpb_zero_page);
+	whisky_lcpb_zero_page = NULL;
+	if (whisky_lcpb_area)
+		free_vm_area(whisky_lcpb_area);
+	whisky_lcpb_area = NULL;
+	whisky_lcpb_mapping = NULL;
+	whisky_lcpb_ready = false;
+}
+
+/* CPU hotplug invokes these transactions on the pinned target CPU. Keep
+ * ownership until readback confirms ENDBR_EN. State removal cannot fail, so
+ * an unrecoverable restore must stop before the module's callbacks disappear. */
+static void whisky_ibt_restore_cpu(unsigned int cpu)
+{
+	unsigned long flags;
+	unsigned int attempt;
+	u64 s_cet;
+	u64 verified;
+	int result = -EIO;
+
+	if (!this_cpu_read(whisky_ibt_was_enabled))
+		return;
+	for (attempt = 0; attempt < 3; attempt++) {
+		local_irq_save(flags);
+		result = rdmsrq_safe(MSR_IA32_S_CET, &s_cet);
+		if (!result && whisky_ibt_mode_legacy_bitmap) {
+			u64 saved = this_cpu_read(whisky_ibt_saved_s_cet);
+
+			if (s_cet != saved)
+				result = wrmsrq_safe(MSR_IA32_S_CET, saved);
+		} else if (!result && !(s_cet & WHISKY_IA32_S_CET_ENDBR_EN)) {
+			result = wrmsrq_safe(MSR_IA32_S_CET,
+					     s_cet | WHISKY_IA32_S_CET_ENDBR_EN);
+		}
+		if (!result)
+			result = rdmsrq_safe(MSR_IA32_S_CET, &verified);
+		if (!result && whisky_ibt_mode_legacy_bitmap &&
+		    verified != this_cpu_read(whisky_ibt_saved_s_cet))
+			result = -EIO;
+		if (!result && !whisky_ibt_mode_legacy_bitmap &&
+		    !(verified & WHISKY_IA32_S_CET_ENDBR_EN))
+			result = -EIO;
+		if (!result)
+			this_cpu_write(whisky_ibt_was_enabled, false);
+		local_irq_restore(flags);
+		if (!result)
+			return;
+		pr_err("whisky_ntmm: supervisor IBT restore pending on CPU %u attempt=%u status=%d\n",
+		       cpu, attempt + 1, result);
+	}
+	panic("whisky_ntmm: supervisor IBT restoration unconfirmed on CPU %u status=%d",
+	      cpu, result);
+}
+
+static int whisky_ibt_disable_cpu(unsigned int cpu)
+{
+	unsigned long flags;
+	u64 s_cet;
+	u64 desired;
+	u64 verified;
+	int result;
+
+	if (!(__read_cr4() & X86_CR4_CET))
+		return whisky_ibt_mode_legacy_bitmap ? -EOPNOTSUPP : 0;
+	local_irq_save(flags);
+	result = rdmsrq_safe(MSR_IA32_S_CET, &s_cet);
+	if (result || !(s_cet & WHISKY_IA32_S_CET_ENDBR_EN)) {
+		/* Bitmap qualification requires active supervisor IBT on every
+		 * admitted CPU, not merely a successful no-op. */
+		if (!result && whisky_ibt_mode_legacy_bitmap)
+			result = -EOPNOTSUPP;
+		local_irq_restore(flags);
+		return result;
+	}
+	/* A failed write or verification may still have changed the MSR. The
+	 * failing startup CPU is excluded from cpuhp_setup_state() rollback. */
+	this_cpu_write(whisky_ibt_was_enabled, true);
+	if (whisky_ibt_mode_legacy_bitmap) {
+		this_cpu_write(whisky_ibt_saved_s_cet, s_cet);
+		desired = (s_cet & ~WHISKY_IA32_S_CET_BITMAP_BASE_MASK) |
+			  ((unsigned long)whisky_lcpb_mapping &
+			   WHISKY_IA32_S_CET_BITMAP_BASE_MASK) |
+			  WHISKY_IA32_S_CET_LEG_IW_EN |
+			  WHISKY_IA32_S_CET_SUPPRESS_DIS;
+	} else {
+		desired = s_cet & ~WHISKY_IA32_S_CET_ENDBR_EN;
+	}
+	result = desired == s_cet ? 0 :
+		 wrmsrq_safe(MSR_IA32_S_CET, desired);
+	if (!result)
+		result = rdmsrq_safe(MSR_IA32_S_CET, &verified);
+	if (!result && whisky_ibt_mode_legacy_bitmap &&
+	    (!(verified & WHISKY_IA32_S_CET_LEG_IW_EN) ||
+	     (verified & (WHISKY_IA32_S_CET_ENDBR_EN |
+		  WHISKY_IA32_S_CET_SUPPRESS_DIS)) !=
+	     (desired & (WHISKY_IA32_S_CET_ENDBR_EN |
+		 WHISKY_IA32_S_CET_SUPPRESS_DIS)) ||
+	     (verified & WHISKY_IA32_S_CET_BITMAP_BASE_MASK) !=
+	     ((unsigned long)whisky_lcpb_mapping &
+	      WHISKY_IA32_S_CET_BITMAP_BASE_MASK)))
+		result = -EIO;
+	if (!result && !whisky_ibt_mode_legacy_bitmap &&
+	    (verified & WHISKY_IA32_S_CET_ENDBR_EN))
+		result = -EIO;
+	local_irq_restore(flags);
+	if (result)
+		whisky_ibt_restore_cpu(cpu);
+	return result;
+}
+
+static int whisky_ibt_cpu_online(unsigned int cpu)
+{
+	return (whisky_ibt_mode_off || whisky_ibt_mode_legacy_bitmap) ?
+		whisky_ibt_disable_cpu(cpu) : 0;
+}
+
+static int whisky_ibt_cpu_offline(unsigned int cpu)
+{
+	if (whisky_ibt_mode_off || whisky_ibt_mode_legacy_bitmap)
+		whisky_ibt_restore_cpu(cpu);
+	return 0;
+}
+
+static void whisky_ibt_reapply_cpu(void *unused)
+{
+	unsigned int attempt;
+	u64 s_cet;
+	u64 verified;
+	int result;
+
+	(void)unused;
+	if (!this_cpu_read(whisky_ibt_was_enabled))
+		return;
+	for (attempt = 0; attempt < 3; attempt++) {
+		result = rdmsrq_safe(MSR_IA32_S_CET, &s_cet);
+		if (!result && whisky_ibt_mode_legacy_bitmap) {
+			u64 desired = (s_cet & ~WHISKY_IA32_S_CET_BITMAP_BASE_MASK) |
+				      ((unsigned long)whisky_lcpb_mapping &
+				       WHISKY_IA32_S_CET_BITMAP_BASE_MASK) |
+				      WHISKY_IA32_S_CET_LEG_IW_EN |
+				      WHISKY_IA32_S_CET_SUPPRESS_DIS;
+
+			if (desired != s_cet)
+				result = wrmsrq_safe(MSR_IA32_S_CET, desired);
+		} else if (!result && (s_cet & WHISKY_IA32_S_CET_ENDBR_EN)) {
+			result = wrmsrq_safe(MSR_IA32_S_CET,
+					     s_cet & ~WHISKY_IA32_S_CET_ENDBR_EN);
+		}
+		if (!result)
+			result = rdmsrq_safe(MSR_IA32_S_CET, &verified);
+		if (!result && whisky_ibt_mode_legacy_bitmap &&
+		    (!(verified & WHISKY_IA32_S_CET_LEG_IW_EN) ||
+		     (verified & WHISKY_IA32_S_CET_BITMAP_BASE_MASK) !=
+		     ((unsigned long)whisky_lcpb_mapping &
+		      WHISKY_IA32_S_CET_BITMAP_BASE_MASK)))
+			result = -EIO;
+		if (!result && !whisky_ibt_mode_legacy_bitmap &&
+		    (verified & WHISKY_IA32_S_CET_ENDBR_EN))
+			result = -EIO;
+		if (!result)
+			return;
+	}
+	pr_crit("whisky_ntmm: supervisor IBT reapply failed on CPU %u status=%d\n",
+		smp_processor_id(), result);
+	atomic_set(&whisky_ibt_pm_restore_failed, result);
+}
+
+static int whisky_ibt_pm_notify(struct notifier_block *notifier,
+				unsigned long event, void *unused)
+{
+	(void)notifier;
+	(void)unused;
+	if ((whisky_ibt_mode_off || whisky_ibt_mode_legacy_bitmap) &&
+	    (event == PM_POST_SUSPEND || event == PM_POST_HIBERNATION ||
+	     event == PM_POST_RESTORE)) {
+		atomic_set(&whisky_ibt_pm_restore_failed, 0);
+		on_each_cpu(whisky_ibt_reapply_cpu, NULL, true);
+		if (atomic_read(&whisky_ibt_pm_restore_failed))
+			panic("whisky_ntmm: supervisor IBT state could not be restored after resume");
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block whisky_ibt_pm_notifier = {
+	.notifier_call = whisky_ibt_pm_notify,
+};
+
+static void whisky_ibt_mode_cleanup(void)
+{
+	/* Drain PM reapply before the hotplug teardown restores ownership. */
+	if (whisky_ibt_pm_notifier_registered) {
+		unregister_pm_notifier(&whisky_ibt_pm_notifier);
+		whisky_ibt_pm_notifier_registered = false;
+	}
+	if (whisky_ibt_hotplug_state >= 0) {
+		/* State removal synchronously invokes the CPU teardown callback. */
+		cpuhp_remove_state(whisky_ibt_hotplug_state);
+		whisky_ibt_hotplug_state = -1;
+	}
+	whisky_lcpb_cleanup();
+}
+
+static int whisky_ibt_mode_init(void)
+{
+	unsigned int changed_cpus = 0;
+	unsigned int cpu;
+	int result;
+
+	if (!whisky_ibt_mode)
+		return -EINVAL;
+	if (!strcmp(whisky_ibt_mode, "legacy_bitmap")) {
+		result = whisky_lcpb_initialize();
+		if (result) {
+			pr_err("whisky_ntmm: legacy bitmap initialization failed status=%d\n",
+			       result);
+			return result;
+		}
+		whisky_ibt_mode_legacy_bitmap = true;
+	} else if (!whisky_ibt_mode_off) {
+		return -EINVAL;
+	}
+	result = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+				   "whisky/ibt:online",
+				   whisky_ibt_cpu_online,
+				   whisky_ibt_cpu_offline);
+	if (result < 0) {
+		whisky_lcpb_cleanup();
+		return result;
+	}
+	whisky_ibt_hotplug_state = result;
+	result = register_pm_notifier(&whisky_ibt_pm_notifier);
+	if (result) {
+		whisky_ibt_mode_cleanup();
+		return result;
+	}
+	whisky_ibt_pm_notifier_registered = true;
+	cpus_read_lock();
+	for_each_online_cpu(cpu) {
+		if (per_cpu(whisky_ibt_was_enabled, cpu))
+			changed_cpus++;
+	}
+	cpus_read_unlock();
+	pr_info("whisky_ntmm: supervisor IBT %s mode active, changed on %u CPUs (kernel_ibt_config=%u cpu_ibt=%u)\n",
+		whisky_ibt_mode, changed_cpus,
+		IS_ENABLED(CONFIG_X86_KERNEL_IBT), boot_cpu_has(X86_FEATURE_IBT));
+	return 0;
+}
 
 static bool whisky_standalone_fs(void)
 {
@@ -1010,7 +1710,7 @@ static struct whisky_nt_kuser_shared_data whisky_nt_kuser_shared_data;
 static DEFINE_SPINLOCK(whisky_nt_kuser_shared_data_lock);
 static bool whisky_nt_kuser_kernel_mapping;
 static struct mm_struct *whisky_nt_kuser_kernel_mm;
-static struct mm_struct *whisky_nt_authoritative_init_mm;
+/* The authoritative init_mm root is resolved before CET mode initialization. */
 static unsigned int whisky_nt_kuser_mm_path;
 module_param_named(kuser_mm_path, whisky_nt_kuser_mm_path, uint, 0444);
 MODULE_PARM_DESC(kuser_mm_path,
@@ -1340,29 +2040,98 @@ struct whisky_nt_exec_range {
 
 static LIST_HEAD(whisky_nt_exec_ranges);
 static DEFINE_SPINLOCK(whisky_nt_exec_range_lock);
+/* Guarded by whisky_nt_exec_range_lock. Newly installed zero-backed-to-
+ * private mappings must not be used by another registration before the
+ * synchronous shootdown completes. Removals do not install mappings. */
+static bool whisky_lcpb_flush_pending;
 
-static void whisky_nt_exec_range_add(struct whisky_nt_exec_range *range,
-                                     void *base, size_t size)
+static int whisky_nt_exec_range_add(struct whisky_nt_exec_range *range,
+				    void *base, size_t size)
 {
-    unsigned long flags;
+	unsigned long flags;
+	unsigned long first;
+	unsigned long end;
+	unsigned long address;
+	bool can_flush = in_task() && preemptible();
+	bool page_tables_changed = false;
+	int result = 0;
 
-    range->base = (unsigned long)base;
-    range->size = size;
-    spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
+	if (!whisky_gs_window_available() && !whisky_ibt_mode_legacy_bitmap)
+		return 0;
+	if (!size || size > ULONG_MAX - (unsigned long)base)
+		return -EINVAL;
+	range->base = (unsigned long)base;
+	range->size = size;
+	first = round_down(range->base, PAGE_SIZE);
+	end = PAGE_ALIGN(range->base + size);
+	if (end < range->base + size) {
+		range->size = 0;
+		return -EINVAL;
+	}
+	spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
+	if (whisky_ibt_mode_legacy_bitmap) {
+		if (whisky_lcpb_flush_pending) {
+			result = -EAGAIN;
+			goto out;
+		}
+		result = whisky_lcpb_prepare_range(first, end, can_flush,
+						   &page_tables_changed);
+		if (page_tables_changed) {
+			whisky_lcpb_flush_pending = true;
+			spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
+			on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+			spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
+			whisky_lcpb_flush_pending = false;
+		}
+		/* Earlier successful installs can remain after a later failure.
+		 * They were synchronized above and carry no new eligibility. */
+		if (result)
+			goto out;
+	}
     list_add_tail(&range->node, &whisky_nt_exec_ranges);
-    spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
+	if (whisky_ibt_mode_legacy_bitmap)
+		for (address = first; address < end; address += PAGE_SIZE)
+			whisky_lcpb_set_address(address, true);
+out:
+	spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
+	if (result)
+		range->size = 0;
+	return result;
 }
 
 static void whisky_nt_exec_range_remove(struct whisky_nt_exec_range *range)
 {
-    unsigned long flags;
+	unsigned long flags;
+	unsigned long first;
+	unsigned long end;
+	unsigned long address;
 
-    if (!range->size)
-        return;
-    spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
-    list_del(&range->node);
-    range->size = 0;
-    spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
+	if (!range->size)
+		return;
+	first = round_down(range->base, PAGE_SIZE);
+	end = PAGE_ALIGN(range->base + range->size);
+	spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
+	list_del(&range->node);
+	if (whisky_ibt_mode_legacy_bitmap) {
+		for (address = first; address < end; address += PAGE_SIZE) {
+			struct whisky_nt_exec_range *other;
+			unsigned long other_end;
+			bool retained = false;
+
+			list_for_each_entry(other, &whisky_nt_exec_ranges, node) {
+				other_end = PAGE_ALIGN(other->base + other->size);
+				if (address >= round_down(other->base, PAGE_SIZE) &&
+				    address < other_end) {
+					retained = true;
+					break;
+				}
+			}
+			if (!retained)
+				whisky_lcpb_set_address(address, false);
+		}
+	}
+	range->size = 0;
+	spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
 }
 
 struct whisky_nt_io_mapping {
@@ -2394,9 +3163,19 @@ static void *whisky_nt_pool_allocate(u32 pool_type, size_t size, u32 tag)
         return NULL;
     }
     spin_unlock_irqrestore(&whisky_nt_pool_lock, flags);
-    if (whisky_gs_window_available() && whisky_nt_pool_is_executable(pool_type))
-        whisky_nt_exec_range_add(&allocation->executable,
-                                allocation->user_pointer, size);
+	if ((whisky_gs_window_available() || whisky_ibt_mode_legacy_bitmap) &&
+        whisky_nt_pool_is_executable(pool_type)) {
+        int range_result = whisky_nt_exec_range_add(
+            &allocation->executable, allocation->user_pointer, size);
+
+        if (range_result) {
+            spin_lock_irqsave(&whisky_nt_pool_lock, flags);
+            xa_erase(&whisky_nt_pool_allocations, allocation->index);
+            spin_unlock_irqrestore(&whisky_nt_pool_lock, flags);
+            whisky_nt_pool_release(allocation);
+            return NULL;
+        }
+    }
     if (tag == 0x4c627241U)
         pr_emerg("whisky_ntmm: Arbiter array allocate pointer=%px size=%zu type=%08x\n",
                  allocation->user_pointer, size, pool_type);
@@ -3650,10 +4429,16 @@ struct whisky_nt_import_record;
 struct whisky_pe_section_view;
 struct whisky_nt_callback_thunk {
     struct list_head node;
+    struct whisky_nt_exec_range executable;
     void *target;
     void *thunk;
     struct page *page;
     void *mapping;
+};
+
+struct whisky_nt_image_exec_range {
+    struct list_head node;
+    struct whisky_nt_exec_range range;
 };
 
 struct whisky_nt_kernel_unicode_string {
@@ -3665,6 +4450,8 @@ struct whisky_nt_kernel_unicode_string {
 
 struct whisky_nt_image {
     struct list_head node;
+    struct list_head executable_ranges;
+    struct whisky_nt_exec_range thunk_executable_range;
     struct rcu_head deferred_free_rcu;
     struct work_struct deferred_free_work;
     refcount_t refs;
@@ -3734,7 +4521,53 @@ struct whisky_nt_image {
     void *callback_thunk_mapping;
     struct list_head callback_thunk_dynamic;
     struct mutex callback_thunk_lock;
+    spinlock_t callback_thunk_dynamic_lock;
 };
+
+static int whisky_nt_image_register_executable_ranges(
+    struct whisky_nt_image *image)
+{
+    unsigned long first;
+
+    if (!image->executable_pages)
+        return 0;
+    first = find_first_bit(image->executable_pages, image->page_count);
+    while (first < image->page_count) {
+        struct whisky_nt_image_exec_range *owned;
+        unsigned long end = find_next_zero_bit(image->executable_pages,
+                                                image->page_count, first);
+        void *base = (u8 *)image->mapping + (first << PAGE_SHIFT);
+        size_t size = (end - first) << PAGE_SHIFT;
+        int result;
+
+        owned = kzalloc(sizeof(*owned), GFP_KERNEL);
+        if (!owned)
+            return -ENOMEM;
+        result = whisky_nt_exec_range_add(&owned->range, base, size);
+        if (result) {
+            kfree(owned);
+            return result;
+        }
+        list_add_tail(&owned->node, &image->executable_ranges);
+        first = find_next_bit(image->executable_pages, image->page_count,
+                              end);
+    }
+    return 0;
+}
+
+static void whisky_nt_image_unregister_executable_ranges(
+    struct whisky_nt_image *image)
+{
+    struct whisky_nt_image_exec_range *owned;
+    struct whisky_nt_image_exec_range *next;
+
+    list_for_each_entry_safe(owned, next, &image->executable_ranges, node) {
+        list_del(&owned->node);
+        whisky_nt_exec_range_remove(&owned->range);
+        kfree(owned);
+    }
+    whisky_nt_exec_range_remove(&image->thunk_executable_range);
+}
 
 struct whisky_nt_image_export {
     char *name;
@@ -4089,6 +4922,7 @@ static DEFINE_MUTEX(whisky_nt_interrupt_connections_lock);
 static LIST_HEAD(whisky_nt_interrupt_connections);
 
 void *whisky_nt_prepare_callback_target(void *target);
+void *whisky_nt_require_callback_target(void *target);
 static u8 whisky_nt_interrupt_invoke(
     struct whisky_nt_interrupt_connection *connection);
 
@@ -12304,7 +13138,6 @@ static int whisky_nt_ex_work_item_submit(
         whisky_nt_KeBugCheckEx(0xe4, 7,
                                (unsigned long)work_item,
                                (unsigned long)captured.worker_routine, 0);
-
     *fault_address = &work_item->parameter;
     if (copy_from_kernel_nofault(&captured.parameter, &work_item->parameter,
                                  sizeof(captured.parameter))) {
@@ -17993,7 +18826,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     void *timer, void *routine, void *context, u32 flags);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
     void *timer, s64 due_time, u64 period, const void *time_limit);
-static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer);
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer,
+                                                    const void *parameters);
 static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
     unsigned long *thread_handle, u32 desired_access,
     const struct whisky_nt_object_attributes_header *object_attributes,
@@ -18030,14 +18864,16 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     void *timer, void *routine, void *context, u32 flags);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
     void *timer, s64 due_time, u64 period, const void *time_limit);
-static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer);
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer,
+                                                    const void *parameters);
 static void *WHISKY_NT_MS_ABI whisky_nt_ExAllocateTimerInternal2(
     void *routine, void *context, const u16 *timer_type, u32 attributes);
 static void *WHISKY_NT_MS_ABI whisky_nt_ExAllocateTimer(
     void *routine, void *context, u32 attributes);
 static u8 WHISKY_NT_MS_ABI whisky_nt_ExSetTimer(
     void *timer, s64 due_time, s64 period, const void *time_limit);
-static u8 WHISKY_NT_MS_ABI whisky_nt_ExCancelTimer(void *timer, u8 wait);
+static u8 WHISKY_NT_MS_ABI whisky_nt_ExCancelTimer(void *timer,
+                                                   const void *parameters);
 static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
     void *timer, u8 cancel, u8 wait, void *delete_callback);
 static void whisky_nt_timer2_cleanup_image(struct whisky_nt_image *image);
@@ -21432,8 +22268,6 @@ struct whisky_nt_xstate_frame {
     struct whisky_task_context *previous_context;
     /* Reference held while translated PE code owns this execution frame. */
     struct whisky_nt_image *image;
-    u64 host_s_cet;
-    bool s_cet_saved;
     unsigned int suspend_depth;
     bool active;
     bool suspended;
@@ -21649,7 +22483,6 @@ static void whisky_nt_dpc_xstate_trace_record(
 
 static DEFINE_SPINLOCK(whisky_task_context_lock);
 static DEFINE_PER_CPU(struct whisky_nt_kprcb_layout *, whisky_nt_prcb_bank);
-static atomic_t whisky_nt_s_cet_probe_logged = ATOMIC_INIT(0);
 #define WHISKY_NT_INITIAL_KPRCB_MXCSR 0x1f80U
 
 static void whisky_nt_prcb_banks_cleanup(void)
@@ -22337,8 +23170,6 @@ static void whisky_nt_xstate_suspend(void)
             local_irq_save(flags);
             if (frame->cr8_saved)
                 whisky_nt_write_cr8(frame->host_cr8);
-            if (frame->s_cet_saved)
-                wrmsrq(0x6a2, frame->host_s_cet);
             whisky_nt_prcb_save_cpu_state(context);
             whisky_xstate_save_mask(frame->area, frame->mask);
             frame->suspended = true;
@@ -22515,7 +23346,6 @@ static __maybe_unused int whisky_nt_xstate_frame_begin(
     frame->extended_save = NULL;
     frame->previous_context = this_cpu_read(whisky_nt_active_context);
     frame->image = NULL;
-    frame->s_cet_saved = false;
     frame->active = true;
     frame->suspended = false;
     frame->fpu_hold_active = false;
@@ -22526,18 +23356,6 @@ static __maybe_unused int whisky_nt_xstate_frame_begin(
     WRITE_ONCE(context->driver_xstate, frame);
     kernel_fpu_begin_mask(KFPU_MXCSR);
     frame->fpu_hold_active = true;
-    if (boot_cpu_has(X86_FEATURE_IBT)) {
-        u64 active_s_cet;
-
-        rdmsrq(0x6a2, frame->host_s_cet);
-        frame->s_cet_saved = true;
-        if (!atomic_xchg(&whisky_nt_s_cet_probe_logged, 1)) {
-            rdmsrq(0x6a2, active_s_cet);
-            pr_emerg("whisky_ntmm: S_CET frame saved=%llx active=%llx IBT=%u\n",
-                     frame->host_s_cet, active_s_cet,
-                     !!(active_s_cet & BIT_ULL(2)));
-        }
-    }
     local_irq_save(flags);
     this_cpu_write(whisky_nt_active_context, context);
     whisky_nt_write_cr8(READ_ONCE(context->nt_irql));
@@ -22568,8 +23386,6 @@ static __maybe_unused void whisky_nt_xstate_frame_end(
         return;
     while (frame->extended_save)
         whisky_nt_pop_extended_state(frame);
-    if (frame->s_cet_saved)
-        wrmsrq(0x6a2, frame->host_s_cet);
     if (frame->cr8_saved)
         whisky_nt_write_cr8(frame->host_cr8);
     local_irq_save(flags);
@@ -23459,6 +24275,13 @@ static int whisky_pe_apply_thunk_permissions(struct whisky_nt_image *image)
                            image->thunk_mapped_size);
     on_each_cpu_cond_mask(NULL, whisky_tlb_callback, NULL, true,
                           cpu_online_mask);
+    if (!image->thunk_executable_range.size) {
+        result = whisky_nt_exec_range_add(&image->thunk_executable_range,
+                                           image->thunk_mapping,
+                                           image->thunk_mapped_size);
+        if (result)
+            return result;
+    }
     return 0;
 }
 
@@ -24187,6 +25010,22 @@ static int whisky_nt_compare_callback_thunk_targets(const void *left,
     return (left_rva > right_rva) - (left_rva < right_rva);
 }
 
+/* ENDBR64 followed by a direct branch preserves all incoming registers.
+ * Check reachability before writing any part of the 16-byte slot. */
+static bool whisky_emit_callback_thunk(u8 *code, const void *target)
+{
+    s64 displacement = (s64)(unsigned long)target -
+                       ((s64)(unsigned long)code + 9);
+
+    if (displacement < S32_MIN || displacement > S32_MAX)
+        return false;
+    put_unaligned_le32(0xfa1e0ff3, code);
+    code[4] = 0xe9;
+    put_unaligned_le32((s32)displacement, code + 5);
+    memset(code + 9, 0xcc, 7);
+    return true;
+}
+
 /* Prebuild IBT-safe thunks for GuardCF destinations and AMD64 runtime-function
  * entries while loading the image. Callback registration can then resolve any
  * ordinary function pointer without allocating in syscall/dispatch context. */
@@ -24298,20 +25137,10 @@ static int whisky_nt_build_callback_thunks(struct whisky_nt_image *image)
         u32 target_rva = target_rvas[index];
         void *target = (u8 *)image->mapping + target_rva;
         u8 *thunk = code + index * 16;
-        s64 displacement = (s64)(unsigned long)target -
-                           ((s64)(unsigned long)thunk + 9);
-
-        if (displacement < S32_MIN || displacement > S32_MAX) {
+        if (!whisky_emit_callback_thunk(thunk, target)) {
             kfree(target_rvas);
             return -ERANGE;
         }
-        thunk[0] = 0xf3;
-        thunk[1] = 0x0f;
-        thunk[2] = 0x1e;
-        thunk[3] = 0xfa;
-        thunk[4] = 0xe9;
-        put_unaligned_le32((s32)displacement, thunk + 5);
-        memset(thunk + 9, 0xcc, 7);
         image->callback_thunks[index] = (struct whisky_nt_callback_thunk){
             .target = target,
             .thunk = thunk,
@@ -24324,6 +25153,81 @@ static int whisky_nt_build_callback_thunks(struct whisky_nt_image *image)
     return 0;
 }
 
+static bool whisky_nt_static_callback_entry(const struct whisky_nt_image *image,
+                                             const void *target)
+{
+    unsigned long offset;
+
+    if (!image->callback_thunk_count)
+        return false;
+    offset = (unsigned long)target -
+             (unsigned long)image->callback_thunks[0].thunk;
+    return offset < (unsigned long)image->callback_thunk_count * 16 &&
+           !(offset % 16);
+}
+
+/* Entries outside the PE mapping inherit the owning image's rundown.
+ * The registration or active caller holds the execution lifetime. Only
+ * published entry points, never an address inside a slot, are callable. */
+static bool whisky_nt_auxiliary_callback_entry(struct whisky_nt_image *image,
+                                                const void *target)
+{
+    struct whisky_nt_callback_thunk *entry;
+    unsigned long offset;
+    unsigned long flags;
+    bool found = false;
+
+    if (!image->executable)
+        return false;
+    if (image->thunk_mapping) {
+        offset = (unsigned long)target - (unsigned long)image->thunk_mapping;
+        if (offset < (unsigned long)image->thunk_count *
+                         WHISKY_NT_IMPORT_THUNK_SIZE)
+            return !(offset % WHISKY_NT_IMPORT_THUNK_SIZE);
+    }
+    spin_lock_irqsave(&image->callback_thunk_dynamic_lock, flags);
+    list_for_each_entry(entry, &image->callback_thunk_dynamic, node) {
+        if (entry->thunk == target) {
+            found = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&image->callback_thunk_dynamic_lock, flags);
+    return found;
+}
+
+static bool whisky_nt_generated_callback_entry(const void *target)
+{
+    struct whisky_nt_image *image;
+    bool found = false;
+
+    rcu_read_lock();
+    list_for_each_entry_rcu(image, &whisky_nt_images, node) {
+        if (READ_ONCE(image->published) && !READ_ONCE(image->unloading) &&
+            whisky_nt_auxiliary_callback_entry(image, target)) {
+            found = true;
+            break;
+        }
+    }
+    rcu_read_unlock();
+    return found;
+}
+
+/* A module text address may be a return PC or the body of a sealed function.
+ * Check the complete landing instruction before accepting a native callback.
+ * Generated PE slots have separate ownership and boundary checks. */
+static bool whisky_nt_module_callback_entry(const void *target)
+{
+    unsigned long address = (unsigned long)target;
+
+    if (!within_module_mem_type(address, THIS_MODULE, MOD_TEXT))
+        return false;
+    if (!IS_ENABLED(CONFIG_X86_KERNEL_IBT) || !boot_cpu_has(X86_FEATURE_IBT))
+        return true;
+    return within_module_mem_type(address + sizeof(u32) - 1, THIS_MODULE, MOD_TEXT) &&
+           get_unaligned_le32(target) == 0xfa1e0ff3;
+}
+
 /* GuardCF entries are sorted by RVA during PE validation, so this immutable
  * map is safe to search in DPC and interrupt context without sleeping. */
 void *whisky_nt_prepare_callback_target(void *target)
@@ -24332,14 +25236,20 @@ void *whisky_nt_prepare_callback_target(void *target)
     struct whisky_nt_callback_thunk *entry;
     unsigned int low, high;
     u8 *code;
-    s64 displacement;
+    unsigned long flags;
     bool found = false;
 
     if (!target)
         return target;
     image = whisky_find_image_containing_get((unsigned long)target);
-    if (!image)
-        return target;
+    if (!image) {
+        /* Unknown addresses must not turn a failed image lookup (including
+         * a racing unload) into an unchecked native branch. */
+        if (whisky_nt_module_callback_entry(target) ||
+            whisky_nt_export_gateway_address(target))
+            return target;
+        return whisky_nt_generated_callback_entry(target) ? target : NULL;
+    }
     if (!image->executable || !image->executable_pages ||
         (unsigned long)target - (unsigned long)image->mapping >=
             image->mapped_size ||
@@ -24347,7 +25257,15 @@ void *whisky_nt_prepare_callback_target(void *target)
                    (unsigned long)image->mapping) >> PAGE_SHIFT,
                   image->executable_pages)) {
         whisky_image_put(image);
-        return target;
+        return NULL;
+    }
+    if ((unsigned long)target - (unsigned long)image->mapping >=
+        image->image_size) {
+        /* Switch landings restore dispatch-specific operands. Interior
+         * addresses and executable page padding are not callback slots. */
+        if (!whisky_nt_static_callback_entry(image, target))
+            target = NULL;
+        goto out_image;
     }
     low = 0;
     high = image->callback_thunk_count;
@@ -24368,79 +25286,92 @@ void *whisky_nt_prepare_callback_target(void *target)
         }
     }
     if (!found) {
-        /* Standalone FS publishes only byte-checked executable mappings. */
-        if (whisky_standalone_fs()) {
-            whisky_image_put(image);
-            return target;
-        }
-        if (in_atomic() || irqs_disabled()) {
-            pr_emerg("whisky_ntmm: callback thunk deferred target=%px image=%s base=%px rva=%lx entry=%x pdata=%u cfg=%u candidates=%u thunks=%u atomic=%u preempt=%x irqs=%u\n",
-                     target, image->module_name ?: "<unnamed>",
-                     image->mapping,
-                     (unsigned long)target - (unsigned long)image->mapping,
-                     image->entry_rva, image->exception_size / 12,
-                     image->guard_cf_count, image->callback_candidate_count,
-                     image->callback_thunk_count, in_atomic(),
-                     preempt_count(), irqs_disabled());
-            whisky_image_put(image);
-            return target;
-        }
-        mutex_lock(&image->callback_thunk_lock);
+        /* A dynamic thunk belongs to this image. Check its immutable target
+         * key under the short lock before deciding whether this IRQL can
+         * allocate a new one. The image reference pins the list and thunk. */
+        spin_lock_irqsave(&image->callback_thunk_dynamic_lock, flags);
         list_for_each_entry(entry, &image->callback_thunk_dynamic, node) {
             if (entry->target == target) {
                 target = entry->thunk;
-                mutex_unlock(&image->callback_thunk_lock);
-                whisky_image_put(image);
-                return target;
+                found = true;
+                break;
             }
         }
+        spin_unlock_irqrestore(&image->callback_thunk_dynamic_lock, flags);
+        if (found)
+            goto out_image;
+        if (in_atomic() || irqs_disabled()) {
+            target = NULL;
+            goto out_image;
+        }
+        mutex_lock(&image->callback_thunk_lock);
+        spin_lock_irqsave(&image->callback_thunk_dynamic_lock, flags);
+        list_for_each_entry(entry, &image->callback_thunk_dynamic, node) {
+            if (entry->target == target) {
+                target = entry->thunk;
+                spin_unlock_irqrestore(&image->callback_thunk_dynamic_lock,
+                                       flags);
+                mutex_unlock(&image->callback_thunk_lock);
+                goto out_image;
+            }
+        }
+        spin_unlock_irqrestore(&image->callback_thunk_dynamic_lock, flags);
         entry = kzalloc(sizeof(*entry), GFP_KERNEL);
         if (!entry) {
             pr_emerg("whisky_ntmm: callback thunk allocation failed target=%px image=%s\n",
                      target, image->module_name ?: "<unnamed>");
+            target = NULL;
             goto out_dynamic;
         }
         entry->page = alloc_page(GFP_KERNEL | __GFP_ZERO);
         if (!entry->page) {
             pr_emerg("whisky_ntmm: callback thunk page failed target=%px image=%s\n",
                      target, image->module_name ?: "<unnamed>");
+            target = NULL;
             goto free_dynamic_entry;
         }
         entry->mapping = vmap(&entry->page, 1, VM_MAP, PAGE_KERNEL);
         if (!entry->mapping) {
             pr_emerg("whisky_ntmm: callback thunk vmap failed target=%px image=%s\n",
                      target, image->module_name ?: "<unnamed>");
+            target = NULL;
             goto free_dynamic_page;
         }
         code = entry->mapping;
-        displacement = (s64)(unsigned long)target -
-                       ((s64)(unsigned long)code + 9);
-        if (displacement < S32_MIN || displacement > S32_MAX) {
-            pr_emerg("whisky_ntmm: callback thunk displacement failed target=%px mapping=%px delta=%lld image=%s\n",
-                     target, code, displacement,
-                     image->module_name ?: "<unnamed>");
+        if (!whisky_emit_callback_thunk(code, target)) {
+            target = NULL;
             goto free_dynamic_mapping;
         }
-        code[0] = 0xf3;
-        code[1] = 0x0f;
-        code[2] = 0x1e;
-        code[3] = 0xfa;
-        code[4] = 0xe9;
-        put_unaligned_le32((s32)displacement, code + 5);
-        memset(code + 9, 0xcc, PAGE_SIZE - 9);
+        memset(code + 16, 0xcc, PAGE_SIZE - 16);
+        if (!whisky_fs_code_covered(code, PAGE_SIZE)) {
+            target = NULL;
+            goto free_dynamic_mapping;
+        }
         if (whisky_nt_pool_set_mapping_protection(
                 entry->mapping, &entry->page, 1, PAGE_SIZE,
                 PAGE_KERNEL_ROX)) {
             pr_emerg("whisky_ntmm: callback thunk protection failed target=%px mapping=%px image=%s\n",
                      target, entry->mapping, image->module_name ?: "<unnamed>");
+            target = NULL;
+            goto free_dynamic_mapping;
+        }
+        if (whisky_nt_exec_range_add(&entry->executable, entry->mapping,
+                                     PAGE_SIZE)) {
+            target = NULL;
             goto free_dynamic_mapping;
         }
         entry->target = target;
         entry->thunk = code;
+        spin_lock_irqsave(&image->callback_thunk_dynamic_lock, flags);
         list_add_tail(&entry->node, &image->callback_thunk_dynamic);
+        spin_unlock_irqrestore(&image->callback_thunk_dynamic_lock, flags);
+        pr_debug("whisky_ntmm: published callback thunk image=%s rva=%lx\n",
+                 image->module_name ?: "<unnamed>",
+                 (unsigned long)target - (unsigned long)image->mapping);
         target = code;
         goto out_dynamic;
 free_dynamic_mapping:
+        whisky_nt_exec_range_remove(&entry->executable);
         vunmap(entry->mapping);
 free_dynamic_page:
         __free_page(entry->page);
@@ -24449,8 +25380,20 @@ free_dynamic_entry:
 out_dynamic:
         mutex_unlock(&image->callback_thunk_lock);
     }
+out_image:
     whisky_image_put(image);
     return target;
+}
+
+/* Assembly bridges have already entered the NT frame and have no common
+ * failure return type. Never transfer through an unresolved address. */
+void *whisky_nt_require_callback_target(void *target)
+{
+    void *prepared = whisky_nt_prepare_callback_target(target);
+
+    if (!prepared)
+        whisky_nt_bugcheck(0x139, (unsigned long)target);
+    return prepared;
 }
 
 static void whisky_release_image_dependencies(struct whisky_nt_image *image)
@@ -24475,6 +25418,7 @@ static void whisky_free_nt_image(struct whisky_nt_image *image)
 
     if (!image)
         return;
+    whisky_nt_image_unregister_executable_ranges(image);
     /* Admission can fail after some imports have already acquired provider
      * references. Successful unload releases these before the final put, but
      * failed loads reach this destructor directly. */
@@ -24497,6 +25441,7 @@ static void whisky_free_nt_image(struct whisky_nt_image *image)
     list_for_each_entry_safe(entry, next, &image->callback_thunk_dynamic,
                              node) {
         list_del(&entry->node);
+        whisky_nt_exec_range_remove(&entry->executable);
         vunmap(entry->mapping);
         __free_page(entry->page);
         kfree(entry);
@@ -24570,16 +25515,21 @@ static bool whisky_image_claim_callback(const void *callback,
     unsigned long flags;
 
     *owner = NULL;
-    if (!callback || within_module_mem_type(address, THIS_MODULE, MOD_TEXT) ||
+    if (!callback || whisky_nt_module_callback_entry(callback) ||
         whisky_nt_export_gateway_address(callback))
         return true;
     spin_lock_irqsave(&whisky_nt_image_callback_lock, flags);
     list_for_each_entry(image, &whisky_nt_images, node) {
         unsigned long base = (unsigned long)image->mapping;
 
-        if (address >= base && address - base < image->mapped_size &&
-            image->executable_pages &&
-            test_bit((address - base) >> PAGE_SHIFT, image->executable_pages)) {
+        bool mapped = address >= base && address - base < image->mapped_size;
+
+        if (mapped && (!image->executable_pages ||
+            !test_bit((address - base) >> PAGE_SHIFT, image->executable_pages) ||
+            (address - base >= image->image_size &&
+             !whisky_nt_static_callback_entry(image, callback))))
+            continue;
+        if (mapped || whisky_nt_auxiliary_callback_entry(image, callback)) {
             if (READ_ONCE(image->unloading)) {
                 struct whisky_task_context *context =
                     this_cpu_read(whisky_nt_active_context);
@@ -29624,8 +30574,15 @@ static void *whisky_nt_map_io_space(
     record->returned = (u8 *)mapping + offset;
     record->mapping = mapping;
     record->mapping_length = length;
-    if (executable)
-        whisky_nt_exec_range_add(&record->executable, mapping, length);
+    if (executable && whisky_nt_exec_range_add(&record->executable,
+                                                mapping, length)) {
+        vunmap(mapping);
+        while (record->page_count)
+            put_page(record->pages[--record->page_count]);
+        kfree(record->pages);
+        kfree(record);
+        return NULL;
+    }
     mutex_lock(&whisky_nt_io_mapping_lock);
     list_add_tail(&record->node, &whisky_nt_io_mappings);
     mutex_unlock(&whisky_nt_io_mapping_lock);
@@ -35309,8 +36266,6 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeDpc(
         whisky_nt_bugcheck(0x139, (unsigned long)deferred_routine);
     }
     state->callback_image = callback_image;
-    if (deferred_routine && whisky_nt_pool_current_irql() < 2)
-        (void)whisky_nt_prepare_callback_target(deferred_routine);
     spin_lock_irqsave(&whisky_nt_dpc_lock, flags);
     list_for_each_entry(old, &whisky_nt_dpc_states, node) {
         if (old->dpc != dpc)
@@ -35929,34 +36884,45 @@ static void whisky_nt_timer2_work(struct work_struct *work)
 {
     struct whisky_nt_timer2_state *state =
         container_of(work, struct whisky_nt_timer2_state, callback_work);
+    unsigned long flags;
+    bool retiring;
 
     whisky_nt_timer2_run_callback(state);
 
-    spin_lock_bh(&state->lock);
-    if (state->delete_pending) {
+    spin_lock_irqsave(&state->lock, flags);
+    retiring = state->delete_pending;
+    if (retiring)
         state->stopping = true;
-        spin_unlock_bh(&state->lock);
+    spin_unlock_irqrestore(&state->lock, flags);
+    if (retiring)
         queue_work(system_unbound_wq, &state->delete_work);
-        return;
-    }
-    if (!state->stopping && state->period_100ns) {
-        state->armed = true;
-        whisky_nt_timer2_start_relative_locked(state, state->period_100ns);
-    }
-    spin_unlock_bh(&state->lock);
 }
 
 static enum hrtimer_restart whisky_nt_timer2_expired(struct hrtimer *timer)
 {
     struct whisky_nt_timer2_state *state =
         container_of(timer, struct whisky_nt_timer2_state, host_timer);
+    enum hrtimer_restart restart = HRTIMER_NORESTART;
 
     spin_lock(&state->lock);
-    state->armed = false;
-    if (!state->stopping)
+    if (state->armed && !state->stopping) {
+        /* KiExpireTimer2 at RVA 0x2e027f reinserts a periodic timer before
+         * invoking its routine. Advance from the old deadline so callback
+         * latency does not become part of the period. */
+        if (state->period_100ns && !state->delete_pending) {
+            hrtimer_set_expires(timer, hrtimer_get_softexpires(timer));
+            hrtimer_forward_now(timer, ns_to_ktime(
+                whisky_nt_timer2_ns_from_100ns(state->period_100ns)));
+            hrtimer_set_expires_range_ns(timer, hrtimer_get_expires(timer),
+                whisky_nt_timer2_ns_from_100ns(state->range_100ns));
+            restart = HRTIMER_RESTART;
+        } else {
+            state->armed = false;
+        }
         schedule_work(&state->callback_work);
+    }
     spin_unlock(&state->lock);
-    return HRTIMER_NORESTART;
+    return restart;
 }
 
 static struct whisky_nt_timer2_state *whisky_nt_timer2_find_locked(void *timer)
@@ -36114,6 +37080,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
             break;
     if (index == ARRAY_SIZE(scheduler_table))
         whisky_nt_bugcheck(0xA, flags);
+    whisky_nt_xstate_suspend();
     owner_image = whisky_find_image_containing_get((unsigned long)timer);
     if (!owner_image)
         whisky_nt_bugcheck(0xA, (unsigned long)timer);
@@ -36121,8 +37088,6 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
         whisky_image_put(owner_image);
         whisky_nt_bugcheck(0xA, (unsigned long)routine);
     }
-    if (routine && whisky_nt_pool_current_irql() < 2)
-        (void)whisky_nt_prepare_callback_target(routine);
 
     mutex_lock(&whisky_nt_timer2_lock);
     old = whisky_nt_timer2_find_locked(timer);
@@ -36143,6 +37108,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     if (!state) {
         whisky_image_release_callback(callback_image);
         whisky_image_put(owner_image);
+        whisky_nt_xstate_resume();
         return;
     }
     INIT_LIST_HEAD(&state->node);
@@ -36173,6 +37139,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     mutex_lock(&whisky_nt_timer2_lock);
     list_add_tail(&state->node, &whisky_nt_timer2_states);
     mutex_unlock(&whisky_nt_timer2_lock);
+    whisky_nt_xstate_resume();
 }
 
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
@@ -36180,6 +37147,7 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
 {
     struct whisky_nt_timer2_state *state;
     bool was_armed;
+    unsigned long flags;
     u64 delay_100ns;
     s64 maximum_delay_100ns = 0;
 
@@ -36187,13 +37155,15 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
         maximum_delay_100ns = READ_ONCE(
             *(const s64 *)((const u8 *)time_limit + 8));
 
+    whisky_nt_xstate_suspend();
     mutex_lock(&whisky_nt_timer2_lock);
     state = whisky_nt_timer2_find_locked(timer);
     if (!state) {
         mutex_unlock(&whisky_nt_timer2_lock);
+        whisky_nt_xstate_resume();
         return 0;
     }
-    spin_lock_bh(&state->lock);
+    spin_lock_irqsave(&state->lock, flags);
     was_armed = state->armed;
     state->due_time_100ns = due_time;
     state->period_100ns = period;
@@ -36202,30 +37172,37 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
     delay_100ns = whisky_nt_timer2_due_delay_100ns(due_time);
     state->armed = true;
     whisky_nt_timer2_start_relative_locked(state, delay_100ns);
-    spin_unlock_bh(&state->lock);
+    spin_unlock_irqrestore(&state->lock, flags);
     mutex_unlock(&whisky_nt_timer2_lock);
+    whisky_nt_xstate_resume();
     return was_armed;
 }
 
-static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer)
+/* KeCancelTimer2 (RVA 0x33c240) removes an armed timer. It need not
+ * drain an already dispatched callback and may run inside that callback.
+ * Serialize disarm against rearm and retirement while the list owns state. */
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer2(void *timer,
+                                                    const void *parameters)
 {
     struct whisky_nt_timer2_state *state;
-    bool was_armed;
+    bool was_armed = false;
+    unsigned long flags;
 
+    /* This target does not consume the optional cancellation parameters. */
+    (void)parameters;
+    whisky_nt_xstate_suspend();
     mutex_lock(&whisky_nt_timer2_lock);
     state = whisky_nt_timer2_find_locked(timer);
-    if (!state) {
-        mutex_unlock(&whisky_nt_timer2_lock);
-        return 0;
+    if (state) {
+        spin_lock_irqsave(&state->lock, flags);
+        was_armed = state->armed;
+        state->armed = false;
+        state->period_100ns = 0;
+        spin_unlock_irqrestore(&state->lock, flags);
+        hrtimer_cancel(&state->host_timer);
     }
-    spin_lock_bh(&state->lock);
-    was_armed = state->armed;
-    state->armed = false;
-    state->period_100ns = 0;
-    spin_unlock_bh(&state->lock);
     mutex_unlock(&whisky_nt_timer2_lock);
-    hrtimer_cancel(&state->host_timer);
-    cancel_work_sync(&state->callback_work);
+    whisky_nt_xstate_resume();
     return was_armed;
 }
 
@@ -36245,19 +37222,11 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_ExSetTimer(
     return whisky_nt_KeSetTimer2(timer, due_time, (u64)period, time_limit);
 }
 
-static u8 WHISKY_NT_MS_ABI whisky_nt_ExCancelTimer(void *timer, u8 wait)
+static u8 WHISKY_NT_MS_ABI whisky_nt_ExCancelTimer(void *timer,
+                                                   const void *parameters)
 {
-    struct whisky_nt_timer2_state *state;
-    u8 armed = whisky_nt_KeCancelTimer2(timer);
-
-    if (!wait)
-        return armed;
-    mutex_lock(&whisky_nt_timer2_lock);
-    state = whisky_nt_timer2_find_locked(timer);
-    mutex_unlock(&whisky_nt_timer2_lock);
-    if (state)
-        flush_work(&state->callback_work);
-    return armed;
+    /* Windows 19041.2965 forwards RDX unchanged at RVA 0x33bfab. */
+    return whisky_nt_KeCancelTimer2(timer, parameters);
 }
 
 static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
@@ -36265,6 +37234,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
 {
     struct whisky_nt_timer2_state *state;
     struct whisky_nt_image *completion_image = NULL;
+    unsigned long flags;
     u32 completion_version = 0;
     void *completion_routine = NULL;
     void *completion_context = NULL;
@@ -36294,7 +37264,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
         return;
     }
     list_del_init(&state->node);
-    spin_lock_bh(&state->lock);
+    spin_lock_irqsave(&state->lock, flags);
     state->stopping = !!cancel;
     state->delete_pending = true;
     state->delete_cancel = !!cancel;
@@ -36304,7 +37274,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
         state->delete_callback_image = completion_image;
         completion_image = NULL;
     }
-    spin_unlock_bh(&state->lock);
+    spin_unlock_irqrestore(&state->lock, flags);
     mutex_unlock(&whisky_nt_timer2_lock);
 
     if (wait)
@@ -36326,6 +37296,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExDeleteTimer(
 static void whisky_nt_timer2_cleanup_image(struct whisky_nt_image *image)
 {
     struct whisky_nt_timer2_state *state, *next;
+    unsigned long flags;
     LIST_HEAD(retired);
 
     mutex_lock(&whisky_nt_timer2_lock);
@@ -36333,10 +37304,10 @@ static void whisky_nt_timer2_cleanup_image(struct whisky_nt_image *image)
         if (image && state->owner_image != image)
             continue;
         list_del_init(&state->node);
-        spin_lock_bh(&state->lock);
+        spin_lock_irqsave(&state->lock, flags);
         state->stopping = true;
         state->armed = false;
-        spin_unlock_bh(&state->lock);
+        spin_unlock_irqrestore(&state->lock, flags);
         list_add_tail(&state->node, &retired);
     }
     mutex_unlock(&whisky_nt_timer2_lock);
@@ -40349,6 +41320,7 @@ static void whisky_nt_export_gateways_cleanup(void)
 
     smp_store_release(&whisky_nt_export_gateways_ready, false);
     memset(whisky_nt_export_gateways, 0, sizeof(whisky_nt_export_gateways));
+    whisky_nt_exec_range_remove(&image->thunk_executable_range);
     if (image->thunk_mapping)
         vunmap(image->thunk_mapping);
     for (unsigned int index = 0;
@@ -40612,8 +41584,11 @@ static int whisky_pe_bind_imports(struct whisky_nt_image *image,
                     target == (void *)whisky_guard_check_icall ||
                     target == (void *)whisky_guard_dispatch_icall;
 
-                if (native_image_target)
+                if (native_image_target) {
                     target = whisky_nt_prepare_callback_target(target);
+                    if (!target)
+                        return -ENOEXEC;
+                }
 
                 if (whisky_pe_create_import_thunk(image, target,
                                                   native_image_target,
@@ -40902,7 +41877,9 @@ static int whisky_load_nt_image(const struct whisky_ntmm_pe_load *request,
     }
     INIT_WORK(&image->deferred_free_work, whisky_deferred_free_nt_image);
     INIT_LIST_HEAD(&image->callback_thunk_dynamic);
+    INIT_LIST_HEAD(&image->executable_ranges);
     mutex_init(&image->callback_thunk_lock);
+    spin_lock_init(&image->callback_thunk_dynamic_lock);
     refcount_set(&image->refs, 1);
     image->export_provider = !!(request->flags & WHISKY_NTMM_PE_EXPORT_PROVIDER);
     result = whisky_copy_module_name(request, &image->module_name);
@@ -41117,6 +42094,9 @@ static int whisky_load_nt_image(const struct whisky_ntmm_pe_load *request,
                         image->module_name ?: "<unnamed>");
             goto out_image;
         }
+        result = whisky_nt_image_register_executable_ranges(image);
+        if (result)
+            goto out_image;
     }
     if (image->executable && READ_ONCE(whisky_pool_diagnostics))
         pr_info("whisky_ntmm: callback thunk image=%s base=%px exception=%u guard_cf=%u candidates=%u thunks=%u\n",
@@ -42582,6 +43562,10 @@ static u32 whisky_nt_CmRegisterCallbackEx_impl(
         return WHISKY_NT_STATUS_INVALID_PARAMETER_4;
     }
     callback->callback_target = whisky_nt_prepare_callback_target(routine);
+    if (!callback->callback_target) {
+        whisky_registry_callback_put(callback);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
     if (callback->callback_image) {
         u8 target_bytes[4] = {};
         unsigned long target_address = (unsigned long)routine;
@@ -42594,7 +43578,7 @@ static u32 whisky_nt_CmRegisterCallbackEx_impl(
                  routine, callback->callback_target,
                  callback->callback_image->module_name ?: "<unnamed>",
                  target_address - image_base, in_atomic(), preempt_count(),
-                 irqs_disabled(), sizeof(target_bytes), target_bytes,
+                 irqs_disabled(), (int)sizeof(target_bytes), target_bytes,
                  callback->callback_image->callback_thunk_count);
     }
     mutex_lock(&whisky_nt_native_lock);
@@ -45130,6 +46114,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoRegisterPriorityCallback(
     registration->callback_image = callback_image;
     registration->callback = callback;
     registration->callback_target = whisky_nt_prepare_callback_target(callback);
+    if (!registration->callback_target) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto release_registration;
+    }
 
     mutex_lock(&whisky_nt_native_lock);
     if (driver_object->native_unloading ||
@@ -48233,12 +49221,21 @@ static void *whisky_nt_map_mdl_pin(struct whisky_nt_mdl_meta *meta, u32 priority
     alias->index = index;
     alias->page_count = count;
     refcount_set(&alias->refs, 1);
-    meta->mapping = alias;
     mapping = (u8 *)whisky_nt_system_pte_base + (index << PAGE_SHIFT);
-    if (whisky_gs_window_available() &&
-        !(priority & WHISKY_NT_MDL_MAPPING_NO_EXECUTE))
-        whisky_nt_exec_range_add(&alias->executable, mapping,
-                                 count << PAGE_SHIFT);
+	if ((whisky_gs_window_available() || whisky_ibt_mode_legacy_bitmap) &&
+        !(priority & WHISKY_NT_MDL_MAPPING_NO_EXECUTE)) {
+        int range_result = whisky_nt_exec_range_add(
+            &alias->executable, mapping, count << PAGE_SHIFT);
+
+        if (range_result) {
+            for (unsigned long i = 0; i < count; ++i)
+                set_pte(whisky_nt_system_ptes[index + i], __pte(0));
+            whisky_nt_flush_kernel_tlb(NULL);
+            whisky_mdl_release_mapping(&alias->release_work);
+            return ERR_PTR(range_result);
+        }
+    }
+    meta->mapping = alias;
     return mapping;
 
 no_slots:
@@ -53319,6 +54316,11 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeSynchronizeExecution(
         whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
     }
     target = whisky_nt_prepare_callback_target(routine);
+    if (!target) {
+        whisky_image_release_callback(image);
+        whisky_nt_xstate_resume();
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES);
+    }
     whisky_nt_xstate_resume();
     if (interrupt->synchronize_irql) {
         old_irql = whisky_nt_KeAcquireInterruptSpinLock(interrupt);
@@ -62403,10 +63405,14 @@ static void whisky_nt_timer2_run_callback(struct whisky_nt_timer2_state *state)
     struct whisky_nt_xstate_frame frame = {};
     struct whisky_nt_image *callback_image = NULL;
     unsigned long flags;
+    void *callback_target;
 
     if (!state->routine || !whisky_image_claim_callback(state->routine,
                                                          &callback_image))
         return;
+    /* Both timer types run on callback_work. Resolve under the callback
+     * claim while the worker may still sleep, before entering the NT frame. */
+    callback_target = whisky_nt_require_callback_target(state->routine);
     context = whisky_alloc_task_context();
     if (!context)
         goto release_callback;
@@ -62432,10 +63438,10 @@ static void whisky_nt_timer2_run_callback(struct whisky_nt_timer2_state *state)
         unsigned int depth = whisky_nt_callback_enter();
 
         if (state->allocated_timer)
-            whisky_call_nt_timer(state->routine, state->timer_object,
+            whisky_call_nt_timer(callback_target, state->timer_object,
                                  state->context);
         else
-            whisky_call_nt_dpc(state->routine, state->timer_object,
+            whisky_call_nt_dpc(callback_target, state->timer_object,
                                state->context, NULL, NULL);
         whisky_nt_callback_leave(depth);
     }
@@ -62502,6 +63508,9 @@ static void whisky_nt_work_item_run(struct work_struct *work)
     struct whisky_nt_image *execution_image = READ_ONCE(item->callback_image);
     struct whisky_nt_object *device_reference = NULL;
     void *routine = READ_ONCE(item->routine);
+    /* Resolve the captured submission while it still owns the image and
+     * before clearing queued. The submitting CPU can be at DISPATCH_LEVEL. */
+    void *callback_target = whisky_nt_require_callback_target(routine);
     void *device = READ_ONCE(item->device);
     void *callback_context = READ_ONCE(item->context);
     bool executive = READ_ONCE(item->executive);
@@ -62576,11 +63585,12 @@ static void whisky_nt_work_item_run(struct work_struct *work)
         unsigned int depth = whisky_nt_callback_enter();
 
         if (executive)
-            whisky_call_nt_ex_work_item(routine, callback_context);
+            whisky_call_nt_ex_work_item(callback_target, callback_context);
         else if (io_extended)
-            whisky_call_nt_callback(routine, callback_context, item, device);
+            whisky_call_nt_callback(callback_target, callback_context,
+                                    item, device);
         else
-            whisky_call_nt_work_item(routine, device, callback_context);
+            whisky_call_nt_work_item(callback_target, device, callback_context);
         if (pooled) {
             struct whisky_nt_system_thread *thread = context->thread_object->native_body;
             struct whisky_nt_kthread_layout *tcb = &thread->target.tcb;
@@ -62632,9 +63642,13 @@ static void whisky_nt_dpc_run_callback(struct whisky_nt_dpc_state *state,
     struct whisky_nt_image *callback_image = NULL;
     unsigned long flags;
     unsigned int callback_preempt_count;
+    void *callback_target;
 
     if (!whisky_image_claim_callback(state->routine, &callback_image))
         return;
+    /* The queue holds active_callbacks across this worker. Resolve cold
+     * destinations before the NT frame disables preemption and raises IRQL. */
+    callback_target = whisky_nt_require_callback_target(state->routine);
     context = whisky_alloc_task_context();
     if (!context)
         goto release_callback;
@@ -62673,7 +63687,7 @@ static void whisky_nt_dpc_run_callback(struct whisky_nt_dpc_state *state,
                     current->comm, task_pid_nr(current),
                     raw_smp_processor_id());
         }
-        whisky_call_nt_dpc(state->routine, state->dpc, state->context,
+        whisky_call_nt_dpc(callback_target, state->dpc, state->context,
                            argument1, argument2);
         whisky_nt_callback_leave(depth);
         if (callback_image && callback_image->module_name &&
@@ -63036,8 +64050,7 @@ void whisky_nt_native_callback_enter(void *storage, const void *target)
     frame = context ? READ_ONCE(context->driver_xstate) : NULL;
     active = frame && frame->active && !frame->suspended;
     rcu_read_unlock();
-    if (active || (!context &&
-        within_module_mem_type((unsigned long)target, THIS_MODULE, MOD_TEXT)))
+    if (active || (!context && whisky_nt_module_callback_entry(target)))
         return;
     memset(scope, 0, sizeof(*scope));
     if (in_atomic() || irqs_disabled() ||
@@ -65316,7 +66329,7 @@ static u64 WHISKY_NT_MS_ABI whisky_nt_KeIpiGenericCall(void *routine, u64 argume
     rcu_read_unlock();
     if (!whisky_image_claim_callback(routine, &image))
         whisky_nt_bugcheck(0x139, (unsigned long)routine);
-    whisky_nt_prepare_callback_target(routine);
+    routine = whisky_nt_require_callback_target(routine);
     preempt_disable();
     whisky_nt_xstate_suspend();
     caller = smp_processor_id();
@@ -67921,29 +68934,21 @@ static struct miscdevice whisky_ntmm_device = {
     .mode = 0600,
 };
 
-static void whisky_nt_check_supervisor_cet(void *blocked)
-{
-    u64 cet;
-
-    if ((__read_cr4() & X86_CR4_CET) &&
-        (rdmsrq_safe(MSR_IA32_S_CET, &cet) || (cet & CET_SHSTK_EN)))
-        WRITE_ONCE(*(bool *)blocked, true);
-}
-
 static int __init whisky_ntmm_init(void)
 {
     struct timespec64 boot_time;
-    bool unsupported_cet = false;
     int result;
 
     if (strcmp(whisky_gs_mode, "native") && strcmp(whisky_gs_mode, "translated"))
         return -EINVAL;
-    cpus_read_lock();
-    on_each_cpu(whisky_nt_check_supervisor_cet, &unsupported_cet, true);
-    cpus_read_unlock();
-    if (READ_ONCE(unsupported_cet)) {
-        pr_info("whisky_ntmm: supervisor shadow stack configuration is unsupported\n");
-        return -EOPNOTSUPP;
+    if (!whisky_ibt_mode)
+        return -EINVAL;
+    if (!strcmp(whisky_ibt_mode, "legacy_bitmap")) {
+        whisky_ibt_mode_legacy_bitmap = true;
+    } else if (!strcmp(whisky_ibt_mode, "off")) {
+        whisky_ibt_mode_off = true;
+    } else {
+        return -EINVAL;
     }
     whisky_translate_gs = !strcmp(whisky_gs_mode, "translated");
     /* A fixed anchor keeps the same leader's creation time stable if its
@@ -68126,15 +69131,21 @@ static int __init whisky_ntmm_init(void)
     if (result < 0)
         goto stop_ipi;
     whisky_nt_cache_hotplug_state = result;
-    result = misc_register(&whisky_ntmm_device);
+    result = whisky_ibt_mode_init();
     if (result)
         goto stop_cache_hotplug;
+    result = misc_register(&whisky_ntmm_device);
+    if (result)
+        goto stop_ibt_mode;
     WRITE_ONCE(whisky_wmi_registration_ready, true);
     whisky_nt_schedule_bug_probe_init();
     pr_info("whisky_ntmm: loaded, shared PFN=%lu\n",
             page_to_pfn(whisky_shared_pages[0]));
     return 0;
 
+stop_ibt_mode:
+    whisky_ibt_mode_cleanup();
+    goto stop_cache_hotplug;
 stop_pnp_worker:
     whisky_nt_pnp_stop_target_worker();
     whisky_nt_executive_stop_worker(&whisky_nt_pnp_action_worker);
@@ -68356,6 +69367,7 @@ static void __exit whisky_ntmm_exit(void)
     whisky_nt_prcb_banks_cleanup();
     kfree(whisky_nls_upcase);
     whisky_gs_window_destroy();
+    whisky_ibt_mode_cleanup();
     pr_info("whisky_ntmm: unloaded\n");
 }
 

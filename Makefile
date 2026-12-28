@@ -41,11 +41,24 @@ gs-standalone-semantic-test:
 provider-graph-test:
 	$(CC) -O2 -Wall -Wextra -I. provider_graph_test.c -o provider_graph_test
 
+# Keep the provider's import identity and GuardCF metadata identical in
+# both builds. The second fixture needs Windows-style entries without ENDBR.
+define link_import_provider
+	lld-link /dll /noentry /subsystem:native /nodefaultlib /machine:x64 /guard:cf /export:ProviderSelect,@20 /export:KeGetCurrentIrql,@7 /export:ProviderOrdinal,@19,noname /implib:$(1)module_import_provider_test.lib /out:$(1)module_import_provider_test.dll $(1)module_import_provider_test.obj module_import_cfg.obj
+endef
+
 module-import-semantic-test:
-	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c module_import_provider_test.c -o module_import_provider_test.obj
-	lld-link /dll /noentry /subsystem:native /nodefaultlib /machine:x64 /export:KeGetCurrentIrql,@7 /export:ProviderOrdinal,@19,noname /implib:module_import_provider_test.lib /out:module_import_provider_test.dll module_import_provider_test.obj
-	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c module_import_semantic_test.c -o module_import_semantic_test.obj
-	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 module_import_semantic_test.obj module_import_provider_test.lib /out:module_import_semantic_test.sys
+	clang -target x86_64-pc-windows-msvc -c pdc_power_cfg_fixture.S -o module_import_cfg.obj
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -Xclang -cfguard -c module_import_provider_test.c -o module_import_provider_test.obj
+	$(call link_import_provider,)
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -Xclang -cfguard -c module_import_semantic_test.c -o module_import_semantic_test.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /guard:cf module_import_cfg.obj module_import_semantic_test.obj module_import_provider_test.lib /out:module_import_semantic_test.sys
+
+.PHONY: module-import-ibt-test
+module-import-ibt-test: module-import-semantic-test provider-graph-test
+	mkdir -p no-endbr
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -Xclang -cfguard -c module_import_provider_test.c -o no-endbr/module_import_provider_test.obj
+	$(call link_import_provider,no-endbr/)
 
 .PHONY: security-acl-test security-acl-semantic-test
 .PHONY: object-security-semantic-test
@@ -233,7 +246,7 @@ dispatcher-semantic-test:
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 dispatcher_semantic_test.obj ntoskrnl_dispatch_test.lib /out:dispatcher_semantic_test.sys
 
 dispatcher-graph-test:
-	$(CC) -O2 -Wall -Wextra -pthread -I. ../dispatcher_graph_test.c -o dispatcher_graph_test
+	$(CC) -O2 -Wall -Wextra -pthread -I. dispatcher_graph_test.c -o dispatcher_graph_test
 
 mdl-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -c mdl_semantic_test.c -o mdl_semantic_test.obj

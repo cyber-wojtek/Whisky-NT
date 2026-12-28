@@ -4,3 +4,6 @@ EXPORTS
     KeSetTimer2
     KeCancelTimer2
     KeGetCurrentIrql
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject

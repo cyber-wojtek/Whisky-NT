@@ -111,7 +111,7 @@ static int test_module_imports(const char *provider_path, const char *consumer_p
     }
     if (stage(fd, consumer_path, consumer_name, WHISKY_NTMM_PE_KERNEL_IMAGE |
               WHISKY_NTMM_PE_ALLOW_UNRESOLVED, &absent) ||
-        absent.image.import_count != 2 || absent.image.unresolved_imports != 2 ||
+        absent.image.import_count != 3 || absent.image.unresolved_imports != 3 ||
         absent.image.executable) {
         fprintf(stderr, "missing provider resolved an import\n");
         goto out;
@@ -121,10 +121,21 @@ static int test_module_imports(const char *provider_path, const char *consumer_p
               &provider) || !provider.image.executable ||
         stage(fd, consumer_path, consumer_name, WHISKY_NTMM_PE_KERNEL_IMAGE |
               WHISKY_NTMM_PE_EXECUTABLE, &consumer) ||
-        consumer.image.resolved_imports != 2 || !consumer.image.executable) {
+        consumer.image.resolved_imports != 3 || !consumer.image.executable) {
         fprintf(stderr, "named and ordinal imports did not resolve\n");
         goto out;
     }
+    if (!provider.image.guard_cf_table_validated ||
+        !provider.image.guard_cf_targets_installed ||
+        provider.image.guard_cf_count < 2 ||
+        !consumer.image.guard_cf_table_validated ||
+        !consumer.image.guard_cf_targets_installed ||
+        !consumer.image.guard_cf_count) {
+        fprintf(stderr, "GuardCF provider or consumer is missing active targets\n");
+        goto out;
+    }
+    printf("GuardCF installed provider=%u consumer=%u\n",
+           provider.image.guard_cf_count, consumer.image.guard_cf_count);
     errno = 0;
     unload_result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &provider.image.image_id);
     if (unload_result != -1 || errno != EBUSY) {
@@ -195,7 +206,7 @@ out:
     free(absent.data);
     close(fd);
     if (!result)
-        puts("PASS module-qualified name and ordinal imports and provider lifetime");
+        puts("PASS module-qualified name and ordinal imports, guarded calls, tail dispatch and provider lifetime");
     return result;
 }
 

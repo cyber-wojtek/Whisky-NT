@@ -76,7 +76,7 @@
         /* The validated target may be an unmodified PE entry without
          * ENDBR64. Convert it to an image-owned ENDBR/direct-jump thunk. */
         movq    0x30(%rsp), %rdi
-        call    whisky_nt_prepare_callback_target
+        call    whisky_nt_require_callback_target
         /* Preserve the helper result as the restored RAX target. */
         movq    %rax, 0x30(%rsp)
         movl    $0xc0000100, %ecx
@@ -93,8 +93,8 @@
         popq    %rax
         popq    %r12
         /* The callback target has been converted to an image-owned
-         * ENDBR64 landing pad. Keep the indirect transfer ordinary so host
-         * IBT and shadow-stack tracking remain enabled. */
-        jmp     *%rax
+         * ENDBR64 landing pad. Use the same indirect branch policy as
+         * the host kernel and retain the guest caller's return address. */
+        JMP_NOSPEC rax
         SYM_FUNC_END(whisky_guard_dispatch_icall)
 STACK_FRAME_NON_STANDARD whisky_guard_dispatch_icall

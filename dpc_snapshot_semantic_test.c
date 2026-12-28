@@ -44,7 +44,18 @@ static void removed_callback(void *object, void *context, void *a, void *b)
 {
     ++removed_calls;
 }
-static void priority_callback(void *object,void *context,void *a,void *b)
+/* A leaf entry selected by image-relative metadata, with neither a
+ * runtime-function record nor an absolute relocation to the entry. */
+extern const uint8_t __ImageBase;
+extern const uint32_t priority_rva;
+__asm__(".section .rdata,\"dr\"\n"
+        ".p2align 2\n"
+        "priority_rva: .rva priority_entry\n"
+        ".text\n"
+        ".p2align 4\n"
+        "priority_entry: jmp priority_callback\n");
+
+__attribute__((used)) static void priority_callback(void *object,void *context,void *a,void *b)
 {
     uint32_t index=__atomic_fetch_add(&priority_count,1,__ATOMIC_RELAXED);
     if (index<3)
@@ -70,12 +81,18 @@ int32_t DriverEntry(void *driver, struct unicode_string *path)
 
         KeInitializeEvent(event, 0, 0);
         KeInitializeEvent(default_event, 0, 0);
+        uint8_t registration_irql;
+        void *priority_entry = (void *)((uintptr_t)&__ImageBase + priority_rva);
+
+        KeRaiseIrql(2, &registration_irql);
         KeInitializeDpc(dpc, (void *)callback, 0);
         KeInitializeDpc(default_dpc, (void *)default_callback, 0);
         KeInitializeDpc(removed_dpc, (void *)removed_callback, 0);
+        for (uint32_t index = 0; index < 3; ++index)
+            KeInitializeDpc(priority_dpcs[index], priority_entry,
+                            (void *)(uintptr_t)(index + 1));
+        KeLowerIrql(registration_irql);
         for (uint32_t index=0;index<3;++index) {
-            KeInitializeDpc(priority_dpcs[index],(void *)priority_callback,
-                            (void *)(uintptr_t)(index+1));
             KeSetTargetProcessorDpc(priority_dpcs[index],0);
             KeSetImportanceDpc(priority_dpcs[index],index);
             if (priority_dpcs[index][1]!=index)

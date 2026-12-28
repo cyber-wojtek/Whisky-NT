@@ -111,12 +111,14 @@ static void *whisky_nt_get_bus_dma_adapter(
     if (interface->get_dma_adapter &&
         whisky_image_claim_callback(interface->get_dma_adapter, &get_image)) {
         routine = whisky_nt_prepare_callback_target(interface->get_dma_adapter);
-        depth = whisky_nt_callback_enter();
-        adapter = whisky_call_nt_get_dma_adapter(
-            routine, interface->context, description, map_registers);
-        whisky_nt_callback_leave(depth);
+        if (routine) {
+            depth = whisky_nt_callback_enter();
+            adapter = whisky_call_nt_get_dma_adapter(
+                routine, interface->context, description, map_registers);
+            whisky_nt_callback_leave(depth);
+        }
     }
-    routine = whisky_nt_prepare_callback_target(interface->dereference);
+    routine = whisky_nt_require_callback_target(interface->dereference);
     depth = whisky_nt_callback_enter();
     whisky_call_nt_ex_work_item(routine, interface->context);
     whisky_nt_callback_leave(depth);

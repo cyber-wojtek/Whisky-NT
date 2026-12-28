@@ -57,7 +57,7 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 	movq %rsp, %rbp
 	andq $-16, %rsp
 	subq $0x120, %rsp
-	/* RAX carries the wrapper continuation until the common frame starts. */
+	/* Preserve the incoming stack argument for the metrics wrapper. */
 	movq %rax, 0x90(%rsp)
 	movq %r10, 0x98(%rsp)
 	movq %r11, 0x70(%rsp)
@@ -79,7 +79,7 @@ SYM_FUNC_END(whisky_xstate_store_ymm6)
 	call whisky_nt_native_fs_prepare
 	movq %rax, 0x48(%rsp)
 	movq 0x70(%rsp), %rdi
-	call whisky_nt_prepare_callback_target
+	call whisky_nt_require_callback_target
 	movq %rax, 0x70(%rsp)
 	movq 0x40(%rsp), %r11
 	testq %r11, %r11
@@ -186,24 +186,17 @@ SYM_FUNC_START(whisky_nt_capture_import_caller)
 	RET
 SYM_FUNC_END(whisky_nt_capture_import_caller)
 
-/* Transfer to a validated Windows target without requiring an ENDBR64 at
- * the unmodified PE entry point.  Leave the wrapper continuation as the
- * target's return address, exactly as the historical push/ret sequence did. */
+/* The aligned frame already reserves Microsoft shadow space and stack
+ * arguments. A real CALL also records the continuation on the shadow stack. */
 .macro WHISKY_NT_TRANSFER
-	movq %rax, 0x90(%rsp)
-	pushq 0x90(%rsp)
-	.byte 0x3e
-	jmp *%r11
+	CALL_NOSPEC r11
 .endm
 
-/* Enter a foreign Microsoft-ABI target without an IBT-checked indirect call. */
 SYM_FUNC_START(whisky_call_nt_driver_entry)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_driver_entry)
 STACK_FRAME_NON_STANDARD whisky_call_nt_driver_entry
@@ -212,9 +205,7 @@ SYM_FUNC_START(whisky_call_nt_system_thread_start)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_system_thread_start)
 STACK_FRAME_NON_STANDARD whisky_call_nt_system_thread_start
@@ -227,9 +218,7 @@ SYM_FUNC_START(whisky_call_nt_dpc)
 	movq %r10, %r9
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_dpc)
 STACK_FRAME_NON_STANDARD whisky_call_nt_dpc
@@ -240,9 +229,7 @@ SYM_FUNC_START(whisky_call_nt_lookaside_allocate)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_lookaside_allocate)
 STACK_FRAME_NON_STANDARD whisky_call_nt_lookaside_allocate
@@ -252,9 +239,7 @@ SYM_FUNC_START(whisky_call_nt_driver_reinitialization)
     movl %ecx, %r8d
     movq %rsi, %rcx
     WHISKY_NT_CALL_FRAME 0x20
-    leaq 1f(%rip), %rax
     WHISKY_NT_TRANSFER
-1:
     WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_driver_reinitialization)
 STACK_FRAME_NON_STANDARD whisky_call_nt_driver_reinitialization
@@ -267,9 +252,7 @@ SYM_FUNC_START(whisky_call_nt_apc_kernel)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x30
 	movq %r10, 0x20(%rsp)
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_kernel)
 STACK_FRAME_NON_STANDARD whisky_call_nt_apc_kernel
@@ -280,9 +263,7 @@ SYM_FUNC_START(whisky_call_nt_apc_normal)
 	movq %rsi, %rcx
 	movq %rax, %r8
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_normal)
 STACK_FRAME_NON_STANDARD whisky_call_nt_apc_normal
@@ -291,9 +272,7 @@ SYM_FUNC_START(whisky_call_nt_apc_rundown)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_apc_rundown)
 STACK_FRAME_NON_STANDARD whisky_call_nt_apc_rundown
@@ -312,9 +291,7 @@ SYM_FUNC_START(whisky_call_nt_em_callback)
 	movq %r10, 0x28(%rsp)
 	movq 64(%rbp), %r10
 	movq %r10, 0x30(%rsp)
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_em_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_em_callback
@@ -324,9 +301,7 @@ SYM_FUNC_START(whisky_call_nt_completion)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_completion)
 STACK_FRAME_NON_STANDARD whisky_call_nt_completion
@@ -336,9 +311,7 @@ SYM_FUNC_START(whisky_call_nt_notification)
 	movq %rdx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_notification)
 STACK_FRAME_NON_STANDARD whisky_call_nt_notification
@@ -348,9 +321,7 @@ SYM_FUNC_START(whisky_call_nt_registry_callback)
 	movq %rdx, %r8
 	movl %esi, %edx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_registry_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_registry_callback
@@ -361,9 +332,7 @@ SYM_FUNC_START(whisky_call_nt_run_once)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_run_once)
 STACK_FRAME_NON_STANDARD whisky_call_nt_run_once
@@ -374,9 +343,7 @@ SYM_FUNC_START(whisky_call_nt_get_dma_adapter)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_get_dma_adapter)
 STACK_FRAME_NON_STANDARD whisky_call_nt_get_dma_adapter
@@ -389,9 +356,7 @@ SYM_FUNC_START(whisky_call_nt_callback)
 	movq %rsi, %rdx
 	movq %r9, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_callback
@@ -403,9 +368,7 @@ SYM_FUNC_START(whisky_call_nt_power_setting_callback)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_power_setting_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_power_setting_callback
@@ -421,7 +384,7 @@ SYM_FUNC_START(whisky_call_nt_power_completion)
 	WHISKY_NT_CALL_FRAME 0x30
 	subq $0x30, %rsp
 	movq %r10, 0x20(%rsp)
-	call *%r11
+	CALL_NOSPEC r11
 	addq $0x30, %rsp
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_power_completion)
@@ -434,9 +397,7 @@ SYM_FUNC_START(whisky_call_nt_priority_callback)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_priority_callback)
 STACK_FRAME_NON_STANDARD whisky_call_nt_priority_callback
@@ -462,7 +423,7 @@ SYM_FUNC_START(whisky_call_nt_security_method)
 	movq %rax, 0x38(%rsp)
 	movq 0x40(%r10), %rax
 	movq %rax, 0x40(%rsp)
-	call *%r11
+	CALL_NOSPEC r11
 	addq $0x50, %rsp
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_security_method)
@@ -475,9 +436,7 @@ SYM_FUNC_START(whisky_call_nt_timer)
 	movq %rsi, %rcx
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_timer)
 STACK_FRAME_NON_STANDARD whisky_call_nt_timer
@@ -487,9 +446,7 @@ SYM_FUNC_START(whisky_call_nt_work_item)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_work_item)
 STACK_FRAME_NON_STANDARD whisky_call_nt_work_item
@@ -499,9 +456,7 @@ SYM_FUNC_START(whisky_call_nt_ex_work_item)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_ex_work_item)
 STACK_FRAME_NON_STANDARD whisky_call_nt_ex_work_item
@@ -511,9 +466,7 @@ SYM_FUNC_START(whisky_call_nt_boolean_context)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_boolean_context)
 STACK_FRAME_NON_STANDARD whisky_call_nt_boolean_context
@@ -523,9 +476,7 @@ SYM_FUNC_START(whisky_call_nt_range_boolean)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_range_boolean)
 STACK_FRAME_NON_STANDARD whisky_call_nt_range_boolean
@@ -536,9 +487,7 @@ SYM_FUNC_START(whisky_call_nt_dispatch)
 	movq %rdx, %r10
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_dispatch)
 STACK_FRAME_NON_STANDARD whisky_call_nt_dispatch
@@ -552,7 +501,7 @@ SYM_FUNC_START(whisky_call_nt_interrupt)
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
 	subq $0x20, %rsp
-	call *%r11
+	CALL_NOSPEC r11
 	addq $0x20, %rsp
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_interrupt)
@@ -563,7 +512,7 @@ SYM_FUNC_START(whisky_call_nt_synchronize)
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
 	subq $0x20, %rsp
-	call *%r11
+	CALL_NOSPEC r11
 	addq $0x20, %rsp
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_synchronize)
@@ -574,9 +523,7 @@ SYM_FUNC_START(whisky_call_nt_cancel)
 	movq %rsi, %rcx
 	movq %rdx, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_cancel)
 STACK_FRAME_NON_STANDARD whisky_call_nt_cancel
@@ -595,14 +542,12 @@ SYM_FUNC_START(whisky_call_nt_registry_query)
 	movq %r10, %r8
 	movq %rax, %rcx
 	WHISKY_NT_CALL_FRAME 0x30
-	/* After the two RET-stack pushes the callback sees rsp+0x28 and
+	/* After CALL the callback sees rsp+0x28 and
 	 * rsp+0x30 as its fifth and sixth Microsoft ABI arguments. */
 	movq %rsi, 0x20(%rsp)
 	movq 0x38(%rbp), %rax
 	movq %rax, 0x28(%rsp)
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_registry_query)
 STACK_FRAME_NON_STANDARD whisky_call_nt_registry_query
@@ -615,9 +560,7 @@ SYM_FUNC_START(whisky_call_nt_extension)
 	movq %r9, 0x20(%rsp)
 	movq %r8, %r9
 	movq %r10, %r8
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_extension)
 STACK_FRAME_NON_STANDARD whisky_call_nt_extension
@@ -630,9 +573,7 @@ SYM_FUNC_START(whisky_call_nt_compare)
 	movq %rsi, %rcx
 	movq %r10, %rdx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_compare)
 STACK_FRAME_NON_STANDARD whisky_call_nt_compare
@@ -641,9 +582,7 @@ SYM_FUNC_START(whisky_call_nt_avl_allocate)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_avl_allocate)
 STACK_FRAME_NON_STANDARD whisky_call_nt_avl_allocate
@@ -652,9 +591,7 @@ SYM_FUNC_START(whisky_call_nt_avl_free)
 	movq %rdi, %r11
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_avl_free)
 STACK_FRAME_NON_STANDARD whisky_call_nt_avl_free
@@ -772,9 +709,7 @@ SYM_FUNC_START(whisky_call_nt_query_resources)
 	movq %rcx, %r8
 	movq %rsi, %rcx
 	WHISKY_NT_CALL_FRAME 0x20
-	leaq 1f(%rip), %rax
 	WHISKY_NT_TRANSFER
-1:
 	WHISKY_NT_RETURN_FRAME
 SYM_FUNC_END(whisky_call_nt_query_resources)
 STACK_FRAME_NON_STANDARD whisky_call_nt_query_resources

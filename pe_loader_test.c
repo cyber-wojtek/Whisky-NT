@@ -134,6 +134,68 @@ invalid_image:
     return -1;
 }
 
+/* Use the successful load's verified table RVA, and only corrupt a private
+ * copy. The first entry must not designate the non-executable PE header. */
+static int expect_guard_data_rejected(int fd, const unsigned char *image,
+                                      size_t size,
+                                      const struct whisky_ntmm_pe_load *loaded)
+{
+    struct whisky_ntmm_pe_load bad = {
+        .size = size,
+        .flags = loaded->flags,
+        .module_name = loaded->module_name,
+        .module_name_length = loaded->module_name_length,
+    };
+    uint64_t table = loaded->guard_cf_table_rva;
+    size_t pe, sections, count;
+
+    if (!loaded->guard_cf_count)
+        return 0;
+    if (size < 64 || (pe = read_le32(image + 0x3c)) > size || size - pe < 24)
+        return -1;
+    count = read_le16(image + pe + 6);
+    sections = pe + 24 + read_le16(image + pe + 20);
+    if (sections > size || count > (size - sections) / 40)
+        return -1;
+
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned char *section = image + sections + i * 40;
+        uint32_t base = read_le32(section + 12);
+        uint32_t length = read_le32(section + 16);
+        uint32_t raw = read_le32(section + 20);
+        uint64_t offset;
+        unsigned char *copy;
+        int result, error;
+
+        if (table < base || table - base >= length)
+            continue;
+        offset = raw + (table - base);
+        if (length - (table - base) < 4 || offset > size || size - offset < 4)
+            return -1;
+        copy = malloc(size);
+        if (!copy)
+            return -1;
+        memcpy(copy, image, size);
+        write_le32(copy + offset, 0);
+        bad.image = (uintptr_t)copy;
+        errno = 0;
+        result = ioctl(fd, WHISKY_NTMM_PE_LOAD, &bad);
+        error = errno;
+        free(copy);
+        if (result == 0 && bad.image_id)
+            ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &bad.image_id);
+        if (result != -1 || error != EINVAL || bad.image_id) {
+            fprintf(stderr, "GuardCF header target result=%d errno=%d id=%" PRIu64 "\n",
+                    result, error, (uint64_t)bad.image_id);
+            return -1;
+        }
+        puts("PASS GuardCF header target rejected before publication");
+        return 0;
+    }
+    fprintf(stderr, "cannot locate GuardCF table in file-backed sections\n");
+    return -1;
+}
+
 int main(int argc, char **argv)
 {
     struct whisky_ntmm_pe_load request;
@@ -301,6 +363,18 @@ int main(int argc, char **argv)
         free(image);
         return 1;
     }
+    result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &request.image_id);
+    if (result < 0) {
+        fprintf(stderr, "PE_UNLOAD failed: %s (%d)\n", strerror(errno), errno);
+        close(fd);
+        free(image);
+        return 1;
+    }
+    if (expect_guard_data_rejected(fd, image, size, &request)) {
+        close(fd);
+        free(image);
+        return 1;
+    }
     printf("PASS image_id=%" PRIu64 " base=0x%" PRIx64
            " entry_rva=0x%" PRIx64 " size=0x%" PRIx64
            " imports=%u resolved=%u unresolved=%u executable=%u cookie_initialized=%u "
@@ -316,13 +390,6 @@ int main(int argc, char **argv)
            request.guard_cf_table_validated,
            request.guard_cf_targets_installed, request.ibt_landing_count,
            request.machine);
-    result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &request.image_id);
-    if (result < 0) {
-        fprintf(stderr, "PE_UNLOAD failed: %s (%d)\n", strerror(errno), errno);
-        close(fd);
-        free(image);
-        return 1;
-    }
     close(fd);
     free(image);
     return 0;

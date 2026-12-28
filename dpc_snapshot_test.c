@@ -6,6 +6,8 @@
 #include <linux/prctl.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,9 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 static uint64_t image_id;
+static pthread_barrier_t delivery_start;
+static atomic_uint active_runners;
+static atomic_uint completed_runners;
 struct runner {
     int cpu;
     uint16_t role;
@@ -24,6 +29,23 @@ struct runner {
     uint64_t object;
     struct runner **retired;
 };
+static bool delivery_runner(const struct runner *r)
+{
+    return r->role == 'H' || r->role == 'P';
+}
+
+/* Even a setup failure must release the other CPU and the probe thread. */
+static void enter_delivery(const struct runner *r)
+{
+    if (!delivery_runner(r))
+        return;
+    if (r->status)
+        atomic_fetch_add(&completed_runners, 1);
+    else
+        atomic_fetch_add(&active_runners, 1);
+    pthread_barrier_wait(&delivery_start);
+}
+
 static void *run(void *argument)
 {
     struct runner *r = argument;
@@ -33,6 +55,7 @@ static void *run(void *argument)
     CPU_SET(r->cpu, &mask);
     if (sched_setaffinity(0, sizeof(mask), &mask)) {
         r->status = 1;
+        enter_delivery(r);
         return NULL;
     }
     int fd = open("/dev/whisky_ntmm", O_RDWR | O_CLOEXEC);
@@ -42,6 +65,11 @@ static void *run(void *argument)
         prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_EXCLUSIVE_ON,
               (unsigned long)gateway, 4096UL, (unsigned long)&selector)) {
         r->status = 2;
+        if (gateway != MAP_FAILED)
+            munmap(gateway, 4096);
+        if (fd >= 0)
+            close(fd);
+        enter_delivery(r);
         return NULL;
     }
     struct whisky_ntmm_registration registration = {
@@ -69,7 +97,8 @@ static void *run(void *argument)
     };
     if (ioctl(fd, WHISKY_NTMM_REGISTER, &registration))
         r->status = 3;
-    else {
+    enter_delivery(r);
+    if (!r->status) {
         typedef long (*gateway_fn)(long, long, long, long, long, long, long);
         selector = SYSCALL_DISPATCH_FILTER_BLOCK;
         long result = 0;
@@ -95,6 +124,10 @@ static void *run(void *argument)
                                           (long)&start, 0, 0, 0);
         }
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (delivery_runner(r)) {
+            atomic_fetch_sub(&active_runners, 1);
+            atomic_fetch_add(&completed_runners, 1);
+        }
         r->status = result ? 4 : start.entry_status;
         r->object = start.driver_object;
         if (ioctl(fd, WHISKY_NTMM_UNREGISTER))
@@ -132,15 +165,42 @@ int main(int argc, char **argv)
     struct runner holder = {.cpu = 0, .role = 'H'};
     struct runner producer = {.cpu = 1, .role = 'P'};
     run(&setup);
+    if (!setup.status) {
+        int result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &image_id);
+        if (result != -1 || errno != EBUSY) {
+            fprintf(stderr, "expected busy image after DPC setup, rc=%d errno=%d\n",
+                    result, errno);
+            return 1;
+        }
+        puts("DPC registered image unload rejected with EBUSY");
+    }
     pthread_t a, b;
-    if (setup.status || pthread_create(&a, NULL, run, &holder) ||
+    if (setup.status || pthread_barrier_init(&delivery_start, NULL, 3) ||
+        pthread_create(&a, NULL, run, &holder) ||
         pthread_create(&b, NULL, run, &producer))
         return 1;
+    pthread_barrier_wait(&delivery_start);
+    unsigned int busy = 0;
+    int bad_unload = 0;
+    while (atomic_load(&completed_runners) != 2 && busy < 128) {
+        if (!atomic_load(&active_runners))
+            break;
+        if (ioctl(fd, WHISKY_NTMM_PE_UNLOAD, &image_id) != -1 || errno != EBUSY) {
+            fprintf(stderr, "unexpected PE unload during delivery: errno=%d\n", errno);
+            bad_unload = 1;
+            break;
+        }
+        ++busy;
+        usleep(10000);
+    }
     pthread_join(a, NULL);
     pthread_join(b, NULL);
+    pthread_barrier_destroy(&delivery_start);
+    printf("DPC unload probes while runners active=%u\n", busy);
     printf("DPC snapshot setup=%08x holder=%08x producer=%08x\n",
            setup.status, holder.status, producer.status);
-    int failed = setup.status || holder.status || producer.status;
+    int failed = setup.status || holder.status || producer.status ||
+                 bad_unload || !busy;
     struct runner *all[] = {&producer, &holder, &setup};
     struct runner cleanup = {.cpu = 1, .retired = all};
     run(&cleanup);

@@ -228,7 +228,6 @@ static NTSTATUS test_physical_alias(void *mdl)
 static NTSTATUS test_executable_alias(void)
 {
     static const UCHAR kpcr_load_code[] = {
-        0xf3, 0x0f, 0x1e, 0xfa,             /* ENDBR64 */
         0x65, 0x48, 0x8b, 0x04, 0x25,       /* MOV RAX, GS:[disp32] */
         0x18, 0, 0, 0,
         0xc3,                               /* RET */
@@ -244,6 +243,9 @@ static NTSTATUS test_executable_alias(void)
     if (!mdl)
         return (NTSTATUS)0xc0012203;
     for (unsigned int index = 0; index < sizeof(kpcr_load_code); ++index)
+        if (source[index] != 0)
+            return (NTSTATUS)0xc0012206;
+    for (unsigned int index = 0; index < sizeof(kpcr_load_code); ++index)
         source[index] = kpcr_load_code[index];
     MmProbeAndLockPages(mdl, 0, 0);
     routine = MmGetSystemAddressForMdlSafe(mdl, 0x80000000U);
@@ -258,15 +260,22 @@ static NTSTATUS test_executable_alias(void)
         goto unmap;
     }
 
-    source[9] = 0x20;
+    source[5] = 0x20;
     __asm__ volatile("cpuid" : "+a"(cpuid_leaf) : : "rbx", "rcx", "rdx", "memory");
     __asm__ volatile("movq %%gs:0x20, %0" : "=r"(prcb));
-    if (!prcb || routine() != prcb || io_routine() != prcb)
+    if (!prcb || routine() != prcb || io_routine() != prcb) {
         status = (NTSTATUS)0xc0012205;
+    }
+    for (unsigned int index = 0; index < sizeof(kpcr_load_code); ++index)
+        if (source[index] != (index == 5 ? 0x20 : kpcr_load_code[index]))
+            status = (NTSTATUS)0xc0012207;
 
 unmap:
     if (io_routine)
         MmUnmapIoSpace((void *)io_routine, sizeof(kpcr_load_code));
+    for (unsigned int index = 0; index < sizeof(kpcr_load_code); ++index)
+        if (source[index] != (index == 5 ? 0x20 : kpcr_load_code[index]))
+            status = (NTSTATUS)0xc0012207;
     MmUnlockPages(mdl);
     IoFreeMdl(mdl);
     return status;

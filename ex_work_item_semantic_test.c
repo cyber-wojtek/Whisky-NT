@@ -146,6 +146,35 @@ static void after_drain_worker(void *context)
     atomic_increment(&fallback_completed);
 }
 
+static volatile int32_t resubmitted;
+static volatile int32_t original_returning;
+static void *resubmit_item;
+
+static void second_submission(void *device, void *context, void *item)
+{
+    if (item != resubmit_item || context != &resubmitted ||
+        device != device_object || KeGetCurrentIrql() != 0)
+        atomic_increment(&callback_errors);
+    IoFreeWorkItem(item);
+    atomic_increment(&resubmitted);
+}
+
+static void first_submission(void *device, void *context)
+{
+    void *thread = KeGetCurrentThread();
+    void *item = resubmit_item;
+    uint8_t previous = KeRaiseIrqlToDpcLevel();
+
+    IoQueueWorkItemEx(item, second_submission, 0x30, (void *)&resubmitted);
+    KeLowerIrql(previous);
+    /* The other worker may free the item before this invocation returns. */
+    if (!wait_for_count(&resubmitted, 1) || device != device_object ||
+        context != &original_returning || KeGetCurrentThread() != thread ||
+        KeGetCurrentIrql() != 0)
+        atomic_increment(&callback_errors);
+    atomic_increment(&original_returning);
+}
+
 static void io_worker(void *device, void *context)
 {
     void *thread = KeGetCurrentThread();
@@ -266,6 +295,17 @@ drain:
         return result;
     if (atomic_load(&callback_errors) || atomic_load(&fallback_calls) != 8)
         return (int32_t)0xe01b0006;
+
+    atomic_store(&resubmitted, 0);
+    atomic_store(&original_returning, 0);
+    resubmit_item = IoAllocateWorkItem(device_object);
+    if (!resubmit_item)
+        return (int32_t)0xe01b0017;
+    IoQueueWorkItem(resubmit_item, first_submission, 0x30,
+                    (void *)&original_returning);
+    if (!wait_for_count(&original_returning, 1) ||
+        atomic_load(&resubmitted) != 1 || atomic_load(&callback_errors))
+        return (int32_t)0xe01b0018;
 
     after_drain_item.flink = NULL;
     after_drain_item.blink = stale_blink;
