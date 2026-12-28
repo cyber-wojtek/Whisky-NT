@@ -474,21 +474,30 @@ static NTSTATUS test_fast_detach(DRIVER_OBJECT *driver)
 {
     const void **fast_io = (const void **)((unsigned char *)driver + 0x50);
     const void *previous_fast_io = *fast_io;
-    void *previous_device;
-    unsigned char *lower, *upper;
-    void *lower_reference;
+    void *anchor = 0;
+    unsigned char *lower = 0, *upper = 0;
+    void *lower_reference = 0;
     NTSTATUS status = 0;
 
-    if (IoCreateDevice(driver, 0, 0, 0x22, 0, 0, (void **)&lower) < 0 ||
-        IoCreateDevice(driver, 0, 0, 0x22, 0, 0, (void **)&upper) < 0)
-        return (NTSTATUS)0xc0010078;
-    previous_device = *(void **)(lower + 0x10);
+    /* Older delete-pending devices may leave the driver list asynchronously.
+     * Keep the predecessor in this test alive across the fast detach. */
+    if (IoCreateDevice(driver, 0, 0, 0x22, 0, 0, &anchor) < 0 ||
+        IoCreateDevice(driver, 0, 0, 0x22, 0, 0, (void **)&lower) < 0 ||
+        IoCreateDevice(driver, 0, 0, 0x22, 0, 0, (void **)&upper) < 0) {
+        status = (NTSTATUS)0xc0010078;
+        goto done;
+    }
     *(ULONG *)(lower + 0x30) &= ~0x80ul;
-    if (IoAttachDeviceToDeviceStack(upper, lower) != lower)
-        return (NTSTATUS)0xc0010079;
+    if (IoAttachDeviceToDeviceStack(upper, lower) != lower) {
+        status = (NTSTATUS)0xc0010079;
+        goto done;
+    }
     lower_reference = IoGetDeviceAttachmentBaseRef(upper);
-    if (lower_reference != lower)
-        return (NTSTATUS)0xc001007a;
+    if (lower_reference != lower) {
+        IoDetachDevice(lower);
+        status = (NTSTATUS)0xc001007a;
+        goto done;
+    }
 
     *fast_io = &fast_detach_table;
     IoDeleteDevice(lower);
@@ -501,13 +510,22 @@ static NTSTATUS test_fast_detach(DRIVER_OBJECT *driver)
         status = (NTSTATUS)0xc001008a;
     else if (*(void **)(lower + 0x18))
         status = (NTSTATUS)0xc001008b;
-    else if (*(void **)(upper + 0x10) != previous_device)
+    else if (*(void **)(upper + 0x10) != anchor)
         status = (NTSTATUS)0xc001008c;
     else if (*(ULONG *)(lower + 4))
         status = (NTSTATUS)0xc001008d;
-    IoDeleteDevice(upper);
-    if (ObfDereferenceObject(lower_reference))
-        status = (NTSTATUS)0xc001007c;
+    if (*(void **)(lower + 0x18))
+        IoDetachDevice(lower);
+    lower = 0;
+done:
+    if (upper)
+        IoDeleteDevice(upper);
+    if (lower)
+        IoDeleteDevice(lower);
+    if (anchor)
+        IoDeleteDevice(anchor);
+    if (lower_reference && ObfDereferenceObject(lower_reference) && !status)
+        return (NTSTATUS)0xc001007c;
     return status;
 }
 

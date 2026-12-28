@@ -3,6 +3,9 @@
 typedef int32_t NTSTATUS;
 __declspec(dllimport) uint64_t KeIpiGenericCall(uint64_t (*)(uint64_t), uint64_t);
 __declspec(dllimport) uint32_t KeGetCurrentProcessorNumberEx(void *);
+__declspec(dllimport) uint64_t KeQueryGroupAffinity(uint16_t group);
+__declspec(dllimport) void KeSetSystemAffinityThread(uint64_t mask);
+__declspec(dllimport) void KeRevertToUserAffinityThread(void);
 __declspec(dllimport) uint32_t KeQueryActiveProcessorCountEx(uint16_t);
 struct processor_number { uint16_t group; uint8_t number, reserved; };
 struct group_affinity { uint64_t mask; uint16_t group, reserved[3]; };
@@ -108,7 +111,7 @@ static uint64_t callback(uint64_t argument)
 static void hold_native_context(void *argument)
 {
     uint64_t sentinel = UINT64_C(0x7654321012345678);
-    (void)argument;
+    KeSetSystemAffinityThread((uintptr_t)argument);
     holder.thread = KeGetCurrentThread();
     KeSetEvent(holder.ready, 0, 0);
     /* KeSetEvent crosses a scheduling boundary. Publish the CPU only after
@@ -127,6 +130,7 @@ static void hold_native_context(void *argument)
     }
     if (KeGetCurrentThread() != holder.thread || KeGetCurrentIrql())
         ++holder.errors;
+    KeRevertToUserAffinityThread();
     PsTerminateSystemThread(0);
 }
 
@@ -142,6 +146,9 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         0xc3,                               /* RET */
     };
     const uint32_t code_tag = 0x4977744e;
+    uint32_t caller_cpu;
+    uint64_t caller_mask;
+    uint64_t holder_mask;
     volatile uint8_t *code = 0;
     NTSTATUS status;
 
@@ -152,19 +159,31 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     *(void **)((uint8_t *)driver + 0x68) = (void *)unload;
     if (relocation_anchor != unload)
         return (NTSTATUS)0xc0020a00;
-    if (KeQueryActiveProcessorCountEx(0xffff) < 2)
+    caller_cpu = KeGetCurrentProcessorNumberEx(0);
+    if (caller_cpu >= 64)
         return (NTSTATUS)0xc0020a02;
+    caller_mask = UINT64_C(1) << caller_cpu;
+    holder_mask = KeQueryGroupAffinity(0) & ~caller_mask;
+    if (!holder_mask)
+        return (NTSTATUS)0xc0020a02;
+    /* Keep the non-preemptible holder on a peer. Otherwise it can start on
+     * the caller's CPU while the caller is crossing a scheduling boundary. */
+    holder_mask &= -holder_mask;
+    KeSetSystemAffinityThread(caller_mask);
     holder.stop = holder.errors = holder.running = 0;
     KeInitializeEvent(holder.ready, 0, 0);
     KeInitializeEvent(scheduling_event, 0, 0);
     status = PsCreateSystemThread(&handle, 0x1fffff, 0, 0, 0,
-                                  hold_native_context, 0);
-    if (status < 0)
+                                  hold_native_context, (void *)(uintptr_t)holder_mask);
+    if (status < 0) {
+        KeRevertToUserAffinityThread();
         return status;
+    }
     status = ObReferenceObjectByHandle(handle, 0x100000, 0, 0, &thread, 0);
     if (status < 0) {
         holder.stop = 1;
         ZwClose(handle);
+        KeRevertToUserAffinityThread();
         return status;
     }
     status = KeWaitForSingleObject(holder.ready, 0, 0, 0, 0);
@@ -222,5 +241,6 @@ cleanup:
         status = (NTSTATUS)0xc0020a03;
     ObfDereferenceObject(thread);
     ZwClose(handle);
+    KeRevertToUserAffinityThread();
     return status;
 }

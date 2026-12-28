@@ -24,3 +24,6 @@ EXPORTS
     KeGetProcessorIndexFromNumber
     KeProcessorGroupAffinity
     KeQueryMaximumProcessorCountEx
+    KeQueryGroupAffinity
+    KeSetSystemAffinityThread
+    KeRevertToUserAffinityThread
