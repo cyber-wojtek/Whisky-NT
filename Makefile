@@ -213,6 +213,12 @@ thread-affinity-semantic-test:
 	llvm-lib /def:ntoskrnl_thread_affinity_test.def /machine:x64 /out:ntoskrnl_thread_affinity_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no thread_affinity_semantic_test.obj ntoskrnl_thread_affinity_test.lib /out:thread_affinity_semantic_test.sys
 
+.PHONY: rtl-pc-to-file-name-semantic-test
+rtl-pc-to-file-name-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c rtl_pc_to_file_name_semantic_test.c -o rtl_pc_to_file_name_semantic_test.obj
+	llvm-lib /def:ntoskrnl_rtl_pc_to_file_name_test.def /machine:x64 /out:ntoskrnl_rtl_pc_to_file_name_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 rtl_pc_to_file_name_semantic_test.obj ntoskrnl_rtl_pc_to_file_name_test.lib /out:rtl_pc_to_file_name_semantic_test.sys
+
 error-log-allocation-semantic-test:
 	llvm-lib /def:ntoskrnl_error_log_test.def /machine:x64 /out:ntoskrnl_error_log_test.lib
 	for state in enabled disabled missing extended; do \

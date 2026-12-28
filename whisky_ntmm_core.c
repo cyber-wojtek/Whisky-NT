@@ -4456,6 +4456,7 @@ struct whisky_nt_image {
     bool entry_executable;
     char *module_name;
     char *image_path;
+    struct whisky_nt_kernel_unicode_string full_dll_name;
     bool export_provider;
     bool provider_initialized;
     struct whisky_nt_image_export *exports;
@@ -20352,6 +20353,30 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_C_specific_handler(
         record, establisher_frame, context, dispatcher_context);
 }
 
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlPcToFileName(
+    unsigned long pc, struct whisky_nt_kernel_unicode_string *destination)
+{
+    struct whisky_nt_image *image;
+    u32 status = WHISKY_NT_STATUS_NOT_FOUND;
+
+    /* The loaded-module range is SizeOfImage, excluding any landing
+     * region and allocator padding. Hold the path through the copy. */
+    rcu_read_lock();
+    list_for_each_entry_rcu(image, &whisky_nt_images, node) {
+        unsigned long base = (unsigned long)image->mapping;
+
+        if (!READ_ONCE(image->published) || !image->kernel_image ||
+            (!image->executable && !image->export_provider) ||
+            pc < base || pc - base >= image->image_size)
+            continue;
+        whisky_nt_RtlCopyUnicodeString(destination, &image->full_dll_name);
+        status = WHISKY_NT_STATUS_SUCCESS;
+        break;
+    }
+    rcu_read_unlock();
+    return status;
+}
+
 static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeBugCheck", whisky_nt_KeBugCheck },
     { "KeBugCheckEx", whisky_nt_KeBugCheckEx },
@@ -20858,6 +20883,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlxAnsiStringToUnicodeSize",
       whisky_nt_RtlxAnsiStringToUnicodeSize },
     { "RtlCopyUnicodeString", whisky_nt_RtlCopyUnicodeString },
+    { "RtlPcToFileName", whisky_nt_RtlPcToFileName },
     { "RtlAppendUnicodeStringToString",
       whisky_nt_RtlAppendUnicodeStringToString },
     { "RtlAppendUnicodeToString", whisky_nt_RtlAppendUnicodeToString },
@@ -25415,6 +25441,7 @@ static void whisky_free_nt_image(struct whisky_nt_image *image)
     kfree(image->exports);
     kfree(image->module_name);
     kfree(image->image_path);
+    kfree(image->full_dll_name.buffer);
     bitmap_free(image->executable_pages);
     kfree(image->sections);
     kfree(image->pages);
@@ -41835,6 +41862,21 @@ static int whisky_load_nt_image(const struct whisky_ntmm_pe_load *request,
                                     &image->image_path);
     if (result)
         goto out_image;
+    if (*image->image_path) {
+        size_t length = strlen(image->image_path);
+        struct whisky_nt_kernel_unicode_string *name = &image->full_dll_name;
+
+        name->buffer = kmalloc_array(length + 1, sizeof(u16), GFP_KERNEL);
+        if (!name->buffer) {
+            result = -ENOMEM;
+            goto out_image;
+        }
+        for (size_t index = 0; index < length; ++index)
+            name->buffer[index] = (u8)image->image_path[index];
+        name->buffer[length] = 0;
+        name->length = length * sizeof(u16);
+        name->maximum_length = name->length + sizeof(u16);
+    }
     image->image_size = image_size;
     image->entry_rva = entry_rva;
     image->pdb_identity_valid = pdb_identity_valid;
@@ -45334,10 +45376,11 @@ static u32 whisky_create_driver_object(struct whisky_nt_image *image,
         driver->major_function[index] = whisky_nt_invalid_device_request;
 
     loader_entry = kzalloc(sizeof(*loader_entry), GFP_KERNEL);
-    loader_full_length = image->image_path ? strlen(image->image_path) : 0;
+    loader_full_length = image->full_dll_name.length / sizeof(u16);
     loader_base_length = image->module_name ? strlen(image->module_name) : 0;
     loader_full_name = loader_full_length ?
-        kmalloc_array(loader_full_length + 1, sizeof(u16), GFP_KERNEL) : NULL;
+        kmemdup(image->full_dll_name.buffer,
+                image->full_dll_name.maximum_length, GFP_KERNEL) : NULL;
     loader_base_name = loader_base_length ?
         kmalloc_array(loader_base_length + 1, sizeof(u16), GFP_KERNEL) : NULL;
     if (!loader_entry || (loader_full_length && !loader_full_name) ||
@@ -45351,12 +45394,8 @@ static u32 whisky_create_driver_object(struct whisky_nt_image *image,
         kfree(leaf);
         return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
     }
-    for (size_t character = 0; character < loader_full_length; ++character)
-        loader_full_name[character] = (u8)image->image_path[character];
     for (size_t character = 0; character < loader_base_length; ++character)
         loader_base_name[character] = (u8)image->module_name[character];
-    if (loader_full_name)
-        loader_full_name[loader_full_length] = 0;
     if (loader_base_name)
         loader_base_name[loader_base_length] = 0;
     loader_entry->dll_base = image->mapping;
