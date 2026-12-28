@@ -12,7 +12,7 @@ Windows kernel drivers execute natively with kernel privileges within the Linux 
 
 Windows-compatible address spaces, object namespaces, security descriptors, access tokens, and execution interfaces must not be interpreted as guarantees of isolation from the Linux host.
 
-The module also requires an explicit supervisor IBT policy at initialization. Policy qualification changes Linux supervisor CET state across CPUs and during hotplug or power-management transitions. Run that work only in a disposable guest and treat qualification-only modes as development controls.
+The module requires an explicit supervisor IBT policy at initialization and currently rejects `legacy_bitmap`. The active policy can change Linux supervisor CET state across CPUs, including during hotplug and power-management transitions. Run policy qualification only in a disposable guest.
 
 Whisky reconstructs Windows NT contracts through reverse engineering. Implemented security-related interfaces may reproduce selected Windows behaviours, but complete Windows security semantics and enforcement have not yet been established.
 
@@ -32,7 +32,6 @@ Do not:
 - Execute untrusted Windows binaries or kernel drivers.
 - Assume that Windows processes or drivers are securely isolated from Linux.
 - Expose experimental execution interfaces to untrusted users.
-- Run supervisor IBT qualification modes only in isolated development and testing environments.
 - Supply credentials, confidential files, or sensitive registry data as test inputs.
 - Rely on security boundaries that have not been independently established.
 

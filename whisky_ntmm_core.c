@@ -243,7 +243,7 @@ static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
 	static_assert(__same_type(&pcpu_get_vm_areas, reserve_t) ||
 		      __same_type(&pcpu_get_vm_areas, reserve_gfp_t));
 
-	if (pgtable_l5_enabled() || !in_task() || !preemptible())
+	if (!in_task() || !preemptible())
 		return -EOPNOTSUPP;
 
 	status = register_kprobe(&allocator);
@@ -367,10 +367,15 @@ static int whisky_lcpb_initialize(void)
 	for (index = 0; index < bitmap_size / alignment; ++index) {
 		unsigned long addr = base + index * alignment;
 		pgd_t *pgd = pgd_offset(mm, addr);
-		p4d_t *p4d = p4d_offset(pgd, addr);
+		p4d_t *p4d;
 
-		if (pgd_none(*pgd) || pgd_leaf(*pgd) ||
-		    (!pgtable_l5_enabled() && (p4d_none(*p4d) || p4d_leaf(*p4d)))) {
+		if (!pgd_present(*pgd) || pgd_leaf(*pgd) || pgd_bad(*pgd)) {
+			result = -EADDRNOTAVAIL;
+			goto unlock_fail;
+		}
+		p4d = p4d_offset(pgd, addr);
+		if (!pgtable_l5_enabled() &&
+		    (!p4d_present(*p4d) || p4d_leaf(*p4d) || p4d_bad(*p4d))) {
 			result = -EADDRNOTAVAIL;
 			goto unlock_fail;
 		}
@@ -68902,7 +68907,7 @@ static int __init whisky_ntmm_init(void)
     if (!whisky_ibt_mode)
         return -EINVAL;
     if (!strcmp(whisky_ibt_mode, "legacy_bitmap")) {
-        whisky_ibt_mode_legacy_bitmap = true;
+        return -EOPNOTSUPP;
     } else if (!strcmp(whisky_ibt_mode, "off")) {
         whisky_ibt_mode_off = true;
     } else {
