@@ -5,3 +5,8 @@ EXPORTS
     KeQueryGroupAffinity
     KeSetSystemAffinityThread
     KeRevertToUserAffinityThread
+    KeSetSystemGroupAffinityThread
+    KeRevertToUserGroupAffinityThread
+    KfRaiseIrql
+    KeLowerIrql
+    memset

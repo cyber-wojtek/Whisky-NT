@@ -18770,6 +18770,11 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeProcessorGroupAffinity(
     struct whisky_nt_group_affinity_layout *affinity, u32 processor_index);
 static void WHISKY_NT_MS_ABI whisky_nt_KeSetSystemAffinityThread(u64 affinity);
 static void WHISKY_NT_MS_ABI whisky_nt_KeRevertToUserAffinityThread(void);
+static void WHISKY_NT_MS_ABI whisky_nt_KeSetSystemGroupAffinityThread(
+    struct whisky_nt_group_affinity_layout *affinity,
+    struct whisky_nt_group_affinity_layout *previous);
+static void WHISKY_NT_MS_ABI whisky_nt_KeRevertToUserGroupAffinityThread(
+    struct whisky_nt_group_affinity_layout *previous);
 static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimer2(
     void *timer, void *routine, void *context, u32 flags);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeSetTimer2(
@@ -20790,6 +20795,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeProcessorGroupAffinity", whisky_nt_KeProcessorGroupAffinity },
     { "KeSetSystemAffinityThread", whisky_nt_KeSetSystemAffinityThread },
     { "KeRevertToUserAffinityThread", whisky_nt_KeRevertToUserAffinityThread },
+    { "KeSetSystemGroupAffinityThread", whisky_nt_KeSetSystemGroupAffinityThread },
+    { "KeRevertToUserGroupAffinityThread",
+      whisky_nt_KeRevertToUserGroupAffinityThread },
     { "KeQueryActiveProcessorCount", whisky_nt_KeQueryActiveProcessorCount },
     { "KeQueryMaximumProcessorCount", whisky_nt_KeQueryMaximumProcessorCount },
     { "KeQueryMaximumProcessorCountEx",
@@ -22305,6 +22313,11 @@ struct whisky_task_context {
     struct task_struct *task;
     cpumask_t host_user_affinity;
     bool host_user_affinity_saved;
+    bool host_affinity_pending;
+    bool pending_system_affinity;
+    bool host_affinity_saved_before_pending;
+    bool system_affinity_before_pending;
+    struct whisky_nt_group_affinity_layout affinity_before_pending;
     unsigned long selector;
     unsigned long gateway_start;
     unsigned long gateway_end;
@@ -27388,6 +27401,8 @@ whisky_nt_ExInterlockedRemoveHeadList(
     return entry;
 }
 
+static void whisky_nt_flush_pending_affinity(void);
+
 static void whisky_nt_restore_irql_without_apc(u8 old_irql)
 {
     struct whisky_task_context *context;
@@ -27407,8 +27422,10 @@ static void whisky_nt_restore_irql_without_apc(u8 old_irql)
     WRITE_ONCE(context->nt_irql, old_irql);
     rcu_read_unlock();
     whisky_nt_write_cr8(old_irql);
-    if (previous >= 2 && old_irql < 2)
+    if (previous >= 2 && old_irql < 2) {
         preempt_enable();
+        whisky_nt_flush_pending_affinity();
+    }
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetPowerState(
@@ -36043,93 +36060,225 @@ static int whisky_nt_apply_host_affinity(const cpumask_t *affinity)
     /* A Windows thread can be migrated by the Linux scheduler while this
      * call blocks. Suspend the guest processor state first, then rebind and
      * restore it on whichever CPU resumes the task. */
+    if (cpumask_equal(current->cpus_ptr, affinity))
+        return 0;
     whisky_nt_xstate_suspend();
-    status = set_cpus_allowed_ptr(current, affinity);
+    if (WARN_ON_ONCE(in_atomic() || irqs_disabled()))
+        status = -EWOULDBLOCK;
+    else
+        status = set_cpus_allowed_ptr(current, affinity);
     whisky_nt_xstate_resume();
     return status;
 }
 
-static void WHISKY_NT_MS_ABI whisky_nt_KeSetSystemAffinityThread(u64 affinity)
+static struct whisky_task_context *whisky_nt_reference_affinity_context(void)
+{
+    struct whisky_task_context *context = whisky_find_task_context_get(current);
+
+    if (!context)
+        whisky_nt_bugcheck(0xA, (unsigned long)current);
+    if (!context->thread_object) {
+        whisky_context_put(context);
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES);
+    }
+    return context;
+}
+
+static void whisky_nt_publish_affinity(
+    struct whisky_nt_kthread_layout *thread,
+    const struct whisky_nt_group_affinity_layout *affinity, bool system)
+{
+    thread->affinity = *affinity;
+    set_mask_bits(&thread->misc_flags, 0x8, system ? 0x8 : 0);
+}
+
+static int whisky_nt_commit_host_affinity(
+    struct whisky_task_context *context,
+    const struct whisky_nt_group_affinity_layout *target, bool system)
+{
+    cpumask_t eligible;
+    unsigned int cpu;
+
+    if (!system) {
+        if (!context->host_user_affinity_saved)
+            return 0;
+        return whisky_nt_apply_host_affinity(&context->host_user_affinity);
+    }
+
+    /* The current Linux mask may already reflect a narrower Windows
+     * selection. Nested changes can select from the initial host mask. */
+    cpumask_clear(&eligible);
+    for_each_cpu_and(cpu, &context->host_user_affinity, cpu_active_mask)
+        if (cpu / 64 == target->group && (target->mask & BIT_ULL(cpu % 64)))
+            cpumask_set_cpu(cpu, &eligible);
+    return whisky_nt_apply_host_affinity(&eligible);
+}
+
+static int whisky_nt_change_system_affinity(
+    struct whisky_task_context *context, struct whisky_nt_kthread_layout *thread,
+    const struct whisky_nt_group_affinity_layout *target, bool system)
+{
+    bool saved = context->host_user_affinity_saved;
+    int status;
+
+    if (system && !saved) {
+        cpumask_copy(&context->host_user_affinity, current->cpus_ptr);
+        context->host_user_affinity_saved = true;
+    }
+
+    if (whisky_nt_read_cr8() == 2 && context->host_user_affinity_saved) {
+        if (!context->host_affinity_pending) {
+            context->affinity_before_pending = thread->affinity;
+            context->system_affinity_before_pending =
+                thread->system_affinity_active;
+            context->host_affinity_saved_before_pending = saved;
+            context->host_affinity_pending = true;
+        }
+        context->pending_system_affinity = system;
+        whisky_nt_publish_affinity(thread, target, system);
+        return 0;
+    }
+
+    status = whisky_nt_commit_host_affinity(context, target, system);
+    context->host_user_affinity_saved = status ? saved : system;
+    if (!status)
+        whisky_nt_publish_affinity(thread, target, system);
+    return status;
+}
+
+static void whisky_nt_flush_pending_affinity(void)
 {
     struct whisky_task_context *context;
-    struct whisky_nt_system_thread *thread;
-    struct whisky_nt_group_affinity_layout target_affinity = {};
-    cpumask_t active_group_cpus;
-    cpumask_t host_affinity;
-    unsigned int cpu;
-    bool affinity_was_saved;
+    struct whisky_nt_kthread_layout *thread;
     int status;
 
     context = whisky_find_task_context_get(current);
     if (!context)
-        whisky_nt_bugcheck(0xA, (unsigned long)current);
-    if (!context->thread_object && whisky_nt_context_ensure_thread(context)) {
+        return;
+    if (!context->host_affinity_pending) {
         whisky_context_put(context);
-        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES);
+        return;
     }
-    thread = (struct whisky_nt_system_thread *)
-        context->thread_object->native_body;
-
-    /* KeSetSystemAffinityThread is the legacy group-zero API. The target
-     * masks the requested KAFFINITY against the active processors in group 0. */
-    cpumask_clear(&active_group_cpus);
-    for_each_online_cpu(cpu) {
-        if (cpu < 64 && (affinity & BIT_ULL(cpu)))
-            cpumask_set_cpu(cpu, &active_group_cpus);
-    }
-    if (cpumask_empty(&active_group_cpus))
-        goto invalid_affinity;
-
-    cpumask_and(&host_affinity, &active_group_cpus, current->cpus_ptr);
-    if (cpumask_empty(&host_affinity))
-        goto invalid_affinity;
-
-    affinity_was_saved = context->host_user_affinity_saved;
-    if (!affinity_was_saved) {
-        cpumask_copy(&context->host_user_affinity, current->cpus_ptr);
-        context->host_user_affinity_saved = true;
-    }
-    status = whisky_nt_apply_host_affinity(&host_affinity);
+    thread = context->thread_object->native_body;
+    status = whisky_nt_commit_host_affinity(context, &thread->affinity,
+                                            context->pending_system_affinity);
+    context->host_affinity_pending = false;
     if (status) {
-        if (!affinity_was_saved)
-            context->host_user_affinity_saved = false;
-        pr_warn("whisky_ntmm: KeSetSystemAffinityThread host affinity failed "
-                "status=%d requested=%*pbl eligible=%*pbl current=%*pbl\n",
-                status, cpumask_pr_args(&active_group_cpus),
-                cpumask_pr_args(&host_affinity), cpumask_pr_args(current->cpus_ptr));
-        goto invalid_affinity;
+        whisky_nt_publish_affinity(thread, &context->affinity_before_pending,
+                                    context->system_affinity_before_pending);
+        context->host_user_affinity_saved =
+            context->host_affinity_saved_before_pending;
+    } else {
+        context->host_user_affinity_saved = context->pending_system_affinity;
     }
+    whisky_context_put(context);
+    if (status)
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
+}
 
-    target_affinity.mask = cpumask_bits(&active_group_cpus)[0];
-    target_affinity.group = 0;
-    thread->target.tcb.affinity = target_affinity;
+static void WHISKY_NT_MS_ABI whisky_nt_KeSetSystemAffinityThread(u64 affinity)
+{
+    struct whisky_nt_group_affinity_layout target = {
+        .mask = affinity & whisky_nt_KeQueryGroupAffinity(0),
+    };
+    struct whisky_task_context *context;
+    int status;
+
+    if (!target.mask)
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
+    context = whisky_nt_reference_affinity_context();
+    status = whisky_nt_change_system_affinity(context,
+        context->thread_object->native_body, &target, true);
     whisky_context_put(context);
-    return;
-invalid_affinity:
-    whisky_context_put(context);
-    whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
+    if (status)
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
 }
 
 static void WHISKY_NT_MS_ABI whisky_nt_KeRevertToUserAffinityThread(void)
 {
-    struct whisky_task_context *context;
-    struct whisky_nt_system_thread *thread;
+    struct whisky_task_context *context = whisky_nt_reference_affinity_context();
+    struct whisky_nt_kthread_layout *thread = context->thread_object->native_body;
 
-    context = whisky_find_task_context_get(current);
-    if (!context)
-        whisky_nt_bugcheck(0xA, (unsigned long)current);
-    if (!context->thread_object && whisky_nt_context_ensure_thread(context)) {
-        whisky_context_put(context);
-        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES);
-    }
-    thread = (struct whisky_nt_system_thread *)
-        context->thread_object->native_body;
-    if (context->host_user_affinity_saved &&
-        !whisky_nt_apply_host_affinity(&context->host_user_affinity)) {
-        context->host_user_affinity_saved = false;
-        thread->target.tcb.affinity = thread->target.tcb.user_affinity;
+    if (thread->system_affinity_active)
+        whisky_nt_change_system_affinity(context, thread,
+                                         &thread->user_affinity, false);
+    whisky_context_put(context);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeSetSystemGroupAffinityThread(
+    struct whisky_nt_group_affinity_layout *affinity,
+    struct whisky_nt_group_affinity_layout *previous)
+{
+    struct whisky_nt_group_affinity_layout target, saved = {};
+    struct whisky_task_context *context;
+    struct whisky_nt_kthread_layout *thread;
+    int status = 0;
+
+    if (copy_from_kernel_nofault(&target, affinity, sizeof(target)))
+        whisky_nt_raise_access_violation(affinity, false);
+    if (whisky_nt_read_cr8() > 2)
+        whisky_nt_bugcheck(0xA, whisky_nt_read_cr8());
+    context = whisky_nt_reference_affinity_context();
+    thread = context->thread_object->native_body;
+    if (thread->system_affinity_active)
+        saved = thread->affinity;
+    target.mask &= whisky_nt_KeQueryGroupAffinity(target.group);
+    if (target.mask && !(target.reserved[0] | target.reserved[1] |
+                         target.reserved[2])) {
+        if (whisky_copy_to_kernel_nofault(&affinity->mask, &target.mask,
+                                          sizeof(target.mask))) {
+            whisky_context_put(context);
+            whisky_nt_raise_access_violation(affinity, true);
+        }
+        status = whisky_nt_change_system_affinity(context, thread, &target, true);
+    } else {
+        /* The target marks system affinity active even if the selected
+         * group, mask or reserved words prevent an affinity update. */
+        set_mask_bits(&thread->misc_flags, 0x8, 0x8);
     }
     whisky_context_put(context);
+    if (status)
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
+    if (previous && whisky_copy_to_kernel_nofault(previous, &saved, sizeof(saved)))
+        whisky_nt_raise_access_violation(previous, true);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeRevertToUserGroupAffinityThread(
+    struct whisky_nt_group_affinity_layout *previous)
+{
+    struct whisky_nt_group_affinity_layout target;
+    struct whisky_task_context *context = whisky_nt_reference_affinity_context();
+    struct whisky_nt_kthread_layout *thread = context->thread_object->native_body;
+    int status = 0;
+
+    if (!thread->system_affinity_active)
+        goto done;
+    if (copy_from_kernel_nofault(&target, previous, sizeof(target))) {
+        whisky_context_put(context);
+        whisky_nt_raise_access_violation(previous, false);
+    }
+    if (target.reserved[0] | target.reserved[1] | target.reserved[2])
+        goto done;
+    if (whisky_nt_read_cr8() > 2)
+        whisky_nt_bugcheck(0xA, whisky_nt_read_cr8());
+    if (!target.mask) {
+        status = whisky_nt_change_system_affinity(context, thread,
+                                                  &thread->user_affinity, false);
+    } else if (target.group < whisky_nt_KeQueryMaximumGroupCount()) {
+        target.mask &= whisky_nt_KeQueryGroupAffinity(target.group);
+        if (whisky_copy_to_kernel_nofault(&previous->mask, &target.mask,
+                                          sizeof(target.mask))) {
+            whisky_context_put(context);
+            whisky_nt_raise_access_violation(previous, true);
+        }
+        if (target.mask)
+            status = whisky_nt_change_system_affinity(context, thread,
+                                                      &target, true);
+    }
+done:
+    whisky_context_put(context);
+    if (status)
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_INVALID_PARAMETER);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetProcessorIndexFromNumber(
@@ -54156,6 +54305,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_IoReleaseCancelSpinLock(u8 old_irql)
     WRITE_ONCE(context->nt_irql, old_irql);
     rcu_read_unlock();
     whisky_nt_write_cr8(old_irql);
+    if (old_irql < 2)
+        whisky_nt_flush_pending_affinity();
 }
 
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentIrql(void)
@@ -54230,8 +54381,10 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeLowerIrql(u8 new_irql)
     WRITE_ONCE(context->nt_irql, new_irql);
     rcu_read_unlock();
     whisky_nt_write_cr8(new_irql);
-    if (previous >= 2 && new_irql < 2)
+    if (previous >= 2 && new_irql < 2) {
         preempt_enable();
+        whisky_nt_flush_pending_affinity();
+    }
     if (previous && !new_irql)
         whisky_nt_maybe_deliver_apcs();
 }
@@ -62368,6 +62521,22 @@ static int whisky_lookup_sud_target(void)
     return whisky_sud_target ? 0 : -ENOENT;
 }
 
+static void whisky_nt_restore_host_affinity(struct whisky_task_context *context)
+{
+    struct whisky_nt_kthread_layout *thread;
+
+    if (!context->host_user_affinity_saved)
+        return;
+    /* The dying NT thread may belong to a reusable Linux worker. Discard
+     * its deferred Windows selection and restore the worker's initial mask. */
+    if (whisky_nt_apply_host_affinity(&context->host_user_affinity))
+        whisky_nt_bugcheck(0xA, (unsigned long)context->task);
+    context->host_user_affinity_saved = false;
+    context->host_affinity_pending = false;
+    thread = context->thread_object->native_body;
+    whisky_nt_publish_affinity(thread, &thread->user_affinity, false);
+}
+
 static void whisky_nt_rundown_current_thread(struct whisky_task_context *context)
 {
     struct whisky_nt_xstate_frame frame = {};
@@ -62386,6 +62555,7 @@ static void whisky_nt_rundown_current_thread(struct whisky_task_context *context
     spin_unlock_irqrestore(&context->apc_lock, flags);
     if (!pending && !io_pending) {
         whisky_nt_abandon_mutants(current);
+        whisky_nt_restore_host_affinity(context);
         return;
     }
     own_frame = !READ_ONCE(context->driver_xstate);
@@ -62399,6 +62569,7 @@ static void whisky_nt_rundown_current_thread(struct whisky_task_context *context
     whisky_nt_abandon_mutants(current);
     whisky_nt_maybe_deliver_apcs();
     whisky_nt_apc_rundown_context(context);
+    whisky_nt_restore_host_affinity(context);
     if (own_frame)
         whisky_nt_xstate_frame_end(context, &frame);
 }

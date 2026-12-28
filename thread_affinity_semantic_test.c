@@ -50,6 +50,11 @@ extern ULONG KeGetCurrentProcessorNumberEx(struct processor_number *number);
 extern ULONG64 KeQueryGroupAffinity(USHORT group);
 extern void KeSetSystemAffinityThread(ULONG64 affinity);
 extern void KeRevertToUserAffinityThread(void);
+extern void KeSetSystemGroupAffinityThread(struct group_affinity *affinity,
+                                           struct group_affinity *previous);
+extern void KeRevertToUserGroupAffinityThread(struct group_affinity *previous);
+extern UCHAR KfRaiseIrql(UCHAR level);
+extern void KeLowerIrql(UCHAR level);
 
 NTSTATUS DriverEntry(void *driver, void *registry_path);
 void DriverUnload(void *driver);
@@ -60,6 +65,97 @@ static int contains(const struct group_affinity *affinity,
 {
     return affinity->group == number->group && number->number < 64 &&
            !!(affinity->mask & (1ULL << number->number));
+}
+
+static int same_affinity(const struct group_affinity *left,
+                         const struct group_affinity *right)
+{
+    return left->mask == right->mask && left->group == right->group &&
+           left->reserved[0] == right->reserved[0] &&
+           left->reserved[1] == right->reserved[1] &&
+           left->reserved[2] == right->reserved[2];
+}
+
+static NTSTATUS check_group_affinity(struct group_affinity *system_affinity,
+                                     struct group_affinity *user_affinity,
+                                     ULONG64 first, ULONG64 second,
+                                     ULONG64 active)
+{
+    const struct group_affinity zero = {0};
+    struct group_affinity request = {first | ~active, 0, {0}};
+    struct group_affinity prior = {~0ULL, 1, {1, 1, 1}};
+    struct group_affinity nested = {second, 0, {0}};
+    struct group_affinity invalid = {second, 0xffff, {0}};
+    struct group_affinity restore;
+    struct processor_number current;
+    UCHAR irql;
+    int deferred;
+
+    KeSetSystemGroupAffinityThread(&request, &prior);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!same_affinity(&prior, &zero) || request.mask != first ||
+        !same_affinity(&request, system_affinity) ||
+        !contains(&request, &current))
+        goto fail;
+
+    KeSetSystemGroupAffinityThread(&invalid, &restore);
+    if (!same_affinity(&request, &restore) || invalid.mask != second ||
+        !same_affinity(&request, system_affinity))
+        goto fail;
+    restore.reserved[1] = 1;
+    KeRevertToUserGroupAffinityThread(&restore);
+    if (!same_affinity(&request, system_affinity))
+        goto fail;
+
+    KeSetSystemGroupAffinityThread(&nested, &restore);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!same_affinity(&request, &restore) ||
+        !same_affinity(&nested, system_affinity) || !contains(&nested, &current))
+        goto fail;
+
+    KeRevertToUserGroupAffinityThread(&restore);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!same_affinity(&request, system_affinity) ||
+        !contains(&request, &current))
+        goto fail;
+
+    irql = KfRaiseIrql(2);
+    KeSetSystemGroupAffinityThread(&nested, 0);
+    KeGetCurrentProcessorNumberEx(&current);
+    deferred = contains(&request, &current) &&
+               same_affinity(&nested, system_affinity);
+    KeLowerIrql(irql);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!deferred || !contains(&nested, &current))
+        goto fail;
+
+    irql = KfRaiseIrql(2);
+    KeRevertToUserGroupAffinityThread(&restore);
+    KeGetCurrentProcessorNumberEx(&current);
+    deferred = contains(&nested, &current) &&
+               same_affinity(&request, system_affinity);
+    KeLowerIrql(irql);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!deferred || !contains(&request, &current))
+        goto fail;
+
+    KeRevertToUserGroupAffinityThread(&prior);
+    KeGetCurrentProcessorNumberEx(&current);
+    if (!same_affinity(user_affinity, system_affinity) ||
+        !contains(user_affinity, &current))
+        return (NTSTATUS)0xc0027011;
+
+    invalid.mask = 0;
+    KeSetSystemGroupAffinityThread(&invalid, &prior);
+    if (!same_affinity(&prior, &zero) ||
+        !same_affinity(user_affinity, system_affinity))
+        goto fail;
+    KeRevertToUserGroupAffinityThread(&prior);
+    return 0;
+
+fail:
+    KeRevertToUserAffinityThread();
+    return (NTSTATUS)0xc0027010;
 }
 
 NTSTATUS DriverEntry(void *driver, void *registry_path)
@@ -117,7 +213,8 @@ NTSTATUS DriverEntry(void *driver, void *registry_path)
         system_affinity->mask != user_affinity->mask ||
         !contains(user_affinity, &restored))
         return (NTSTATUS)0xc0027003;
-    return 0;
+    return check_group_affinity(system_affinity, user_affinity, selected_mask,
+                                1ULL << before.number, group_zero);
 
 fail:
     KeRevertToUserAffinityThread();
