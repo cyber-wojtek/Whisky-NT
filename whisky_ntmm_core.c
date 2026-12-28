@@ -62,6 +62,7 @@
 #include <linux/uaccess.h>
 #include <linux/version.h>
 #include <linux/uuid.h>
+#include <linux/cper.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <linux/wait.h>
@@ -2646,6 +2647,8 @@ static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheckEx(
     u32 code, unsigned long parameter1, unsigned long parameter2,
     unsigned long parameter3, unsigned long parameter4);
 static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheck(u32 code);
+static __noreturn void WHISKY_NT_MS_ABI whisky_nt_HalBugCheckSystem(
+    const void *source, const struct cper_record_header *record);
 static u8 WHISKY_NT_MS_ABI whisky_nt_VslGetSecurePciEnabled(void);
 static u32 WHISKY_NT_MS_ABI whisky_nt_VslExchangeEntropy(void *entropy);
 static u8 WHISKY_NT_MS_ABI
@@ -20385,6 +20388,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlPcToFileName(
 static const struct whisky_nt_export whisky_nt_exports[] = {
     { "KeBugCheck", whisky_nt_KeBugCheck },
     { "KeBugCheckEx", whisky_nt_KeBugCheckEx },
+    { "HalBugCheckSystem", whisky_nt_HalBugCheckSystem },
     { "AlpcGetHeaderSize", whisky_nt_AlpcGetHeaderSize },
     { "AlpcGetMessageAttribute", whisky_nt_AlpcGetMessageAttribute },
     { "AlpcInitializeMessageAttribute",
@@ -22046,6 +22050,77 @@ static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheckEx(
 static __noreturn void WHISKY_NT_MS_ABI whisky_nt_KeBugCheck(u32 code)
 {
     whisky_nt_KeBugCheckEx(code, 0, 0, 0, 0);
+}
+
+static_assert(sizeof(struct cper_record_header) == 0x80);
+static_assert(offsetof(struct cper_record_header, section_count) == 0x0a);
+static_assert(sizeof(struct cper_section_descriptor) == 0x48);
+static_assert(offsetof(struct cper_section_descriptor, section_type) == 0x10);
+
+static __noreturn void WHISKY_NT_MS_ABI whisky_nt_HalBugCheckSystem(
+    const void *source, const struct cper_record_header *record)
+{
+    static const guid_t nmi_section = GUID_INIT(0xe71254e7, 0xc1b9, 0x4940,
+        0xab, 0x76, 0x90, 0x97, 0x03, 0xa4, 0x32, 0x0f);
+    static const guid_t mca_section = GUID_INIT(0x8a1e1d01, 0x42f9, 0x4557,
+        0x9c, 0x33, 0x56, 0x5e, 0x5c, 0xc3, 0xf7, 0xe8);
+    const u8 *bytes = (const u8 *)record;
+    struct cper_record_header header;
+    u64 mca_status = 0;
+    s32 source_type;
+    size_t table_end;
+
+    if (copy_from_kernel_nofault(&header, record, sizeof(header)))
+        whisky_nt_raise_access_violation((void *)record, false);
+    table_end = sizeof(header) +
+        (size_t)header.section_count * sizeof(struct cper_section_descriptor);
+    if (table_end > header.record_length)
+        whisky_nt_raise_access_violation((void *)record, false);
+
+    for (unsigned int index = 0; index < header.section_count; ++index) {
+        const void *descriptor = bytes + sizeof(header) +
+            index * sizeof(struct cper_section_descriptor);
+        struct cper_section_descriptor section;
+        size_t size;
+        size_t offset;
+
+        if (copy_from_kernel_nofault(&section, descriptor, sizeof(section)))
+            whisky_nt_raise_access_violation((void *)descriptor, false);
+        if (guid_equal(&section.section_type, &nmi_section)) {
+            offset = 0x08;
+            size = sizeof(u8);
+        } else if (guid_equal(&section.section_type, &mca_section)) {
+            offset = 0x28;
+            size = sizeof(mca_status);
+        } else {
+            continue;
+        }
+        if (section.section_offset < table_end ||
+            section.section_offset > header.record_length ||
+            section.section_length > header.record_length - section.section_offset ||
+            section.section_length < offset + size)
+            whisky_nt_raise_access_violation((void *)descriptor, false);
+        if (size == sizeof(u8)) {
+            u8 flags;
+
+            if (copy_from_kernel_nofault(&flags, bytes + section.section_offset + offset,
+                                         sizeof(flags)))
+                whisky_nt_raise_access_violation((void *)record, false);
+            if (!(flags & BIT(0)))
+                whisky_nt_KeBugCheckEx(0x80, 0x4f4454, 0, 0, 0);
+        } else {
+            if (copy_from_kernel_nofault(&mca_status,
+                                         bytes + section.section_offset + offset,
+                                         sizeof(mca_status)))
+                whisky_nt_raise_access_violation((void *)record, false);
+            break;
+        }
+    }
+    if (copy_from_kernel_nofault(&source_type, (const u8 *)source + 8,
+                                 sizeof(source_type)))
+        whisky_nt_raise_access_violation((void *)source, false);
+    whisky_nt_KeBugCheckEx(0x124, (long)source_type, (unsigned long)record,
+                          upper_32_bits(mca_status), lower_32_bits(mca_status));
 }
 
 static bool whisky_nt_sleepstudy_helper_address(void *target);
