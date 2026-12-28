@@ -831,7 +831,7 @@ static bool whisky_standalone_fs(void)
 #endif
 
 #define WHISKY_NTMM_SHARED_PAGE_COUNT 4
-#define WHISKY_NTMM_UPPER_BASE 0xffff800000100000UL
+#define WHISKY_NTMM_UPPER_OFFSET SZ_1M
 #define WHISKY_NTMM_TASK_HASH_BITS 6
 #define WHISKY_NT_NTCLOSE 0x0fUL
 #define WHISKY_NT_NTOPEN_KEY 0x12UL
@@ -1717,22 +1717,6 @@ static const char *whisky_nt_kuser_mm_source_name(
 
 static void whisky_nt_flush_kernel_tlb(void *unused);
 
-static int whisky_nt_kuser_high_pte(pte_t *pte, unsigned long address,
-                                    void *data)
-{
-    struct page *page = data;
-
-    set_pte(pte, mk_pte(page, PAGE_KERNEL_RO));
-    return 0;
-}
-
-static int whisky_nt_kuser_high_clear_pte(pte_t *pte, unsigned long address,
-                                          void *data)
-{
-    set_pte(pte, __pte(0));
-    return 0;
-}
-
 struct whisky_nt_kuser_high_work {
     struct completion done;
     struct page *page;
@@ -1917,46 +1901,40 @@ static int whisky_nt_kuser_high_worker(void *argument)
         goto complete;
     }
     work->resolved_mm = mm;
+    /* Outside vmalloc, Linux cannot synchronize a new kernel root entry.
+     * Use only an existing shared walk, with no table allocations to undo. */
+    spin_lock(&mm->page_table_lock);
+    work->status = -EADDRNOTAVAIL;
     pgd = pgd_offset(mm, WHISKY_NT_KUSER_KERNEL_ALIAS);
+    if (!pgd_present(*pgd) || pgd_leaf(*pgd) || pgd_bad(*pgd))
+        goto unlock;
     p4d = p4d_offset(pgd, WHISKY_NT_KUSER_KERNEL_ALIAS);
-    if (!work->remove) {
-        /* The kernel root must already own this upper-level slot.  Linux's
-         * x86 synchronization path only propagates mappings in VMALLOC, so
-         * creating a new top-level entry here would not reach other roots. */
-        if (pgd_none(*pgd) || pgd_leaf(*pgd) || p4d_none(*p4d) ||
-            p4d_leaf(*p4d)) {
-            work->status = -EADDRNOTAVAIL;
-            goto complete;
-        }
-        pud = pud_offset(p4d, WHISKY_NT_KUSER_KERNEL_ALIAS);
-        if (!pud_none(*pud) && pud_leaf(*pud)) {
-            work->status = -EADDRINUSE;
-            goto complete;
-        }
-        if (!pud_none(*pud)) {
-            pmd = pmd_offset(pud, WHISKY_NT_KUSER_KERNEL_ALIAS);
-            if (!pmd_none(*pmd) && pmd_leaf(*pmd)) {
-                work->status = -EADDRINUSE;
-                goto complete;
-            }
-            if (!pmd_none(*pmd)) {
-                pte = pte_offset_kernel(pmd,
-                                        WHISKY_NT_KUSER_KERNEL_ALIAS);
-                if (pte_present(*pte)) {
-                    work->status = -EADDRINUSE;
-                    goto complete;
-                }
-            }
-        }
+    if (!p4d_present(*p4d) || p4d_leaf(*p4d) || p4d_bad(*p4d))
+        goto unlock;
+    pud = pud_offset(p4d, WHISKY_NT_KUSER_KERNEL_ALIAS);
+    if (!pud_present(*pud) || pud_leaf(*pud) || pud_bad(*pud))
+        goto unlock;
+    pmd = pmd_offset(pud, WHISKY_NT_KUSER_KERNEL_ALIAS);
+    if (!pmd_present(*pmd) || pmd_leaf(*pmd) || pmd_bad(*pmd))
+        goto unlock;
+    pte = pte_offset_kernel(pmd, WHISKY_NT_KUSER_KERNEL_ALIAS);
+    if (work->remove) {
+        pte_t entry = READ_ONCE(*pte);
+
+        if (!pte_present(entry) || pte_pfn(entry) != page_to_pfn(work->page))
+            goto unlock;
+        pte_clear(mm, WHISKY_NT_KUSER_KERNEL_ALIAS, pte);
+    } else {
+        if (!pte_none(READ_ONCE(*pte)))
+            goto unlock;
+        set_pte_at(mm, WHISKY_NT_KUSER_KERNEL_ALIAS, pte,
+                   mk_pte(work->page, PAGE_KERNEL_RO));
     }
-    work->status = apply_to_page_range(
-        mm, WHISKY_NT_KUSER_KERNEL_ALIAS, PAGE_SIZE,
-        work->remove ? whisky_nt_kuser_high_clear_pte :
-                       whisky_nt_kuser_high_pte,
-        work->page);
+    work->status = 0;
+unlock:
+    spin_unlock(&mm->page_table_lock);
     if (!work->status)
-        on_each_cpu_cond_mask(NULL, whisky_nt_flush_kernel_tlb, NULL, true,
-                              cpu_online_mask);
+        on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
 complete:
     complete(&work->done);
     return 0;
@@ -54919,7 +54897,7 @@ static u64 whisky_nt_physical_address_in_mm(struct mm_struct *mm,
 static u64 WHISKY_NT_MS_ABI whisky_nt_MmGetPhysicalAddress(const void *pointer)
 {
     unsigned long address = (unsigned long)pointer;
-    const unsigned long shared_data = 0xfffff78000000000UL;
+    const unsigned long shared_data = WHISKY_NT_KUSER_KERNEL_ALIAS;
     struct mm_struct *mm;
     unsigned long flags;
     u64 physical = 0;
@@ -62804,7 +62782,6 @@ struct whisky_upper_mapping {
     pud_t *pudp;
     pmd_t *pmdp;
     pte_t *ptep;
-    bool l5_enabled;
 #if CONFIG_PGTABLE_LEVELS > 4
     struct page *p4d_page;
 #endif
@@ -62848,7 +62825,9 @@ static pte_t whisky_set_upper_protection(pte_t pte, unsigned int protection)
 static void whisky_tlb_callback(void *unused)
 {
     (void)unused;
-    __flush_tlb_local();
+    /* The branch lives in the PTI user root and can have cached entries
+     * under an inactive PCID on any CPU. Invalidate both contexts. */
+    whisky_nt_flush_kernel_tlb(NULL);
     atomic_inc(&whisky_callback_count);
 }
 
@@ -62885,7 +62864,7 @@ static void whisky_free_upper_pages(struct whisky_upper_mapping *mapping)
 static void whisky_clear_upper_mapping(struct whisky_upper_mapping *mapping)
 {
     spin_lock(&mapping->mm->page_table_lock);
-    set_pgd(mapping->pgdp, mapping->original_pgd);
+    WRITE_ONCE(*mapping->pgdp, mapping->original_pgd);
     spin_unlock(&mapping->mm->page_table_lock);
     on_each_cpu_cond_mask(NULL, whisky_tlb_callback, NULL, true,
                           cpu_online_mask);
@@ -62917,65 +62896,52 @@ static const struct mmu_notifier_ops whisky_upper_notifier_ops = {
     .release = whisky_upper_release,
 };
 
-static unsigned long whisky_upper_candidate(unsigned int index)
-{
-    return WHISKY_NTMM_UPPER_BASE +
-           ((unsigned long)index << PGDIR_SHIFT);
-}
-
-static bool whisky_upper_root_empty(pgd_t *pgdp, unsigned long address,
-                                    bool l5_enabled)
-{
-    if (l5_enabled)
-        return pgd_none(*pgdp);
-    /* CONFIG_PGTABLE_LEVELS can include L5 while the CPU folds P4D. */
-    return p4d_none(*p4d_offset(pgdp, address));
-}
-
 static int whisky_build_upper_mapping(struct mm_struct *mm,
                                       struct whisky_upper_mapping *mapping)
 {
-    unsigned int index;
+#ifdef CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
     const bool l5_enabled = pgtable_l5_enabled();
     const pgprotval_t table_flags = _PAGE_TABLE | _PAGE_USER;
-    /* The NT aperture must be present after PTI returns to userspace. */
-    pgd_t *user_pgd = kernel_to_user_pgdp(mm->pgd);
+    const unsigned long upper_start = ~((1UL << __VIRTUAL_MASK_SHIFT) - 1);
+    pgd_t *user_pgd;
+    int result = -EEXIST;
 
-    for (index = 0; index != (l5_enabled ? 4U : 256U); ++index) {
-        unsigned long address = whisky_upper_candidate(index);
-        pgd_t *pgdp = pgd_offset_pgd(user_pgd, address);
-
-        if (!whisky_upper_root_empty(pgdp, address, l5_enabled))
-            continue;
+    if (!cpu_feature_enabled(X86_FEATURE_PTI))
+        return -EOPNOTSUPP;
+    user_pgd = kernel_to_user_pgdp(mm->pgd);
 
 #if CONFIG_PGTABLE_LEVELS > 4
-        if (l5_enabled) {
-            mapping->p4d_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-            if (!mapping->p4d_page)
-                return -ENOMEM;
-        }
-#endif
-        mapping->pud_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        mapping->pmd_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        mapping->pte_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
-        if (!mapping->pud_page || !mapping->pmd_page || !mapping->pte_page) {
-            whisky_free_upper_pages(mapping);
-#if CONFIG_PGTABLE_LEVELS > 4
-            mapping->p4d_page = NULL;
-#endif
-            mapping->pud_page = NULL;
-            mapping->pmd_page = NULL;
-            mapping->pte_page = NULL;
+    if (l5_enabled) {
+        mapping->p4d_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+        if (!mapping->p4d_page)
             return -ENOMEM;
-        }
+    }
+#endif
+    mapping->pud_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    mapping->pmd_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    mapping->pte_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+    if (!mapping->pud_page || !mapping->pmd_page || !mapping->pte_page) {
+        result = -ENOMEM;
+        goto free_tables;
+    }
+
+    spin_lock(&mm->page_table_lock);
+    for (unsigned int index = 0; index < PTRS_PER_PGD / 2; ++index) {
+        unsigned long address = upper_start + index * PGDIR_SIZE +
+                                WHISKY_NTMM_UPPER_OFFSET;
+        pgd_t *pgdp = pgd_offset_pgd(user_pgd, address);
+        pgd_t root;
+
+        /* In folded mode pgd_none() always returns false. The hardware
+         * root entry itself must be zero in either mode. */
+        if (pgd_val(READ_ONCE(*pgdp)))
+            continue;
 
         mapping->mm = mm;
         mapping->address = address;
-        mapping->l5_enabled = l5_enabled;
         mapping->pgdp = pgdp;
-        mapping->original_pgd = *pgdp;
-        mapping->original_kernel_pgd =
-            *pgd_offset_pgd(mm->pgd, address);
+        mapping->original_pgd = READ_ONCE(*pgdp);
+        mapping->original_kernel_pgd = READ_ONCE(*pgd_offset(mm, address));
         mapping->pudp = (pud_t *)page_address(mapping->pud_page) +
                         pud_index(address);
         mapping->pmdp = (pmd_t *)page_address(mapping->pmd_page) +
@@ -62983,47 +62949,62 @@ static int whisky_build_upper_mapping(struct mm_struct *mm,
         mapping->ptep = (pte_t *)page_address(mapping->pte_page) +
                         pte_index(address);
 
-        spin_lock(&mm->page_table_lock);
-        if (!whisky_upper_root_empty(pgdp, address, l5_enabled)) {
-            spin_unlock(&mm->page_table_lock);
-            whisky_free_upper_pages(mapping);
-#if CONFIG_PGTABLE_LEVELS > 4
-            mapping->p4d_page = NULL;
-#endif
-            mapping->pud_page = NULL;
-            mapping->pmd_page = NULL;
-            mapping->pte_page = NULL;
-            continue;
+        for (unsigned int page_index = 0;
+             page_index < mapping->page_count; ++page_index) {
+            pte_t pte = pfn_pte(page_to_pfn(mapping->pages[page_index]),
+                                PAGE_SHARED);
+
+            set_pte(mapping->ptep + page_index,
+                    whisky_set_upper_protection(pte, mapping->protection));
         }
+        set_pmd(mapping->pmdp, __pmd(table_flags | page_to_phys(mapping->pte_page)));
+        set_pud(mapping->pudp, __pud(table_flags | page_to_phys(mapping->pmd_page)));
 #if CONFIG_PGTABLE_LEVELS > 4
         if (l5_enabled) {
             mapping->p4dp = (p4d_t *)page_address(mapping->p4d_page) +
                             p4d_index(address);
-            set_pgd(pgdp, __pgd(table_flags | page_to_phys(mapping->p4d_page)));
             set_p4d(mapping->p4dp,
                     __p4d(table_flags | page_to_phys(mapping->pud_page)));
-        } else {
+            root = __pgd(table_flags | page_to_phys(mapping->p4d_page));
+        } else
 #endif
+        {
             mapping->p4dp = p4d_offset(pgdp, address);
-            set_pgd(pgdp, __pgd(table_flags | page_to_phys(mapping->pud_page)));
-#if CONFIG_PGTABLE_LEVELS > 4
+            root = __pgd(table_flags | page_to_phys(mapping->pud_page));
         }
-#endif
-        set_pud(mapping->pudp, __pud(table_flags | page_to_phys(mapping->pmd_page)));
-        set_pmd(mapping->pmdp, __pmd(table_flags | page_to_phys(mapping->pte_page)));
-        for (unsigned int page_index = 0;
-             page_index < mapping->page_count; ++page_index) {
-            pte_t *ptep = (pte_t *)page_address(mapping->pte_page) +
-                           pte_index(address) + page_index;
-            set_pte(ptep, whisky_set_upper_protection(
-                               pfn_pte(page_to_pfn(mapping->pages[page_index]),
-                                       PAGE_SHARED),
-                               mapping->protection));
-        }
-        spin_unlock(&mm->page_table_lock);
-        return 0;
+        /* Publish only in the private PTI root, after every child is ready. */
+        smp_wmb();
+        WRITE_ONCE(*pgdp, root);
+        result = 0;
+        break;
     }
-    return -EEXIST;
+    spin_unlock(&mm->page_table_lock);
+    if (!result)
+        return 0;
+
+free_tables:
+#if CONFIG_PGTABLE_LEVELS > 4
+    if (mapping->p4d_page) {
+        __free_page(mapping->p4d_page);
+        mapping->p4d_page = NULL;
+    }
+#endif
+    if (mapping->pud_page) {
+        __free_page(mapping->pud_page);
+        mapping->pud_page = NULL;
+    }
+    if (mapping->pmd_page) {
+        __free_page(mapping->pmd_page);
+        mapping->pmd_page = NULL;
+    }
+    if (mapping->pte_page) {
+        __free_page(mapping->pte_page);
+        mapping->pte_page = NULL;
+    }
+    return result;
+#else
+    return -EOPNOTSUPP;
+#endif
 }
 
 static int whisky_upper_map(struct mm_struct *mm)
@@ -63103,7 +63084,7 @@ static int whisky_upper_mirror(struct mm_struct *mm,
         return -EINVAL;
     page_count = request->size / page_size;
     if (page_count > PTRS_PER_PTE ||
-        pte_index(WHISKY_NTMM_UPPER_BASE) + page_count > PTRS_PER_PTE)
+        pte_index(WHISKY_NTMM_UPPER_OFFSET) + page_count > PTRS_PER_PTE)
         return -E2BIG;
     if (request->protection & WHISKY_NTMM_PROT_WRITE)
         gup_flags |= FOLL_WRITE;
@@ -63288,8 +63269,8 @@ static int whisky_query_pti(struct whisky_ntmm_info *info)
 
     kernel_pgd = mm->pgd;
 #ifdef CONFIG_MITIGATION_PAGE_TABLE_ISOLATION
-    user_pgd = kernel_to_user_pgdp(kernel_pgd);
-    info->pti_enabled = 1;
+    info->pti_enabled = cpu_feature_enabled(X86_FEATURE_PTI);
+    user_pgd = info->pti_enabled ? kernel_to_user_pgdp(kernel_pgd) : kernel_pgd;
 #else
     user_pgd = kernel_pgd;
     info->pti_enabled = 0;
@@ -64009,16 +63990,30 @@ void whisky_nt_native_callback_enter(void *storage, const void *target)
     if (!whisky_gs_window_available() && !whisky_translate_gs)
         return;
     rcu_read_lock();
-    context = whisky_find_task_context_rcu(current);
+    context = this_cpu_read(whisky_nt_active_context);
+    if (!context || READ_ONCE(context->task) != current)
+        context = whisky_find_task_context_rcu(current);
     frame = context ? READ_ONCE(context->driver_xstate) : NULL;
     active = frame && frame->active && !frame->suspended;
     rcu_read_unlock();
     if (active || (!context && whisky_nt_module_callback_entry(target)))
         return;
     memset(scope, 0, sizeof(*scope));
-    if (in_atomic() || irqs_disabled() ||
-        whisky_nt_native_callback_begin(scope, false))
+    if (in_atomic() || irqs_disabled()) {
+        pr_emerg("whisky_ntmm: native callback entered in atomic context target=%px task=%px atomic=%d irqs=%d preempt=%x context=%px frame=%px active=%d suspended=%d\n",
+                 target, current, in_atomic(), irqs_disabled(), preempt_count(),
+                 context, frame, frame ? frame->active : 0,
+                 frame ? frame->suspended : 0);
         whisky_nt_bugcheck(0x139, (unsigned long)target);
+    }
+    int error = whisky_nt_native_callback_begin(scope, false);
+    if (error) {
+        pr_emerg("whisky_ntmm: native callback setup failed target=%px task=%px error=%d context=%px frame=%px active=%d suspended=%d preempt=%x\n",
+                 target, current, error, context, frame,
+                 frame ? frame->active : 0, frame ? frame->suspended : 0,
+                 preempt_count());
+        whisky_nt_bugcheck(0x139, (unsigned long)target);
+    }
     if (!scope->frame.active)
         return;
     image = whisky_nt_get_kernel_image_for_ip((unsigned long)target);
@@ -68914,6 +68909,8 @@ static int __init whisky_ntmm_init(void)
         return -EINVAL;
     }
     whisky_translate_gs = !strcmp(whisky_gs_mode, "translated");
+    pr_info("whisky_ntmm: active paging LA%u (CR4.LA57=%u)\n",
+            __VIRTUAL_MASK_SHIFT + 1, !!(__read_cr4() & X86_CR4_LA57));
     /* A fixed anchor keeps the same leader's creation time stable if its
      * NT object is reconstructed after a wall-clock adjustment. */
     getboottime64(&boot_time);

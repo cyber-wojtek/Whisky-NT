@@ -220,6 +220,14 @@ Focused PFN/MDL comparisons, IPI queries and integrated tests pass in both
 execution modes on stock LTS 6.18.66 and four-level Arch 7.3.6-arch1-2.
 Explicit large-leaf and concurrent-unmap stress remain unverified. The TCG CPU
 exposes no CET capability, so these runs leave hardware CET enforcement untested.
+
+The PTI aperture supports LA48 and LA57 through the same code path. Whisky
+uses Linux’s active paging depth to select a canonical address and adds a
+P4D table only when five-level paging is active. LA57 hosts can keep
+five-level paging enabled. KUSER_SHARED_DATA keeps its fixed Windows
+address and uses the fault fallback when the host cannot publish the
+supervisor alias through an existing shared page-table path.
+
 The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. A strict replay tied to the current pushed source has not been recorded. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
 
 `IoOpenDriverRegistryKey` validates the service `Type` and opens
