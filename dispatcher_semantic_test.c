@@ -24,6 +24,10 @@ __declspec(dllimport) LONG KeClearEvent(void *event);
 __declspec(dllimport) NTSTATUS KeWaitForSingleObject(
     void *object, ULONG wait_reason, UCHAR wait_mode, UCHAR alertable,
     const long long *timeout);
+__declspec(dllimport) NTSTATUS KeWaitForMultipleObjects(
+    ULONG count, void **objects, ULONG wait_type, ULONG wait_reason,
+    UCHAR wait_mode, UCHAR alertable, const long long *timeout,
+    void *wait_blocks);
 __declspec(dllimport) LONG KeReleaseMutex(void *mutex, UCHAR wait);
 __declspec(dllimport) void *KeGetCurrentThread(void);
 __declspec(dllimport) UCHAR KeAlertThread(void *thread, UCHAR mode);
@@ -1424,6 +1428,8 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (force_base_relocation != &mutant)
         return (NTSTATUS)0xc0000010;
     if (entry_count++ == 0) {
+        void *objects[] = { notification_event };
+
         status = test_dpc_lifecycle();
         if (status)
             return status;
@@ -1435,6 +1441,10 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
             KeWaitForSingleObject(notification_event, 0x22, 0, 0, 0) != 0 ||
             KeClearEvent(notification_event) != 1)
             return (NTSTATUS)0xc0000011;
+        if (KeSetEvent(notification_event, 0, 1) != 0 ||
+            KeWaitForMultipleObjects(1, objects, 0, 0x22, 0, 0, 0, 0) != 0 ||
+            KeClearEvent(notification_event) != 1)
+            return (NTSTATUS)0xc0010091L;
         KeInitializeMutex(mutant, 0);
         if (mutant[0x31] != 1)
             return (NTSTATUS)0xc0000012;

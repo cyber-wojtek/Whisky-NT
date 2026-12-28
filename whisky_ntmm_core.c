@@ -223,52 +223,27 @@ static struct page *whisky_lcpb_alloc_table(struct page *source, gfp_t flags)
 	return owned->page;
 }
 
-/* These ABIs are qualified for exact stock builds only. The Arch build
- * is reserved for isolated qualification; production admission remains off. */
 static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
                                   unsigned long *bitmap_base)
 {
-	static const u8 lts_id[] = {
-		0x87, 0xc8, 0xf9, 0xd9, 0x4e, 0x4a, 0xfc, 0xcc, 0xd6, 0xef,
-		0x33, 0xc9, 0xaf, 0x72, 0x4d, 0xaa, 0x66, 0xa9, 0x64, 0x2c,
-	};
-	static const u8 arch_id[] = {
-		0xb9, 0xe6, 0xd7, 0x39, 0x7c, 0x55, 0x7a, 0xa4, 0xde, 0xc8,
-		0x65, 0x02, 0xd9, 0xcb, 0xc3, 0x2a, 0x06, 0x88, 0x4e, 0xa7,
-	};
 	static const unsigned long offsets[] = { 0 };
-	struct kprobe identity = { .symbol_name = "vmlinux_build_id" };
 	struct kprobe allocator = { .symbol_name = "pcpu_get_vm_areas" };
-	typedef struct vm_struct **(*reserve_lts_t)(const unsigned long *,
+	typedef struct vm_struct **(*reserve_t)(const unsigned long *,
 			const size_t *, int, size_t);
-	typedef struct vm_struct **(*reserve_arch_t)(const unsigned long *,
+	typedef struct vm_struct **(*reserve_gfp_t)(const unsigned long *,
 			const size_t *, int, size_t, gfp_t);
 	char symbol[KSYM_SYMBOL_LEN];
-	u8 build_id[sizeof(lts_id)];
 	struct vm_struct **areas;
 	struct vm_struct *area;
 	unsigned long target, base, end;
 	size_t span;
 	u32 entry;
-	bool arch_abi;
 	int status;
 
+	static_assert(__same_type(&pcpu_get_vm_areas, reserve_t) ||
+		      __same_type(&pcpu_get_vm_areas, reserve_gfp_t));
+
 	if (pgtable_l5_enabled() || !in_task() || !preemptible())
-		return -EOPNOTSUPP;
-	/* As for init_mm, registration rejects a data target after resolving
-	 * its address. Validate symbol identity before reading the object. */
-	status = register_kprobe(&identity);
-	if (!status)
-		unregister_kprobe(&identity);
-	if (!identity.addr)
-		return -EOPNOTSUPP;
-	sprint_symbol(symbol, (unsigned long)identity.addr);
-	if (strncmp(symbol, "vmlinux_build_id+0x0/",
-		    sizeof("vmlinux_build_id+0x0/") - 1) ||
-	    copy_from_kernel_nofault(build_id, identity.addr, sizeof(build_id)))
-		return -EOPNOTSUPP;
-	arch_abi = !memcmp(build_id, arch_id, sizeof(build_id));
-	if (!arch_abi && memcmp(build_id, lts_id, sizeof(build_id)))
 		return -EOPNOTSUPP;
 
 	status = register_kprobe(&allocator);
@@ -290,12 +265,12 @@ static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
 	if (check_add_overflow(bitmap_size, alignment, &span) ||
 	    check_add_overflow(span, alignment, &span))
 		return -EOVERFLOW;
-	if (arch_abi)
-		areas = ((reserve_arch_t)target)(offsets, &span,
-					ARRAY_SIZE(offsets), alignment, GFP_KERNEL);
+	if (__same_type(&pcpu_get_vm_areas, reserve_gfp_t))
+		areas = ((reserve_gfp_t)target)(offsets, &span,
+				       ARRAY_SIZE(offsets), alignment, GFP_KERNEL);
 	else
-		areas = ((reserve_lts_t)target)(offsets, &span,
-				       ARRAY_SIZE(offsets), alignment);
+		areas = ((reserve_t)target)(offsets, &span,
+				    ARRAY_SIZE(offsets), alignment);
 	if (!areas)
 		return -ENOMEM;
 	area = areas[0];
@@ -9221,7 +9196,7 @@ static bool whisky_nt_dispatcher_auto_reset(
     return type == 1 || type == 9;
 }
 
-static bool whisky_nt_dispatch_consume_handoff(void);
+static void whisky_nt_dispatch_consume_handoff(void);
 static void whisky_nt_dispatch_prepare_handoff(void);
 static bool whisky_nt_deliver_apc(struct whisky_task_context *context,
                                   u8 mode);
@@ -9560,10 +9535,10 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeSetEvent(
         wake_up(whisky_nt_event_wait_queue(event));
     else
         wake_up_all(whisky_nt_event_wait_queue(event));
-    if (wait) {
+    /* The handoff owns the extra preemption hold while PE code runs. */
+    if (wait)
         whisky_nt_dispatch_prepare_handoff();
-    } else
-        whisky_nt_xstate_resume();
+    whisky_nt_xstate_resume();
     return previous;
 }
 
@@ -9629,10 +9604,9 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeReleaseMutex(
         wake_up_all(whisky_nt_event_wait_queue(mutex));
     if (apcs_reenabled && !wait)
         whisky_nt_maybe_deliver_apcs();
-    if (wait) {
+    if (wait)
         whisky_nt_dispatch_prepare_handoff();
-    } else
-        whisky_nt_xstate_resume();
+    whisky_nt_xstate_resume();
     return previous;
 }
 
@@ -9653,7 +9627,6 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForSingleObject(
         .priority_boosted = false,
     };
     wait_queue_head_t *queue;
-    bool handed_off;
     clockid_t clock = CLOCK_MONOTONIC;
     ktime_t deadline = 0;
     unsigned long flags;
@@ -9666,13 +9639,11 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForSingleObject(
     state.thread_context = whisky_find_task_context_rcu(current);
     rcu_read_unlock();
     if (!event || wait_mode > 1 || !state.thread_context) {
-        if (whisky_nt_dispatch_consume_handoff())
-            whisky_nt_xstate_resume();
+        whisky_nt_dispatch_consume_handoff();
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
     }
-    handed_off = whisky_nt_dispatch_consume_handoff();
-    if (!handed_off)
-        whisky_nt_xstate_suspend();
+    whisky_nt_xstate_suspend();
+    whisky_nt_dispatch_consume_handoff();
     if (timeout)
         deadline = whisky_nt_wait_deadline(READ_ONCE(*timeout), &clock);
     while (whisky_nt_deliver_apc(state.thread_context, 0))
@@ -10026,22 +9997,26 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForMultipleObjects(
     ktime_t deadline = 0;
     u32 queue_count = 0;
     u32 index;
-    bool handed_off;
     s32 status;
 
+    whisky_nt_xstate_suspend();
+    whisky_nt_dispatch_consume_handoff();
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
     if (!count || count > 64 || !objects ||
         wait_type > 1 || wait_mode > 1 ||
         count > SIZE_MAX / sizeof(state->events[0]))
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto resume;
     if (!wait_block_array && count > 3)
         whisky_nt_bugcheck(0xc, count);
+    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
     if (wait_block_array &&
         !IS_ALIGNED((unsigned long)wait_block_array,
                     __alignof__(struct whisky_nt_wait_block_layout)))
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto resume;
+    status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
     state = kzalloc(sizeof(*state), GFP_KERNEL);
     if (!state)
-        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto resume;
     state->task = current;
     state->count = count;
     state->wait_blocks = wait_block_array ? wait_block_array :
@@ -10052,31 +10027,25 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForMultipleObjects(
     state->original_nice = task_nice(current);
     state->wait_mode = wait_mode;
     state->alertable = !!alertable;
+    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
     if (copy_from_kernel_nofault(state->events, objects,
-                                 count * sizeof(state->events[0]))) {
-        kfree(state);
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    }
+                                 count * sizeof(state->events[0])))
+        goto free_state;
 
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
     rcu_read_lock();
     state->thread_context = whisky_find_task_context_rcu(current);
     rcu_read_unlock();
-    if (!state->thread_context) {
-        kfree(state);
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    }
+    if (!state->thread_context)
+        goto free_state;
     for (index = 0; index < count; ++index) {
         u32 prior;
 
-        if (!state->events[index]) {
-            kfree(state);
-            return WHISKY_NT_STATUS_INVALID_PARAMETER;
-        }
+        if (!state->events[index])
+            goto free_state;
         for (prior = 0; prior < index; ++prior)
-            if (state->events[prior] == state->events[index]) {
-                kfree(state);
-                return WHISKY_NT_STATUS_INVALID_PARAMETER;
-            }
+            if (state->events[prior] == state->events[index])
+                goto free_state;
         state->queues[index] =
             whisky_nt_event_wait_queue(state->events[index]);
         for (prior = 0; prior < queue_count; ++prior)
@@ -10086,23 +10055,16 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForMultipleObjects(
             state->queues[queue_count++] = state->queues[index];
     }
 
-    handed_off = whisky_nt_dispatch_consume_handoff();
-    if (!handed_off)
-        whisky_nt_xstate_suspend();
     if (timeout)
         deadline = whisky_nt_wait_deadline(READ_ONCE(*timeout), &clock);
     while (whisky_nt_deliver_apc(state->thread_context, 0))
         ;
     status = whisky_nt_dispatch_try_acquire_multiple(state);
-    if (status != WHISKY_NT_STATUS_PENDING) {
-        whisky_nt_xstate_resume();
-        kfree(state);
-        return status;
-    }
+    if (status != WHISKY_NT_STATUS_PENDING)
+        goto free_state;
     if (timeout && whisky_nt_wait_expired(deadline, clock)) {
-        whisky_nt_xstate_resume();
-        kfree(state);
-        return WHISKY_NT_STATUS_TIMEOUT;
+        status = WHISKY_NT_STATUS_TIMEOUT;
+        goto free_state;
     }
 
     for (index = 0; index < queue_count; ++index) {
@@ -10175,8 +10137,10 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForMultipleObjects(
     }
     if (state->priority_boosted)
         set_user_nice(current, state->original_nice);
-    whisky_nt_xstate_resume();
+free_state:
     kfree(state);
+resume:
+    whisky_nt_xstate_resume();
     return status;
 }
 
@@ -23060,7 +23024,7 @@ static void whisky_nt_maybe_deliver_apcs(void)
     whisky_context_put(context);
 }
 
-static bool whisky_nt_dispatch_consume_handoff(void)
+static void whisky_nt_dispatch_consume_handoff(void)
 {
     struct whisky_task_context *context;
     bool pending = false;
@@ -23076,12 +23040,11 @@ static bool whisky_nt_dispatch_consume_handoff(void)
         irql = READ_ONCE(context->nt_irql);
     rcu_read_unlock();
     if (!pending)
-        return false;
+        return;
     if (irql == 2)
         pr_emerg("whisky_ntmm: DPC dispatcher handoff consume pc=%x caller=%pS\n",
                  preempt_count(), (void *)__builtin_return_address(0));
     preempt_enable();
-    return true;
 }
 
 static void whisky_nt_dispatch_prepare_handoff(void)

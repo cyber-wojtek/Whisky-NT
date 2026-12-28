@@ -5,6 +5,7 @@ EXPORTS
     KeClearEvent
     KeInitializeMutex
     KeWaitForSingleObject
+    KeWaitForMultipleObjects
     KeReleaseMutex
     KeGetCurrentThread
     KeAlertThread
