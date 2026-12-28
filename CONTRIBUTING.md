@@ -17,6 +17,8 @@ Contributions should preserve Whisky's fundamental architectural objectives:
 
 The current kernel-integrated architecture supersedes the original ptrace-based implementation.
 
+The module requires an explicit supervisor IBT policy when it loads. Changes to that policy must preserve Linux protection across CPU hotplug and power-management transitions. Validate policy changes in the disposable guest workflow and keep qualification-only build options separate from ordinary module builds.
+
 New development should extend the current architecture rather than recreate the superseded syscall-supervision environment.
 
 ## Reverse engineering and compatibility target
@@ -38,6 +40,7 @@ Relevant evidence includes:
 - Genuine Windows binary execution.
 
 The repository has focused semantic fixtures and integrated regressions for NT executive behavior. Their coverage and current results are recorded in the README. Changes should identify the affected fixtures and preserve relevant regression coverage.
+The import-provider, Timer2, DPC snapshot, MDL, and work-item fixtures are part of that coverage. Changes affecting PE callback targets or supervisor IBT must include the corresponding fixture results and identify whether the result is a build check, a guest runtime check, or a historical observation.
 
 Document relevant symbol names, structure layouts, parameter semantics, observable side effects, and build-specific dependencies where applicable.
 
@@ -59,6 +62,7 @@ Depending on the interface, this may include:
 - Memory allocation, ownership, and protection.
 - Synchronization requirements.
 - Execution contexts and IRQL restrictions.
+- Supervisor IBT policy, CPU hotplug, and power-management transitions.
 - Error and exception behaviour.
 - Registry and configuration dependencies.
 - Observable side effects.
