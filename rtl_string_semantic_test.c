@@ -9,6 +9,7 @@ struct unicode_string { USHORT Length, MaximumLength; uint32_t pad; uint16_t *Bu
 
 extern void RtlInitAnsiString(struct ansi_string *, const char *);
 extern uint32_t RtlxAnsiStringToUnicodeSize(const struct ansi_string *);
+extern uint32_t RtlxUnicodeStringToAnsiSize(const struct unicode_string *);
 extern uint32_t RtlAnsiStringToUnicodeSize(const struct ansi_string *);
 extern void RtlCopyUnicodeString(struct unicode_string *, const struct unicode_string *);
 extern NTSTATUS RtlUnicodeStringToAnsiString(struct ansi_string *, const struct unicode_string *, UCHAR);
@@ -31,6 +32,8 @@ NTSTATUS DriverEntry(void *driver, void *path)
     static const uint16_t umlaut_lower_text[] = { 0x00e4 };
     static const uint16_t umlaut_upper_text[] = { 0x00c4 };
     struct unicode_string source = { 6, 8, 0, (uint16_t *)source_text };
+    struct unicode_string ansi_size_source = { 6, 8, 0,
+                                                (uint16_t *)source_text };
     struct unicode_string lowercase;
     struct unicode_string uppercase;
     struct unicode_string prefix;
@@ -51,6 +54,14 @@ NTSTATUS DriverEntry(void *driver, void *path)
     NTSTATUS status;
     (void)path;
     ((struct driver_prefix *)driver)->unload = unload;
+    if (RtlxUnicodeStringToAnsiSize(&ansi_size_source) != 4)
+        return fail(15);
+    ansi_size_source.Length = 0;
+    if (RtlxUnicodeStringToAnsiSize(&ansi_size_source) != 1)
+        return fail(16);
+    ansi_size_source.Length = 3;
+    if (RtlxUnicodeStringToAnsiSize(&ansi_size_source) != 2)
+        return fail(17);
     lowercase.Length = lowercase.MaximumLength = sizeof(lowercase_text);
     lowercase.Buffer = (uint16_t *)lowercase_text;
     uppercase.Length = uppercase.MaximumLength = sizeof(uppercase_text);

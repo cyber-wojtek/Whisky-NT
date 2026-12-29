@@ -4,6 +4,7 @@ EXPORTS
     KeGetCurrentProcessorNumberEx
     KeQueryActiveProcessorCountEx
     KeGetCurrentIrql
+    KeGetEffectiveIrql
     KfRaiseIrql
     KeLowerIrql
     KeGetCurrentThread

@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwCreateIoCompletion
+    ZwRemoveIoCompletionEx
+    IoSetIoCompletionEx
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ZwClose
+    ZwQueryWnfStateData

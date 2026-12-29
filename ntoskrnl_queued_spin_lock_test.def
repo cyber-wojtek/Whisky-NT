@@ -6,6 +6,7 @@ EXPORTS
     KeReleaseInStackQueuedSpinLock
     KeReleaseInStackQueuedSpinLockFromDpcLevel
     KeGetCurrentIrql
+    KeGetEffectiveIrql
     KeGetCurrentProcessorNumber
     KeInitializeDpc
     KeSetTargetProcessorDpc

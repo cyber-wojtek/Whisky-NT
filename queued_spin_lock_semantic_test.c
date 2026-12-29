@@ -14,6 +14,7 @@ struct waiter {
     uint32_t cpu;
     uint32_t order;
     uint8_t irql;
+    uint8_t effective_irql;
     uint8_t released_irql;
 };
 
@@ -31,6 +32,7 @@ NT_API void KeAcquireInStackQueuedSpinLockRaiseToSynch(uint64_t *, struct lock_h
 NT_API void KeReleaseInStackQueuedSpinLock(struct lock_handle *);
 NT_API void KeReleaseInStackQueuedSpinLockFromDpcLevel(struct lock_handle *);
 NT_API uint8_t KeGetCurrentIrql(void);
+NT_API uint8_t KeGetEffectiveIrql(void);
 NT_API uint32_t KeGetCurrentProcessorNumber(void);
 NT_API void KeInitializeDpc(void *, void (*)(void *, void *, void *, void *), void *);
 NT_API void KeSetTargetProcessorDpc(void *, int8_t);
@@ -53,6 +55,7 @@ static void wait_for_lock(void *dpc, void *context, void *first, void *second)
     KeAcquireInStackQueuedSpinLockAtDpcLevel(&lock, &waiter->handle);
     waiter->cpu = KeGetCurrentProcessorNumber();
     waiter->irql = KeGetCurrentIrql();
+    waiter->effective_irql = KeGetEffectiveIrql();
     waiter->order = ++acquisition_order;
     KeReleaseInStackQueuedSpinLockFromDpcLevel(&waiter->handle);
     waiter->released_irql = KeGetCurrentIrql();
@@ -87,13 +90,16 @@ int32_t DriverEntry(struct driver_object *driver, void *registry)
     (void)registry;
     if (initial || KeGetCurrentProcessorNumber() != 0)
         return 0xc0012d01U;
+    if (KeGetEffectiveIrql() != initial)
+        return 0xc0012d06U;
     for (unsigned int index = 0; index < 2; ++index) {
         KeInitializeDpc(waiters[index].dpc, wait_for_lock, &waiters[index]);
         KeSetTargetProcessorDpc(waiters[index].dpc, index + 1);
     }
 
     KeAcquireInStackQueuedSpinLock(&lock, &owner);
-    if (KeGetCurrentIrql() != 2 || owner.old_irql != initial ||
+    if (KeGetCurrentIrql() != 2 || KeGetEffectiveIrql() != 2 ||
+        owner.old_irql != initial ||
         owner.lock != (uintptr_t)&lock || owner.next || lock != (uintptr_t)&owner)
         status = 0xc0012d02U;
     for (unsigned int index = 0; !status && index < 2; ++index) {
@@ -115,7 +121,8 @@ int32_t DriverEntry(struct driver_object *driver, void *registry)
         struct waiter *waiter = &waiters[index];
 
         if (waiter->order != index + 1 || waiter->cpu != index + 1 ||
-            waiter->irql != 2 || waiter->released_irql != 2 ||
+            waiter->irql != 2 || waiter->effective_irql != 2 ||
+            waiter->released_irql != 2 ||
             waiter->handle.old_irql != 0xfe || waiter->handle.next)
             return 0xc0012d05U;
     }

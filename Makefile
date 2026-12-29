@@ -14,7 +14,7 @@ all:
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test activity-trace-semantic-test io-create-arc-name-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test ex-work-item-semantic-test error-log-allocation-semantic-test
+.PHONY: all clean probe-test nt-dispatch-test kuser-alias-test pe-loader-test provider-graph-test module-import-semantic-test secure-kernel-semantic-test driver-graph-test pci-handoff-test pci-config-semantic-test avl-semantic-test dispatcher-semantic-test dispatcher-graph-test mdl-semantic-test irp-semantic-test irp-completion-semantic-test pool-semantic-test pool-priority-policy-test registry-semantic-test rtl-string-semantic-test etw-semantic-test activity-trace-semantic-test io-create-arc-name-semantic-test pnp-semantic-test pnp-target-relation-test seh-semantic-test rtl-bitmap-semantic-test timer2-semantic-test guarded-mutex-semantic-test driver-object-extension-semantic-test remove-lock-semantic-test slist-semantic-test interlocked-list-semantic-test feature-buffer-test feature-configuration-semantic-test xstate-extended-feature-semantic-test directory-object-semantic-test ex-work-item-semantic-test error-log-allocation-semantic-test efi-environment-semantic-test
 
 probe-test:
 	$(CC) -O2 -Wall -Wextra -I. probe_test.c -o probe_test
@@ -27,6 +27,25 @@ kuser-alias-test:
 
 pe-loader-test:
 	$(CC) -O2 -Wall -Wextra -I. pe_loader_test.c -o pe_loader_test
+
+efi-environment-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-builtin -c efi_environment_semantic_test.c -o efi-available.obj
+	llvm-lib /def:ntoskrnl_efi_environment_test.def /machine:x64 /out:efi_environment_semantic_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no efi-available.obj efi_environment_semantic_test.lib /out:efi-available.sys
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fno-builtin -DWHISKY_EFI_TEST_UNAVAILABLE -c efi_environment_semantic_test.c -o efi-unavailable.obj
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no efi-unavailable.obj efi_environment_semantic_test.lib /out:efi-unavailable.sys
+
+.PHONY: io-completion-semantic-test
+io-completion-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c io_completion_semantic_test.c -o io_completion_semantic_test.obj
+	llvm-lib /def:ntoskrnl_io_completion_test.def /machine:x64 /out:ntoskrnl_io_completion_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no io_completion_semantic_test.obj ntoskrnl_io_completion_test.lib /out:io_completion_semantic_test.sys
+
+.PHONY: wnf-query-semantic-test
+wnf-query-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c wnf_query_semantic_test.c -o wnf_query_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wnf_query_test.def /machine:x64 /out:ntoskrnl_wnf_query_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wnf_query_semantic_test.obj ntoskrnl_wnf_query_test.lib /out:wnf_query_semantic_test.sys
 
 .PHONY: gs-standalone-semantic-test
 gs-standalone-semantic-test:

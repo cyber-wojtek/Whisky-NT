@@ -186,9 +186,26 @@ The import fixture builds providers with and without ENDBR entries to exercise
 that path. The update also expands Timer2, DPC snapshot, MDL, and work-item
 fixtures and fixes the dispatcher graph build to use its source in this checkout.
 
+EFI runtime variable reads now back `NtGetEnvironmentVariableEx` and
+`NtQueryEnvironmentVariableInfoEx`. The implementation gates calls on EFI
+availability, privilege, IRQL, and service support, maps EFI statuses, and
+publishes outputs through fault-safe copies. The Windows fixture checks
+variable sizing, attributes, successful reads, missing variables, and query
+information. The unavailable-runtime fixture checks
+`STATUS_NOT_IMPLEMENTED` and untouched outputs. Both fixtures passed the
+standalone lifecycle replay in native GS and translated FS on Linux
+6.18.66-1-lts. Evidence is in
+`/mnt/data2/whisky-lab/pshed-firmware-read/focused-fixed-2238.log` and
+`focused-fixed-2243.log`. Each run records the same module and graph-test
+hashes, a distinct fixture hash, successful entry and unload, and restored host
+interrupt state.
+
 Earlier Wdf01000 admission results below belong to their recorded source
-snapshots. The December 28 update has no new strict Windows 10 boot-replay
-result recorded here.
+snapshots. The current-source ordered replay records CNG entry success and
+PSHED admission in native GS and translated FS, then stops at strict
+`msrpc.sys` admission with 22 unresolved imports. PSHED admission does not
+establish full runtime support. The replay details and next implementation
+boundary are recorded below.
 
 Persisted-state locations resolve through the native Registry redirection maps
 for keys and files. Source identifiers, custom value names, defaults, cached
@@ -231,7 +248,7 @@ supervisor alias through an existing shared page-table path.
 The `legacy_bitmap` reservation uses the active paging depth for its size.
 LA57 bitmap runtime behavior remains unverified.
 
-The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. A strict replay tied to the current pushed source has not been recorded. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
+The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. The current-source ordered replay on Linux 6.18.66-1-lts passes CNG `DriverEntry` and admits `PSHED.DLL` in native GS and translated FS. After implementing shared SID/security descriptor/string helpers, SList flush, selected ALPC port calls, thread alert, feature usage reporting, and token queries, strict `msrpc.sys` admission now stops on 22 unresolved imports spanning ALPC sections/connections, I/O completion, silo and process attachment, thread token operations, and WNF. The remainder of the ordered graph did not run. The five PSHED imports are exported, but the environment-variable HAL calls and hibernation-range call currently return conservative fallback statuses, WHEA event logging is dropped, and the error-source accessor exposes the internal configuration record. Those behaviors need target-backed validation before claiming PSHED runtime support. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
 
 `IoOpenDriverRegistryKey` validates the service `Type` and opens
 `Parameters` with the target access mask. Persistent state resolves
@@ -402,7 +419,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The recorded Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with nine unresolved imports at the earlier DMA bus-interface snapshot. Later pushed source changes have focused fixture coverage, but no strict WDF replay tied to the current pushed source is recorded here. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. Integrated nested migration and affinity fixtures pass in both modes. Full integrated SEH retains the TCG `0xe8044009` result.
+Whisky executes genuine Windows AMD64 kernel binaries. The current Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects MSRPC with 18 unresolved imports. I/O completion APIs and `ZwQueryWnfStateData` now resolve. The completion fixture passes in both modes with clean unload, covering empty-queue timeout, packet post/dequeue, invalid handle, and unsupported object attributes. The WNF query fixture passes in both modes for unsupported explicit scope and a missing state. A registered WNF state success case remains untested. ACPI and PCI device start remain beyond the MSRPC gate. WDF is staged as a provider but its strict admission and `DriverEntry` remain unverified. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. Integrated nested migration and affinity fixtures pass in both modes. Full integrated SEH retains the TCG `0xe8044009` result.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -647,7 +664,11 @@ make ex-work-item-semantic-test
 make feature-notification-semantic-test
 make module-import-ibt-test
 make timer2-semantic-test
+make efi-environment-semantic-test
 ```
+
+The EFI target builds available-runtime and unavailable-runtime PE fixtures.
+The runtime replay result is recorded above.
 
 The fixture recipes invoke `clang`, `lld-link`, and `llvm-lib` from `PATH` and target `x86_64-pc-windows-msvc`.
 

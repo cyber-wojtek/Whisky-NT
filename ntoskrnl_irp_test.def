@@ -20,6 +20,9 @@ EXPORTS
     IoIsFileOriginRemote
     IoSetFileOrigin
     IoGetDeviceObjectPointer
+    IoGetInitiatorProcess
+    IoReplaceFileObjectName
+    PsGetCurrentProcess
     ZwCreateFile
     ZwClose
     IoAllocateWorkItem

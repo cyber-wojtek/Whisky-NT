@@ -14,6 +14,7 @@ __declspec(dllimport) uint32_t KeGetProcessorIndexFromNumber(const struct proces
 __declspec(dllimport) void KeProcessorGroupAffinity(struct group_affinity *,uint32_t);
 __declspec(dllimport) uint32_t KeQueryMaximumProcessorCountEx(uint16_t);
 __declspec(dllimport) uint8_t KeGetCurrentIrql(void);
+__declspec(dllimport) uint8_t KeGetEffectiveIrql(void);
 __declspec(dllimport) uint8_t KfRaiseIrql(uint8_t);
 __declspec(dllimport) void KeLowerIrql(uint8_t);
 __declspec(dllimport) void *KeGetCurrentThread(void);
@@ -88,6 +89,7 @@ static uint64_t callback(uint64_t argument)
         state.threads[cpu] = thread;
     __asm__ volatile("mov %%cr8, %0" : "=r"(cr8));
     if (argument != state.cookie || KeGetCurrentIrql() != 14 || cr8 != 14 ||
+        KeGetEffectiveIrql() != 0xf ||
         !thread || PsGetCurrentThreadId() != *(void **)(thread + 0x480) ||
         !KeQueryPerformanceCounter(&frequency) || !frequency || cpu >= 64 ||
         (cpu == state.caller && (thread != state.caller_thread ||
