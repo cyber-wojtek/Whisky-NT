@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    IoFreeIrp
+    IoCreateDevice
+    IoDeleteDevice
+    IoStartPacket
+    IoStartNextPacket
+    IoSetStartIoAttributes
+    KeRemoveEntryDeviceQueue
+    IoReleaseCancelSpinLock
+    KeGetCurrentIrql
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql

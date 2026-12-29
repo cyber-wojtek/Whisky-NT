@@ -1,0 +1,21 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwAlpcCreatePort
+    ZwAlpcConnectPort
+    ZwAlpcConnectPortEx
+    ZwAlpcAcceptConnectPort
+    ZwAlpcDisconnectPort
+    ZwAlpcSendWaitReceivePort
+    ZwClose
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    PsGetCurrentThreadId
+    PsGetCurrentProcessId
+    ZwAlpcQueryInformationMessage
+    ZwAlpcCancelMessage
+    ZwAlpcCreateSecurityContext
+    ZwAlpcDeleteSecurityContext
+    KeGetCurrentThread
+    KeDelayExecutionThread
+    KeAlertThread

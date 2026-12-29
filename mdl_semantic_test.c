@@ -398,16 +398,24 @@ NTSTATUS DriverEntry(void *driver_object, struct unicode_string *registry_path)
     if (!locked)
         return (NTSTATUS)0xc0000006;
     MmProbeAndLockPages(locked, 0, 1);
-    if (!(*(USHORT *)((unsigned char *)locked + 0x0a) & 0x0002))
+    if (!(*(USHORT *)((unsigned char *)locked + 0x0a) & 0x0002)) {
+        IoFreeMdl(locked);
         return (NTSTATUS)0xc0000007;
+    }
     address = MmGetSystemAddressForMdlSafe(locked, 0);
-    if (!address || ((unsigned char *)address)[0] != 0x44 ||
-        ((unsigned char *)address)[3] != 0x77)
-        return (NTSTATUS)0xc0000008;
+    status = 0;
+    if (!address)
+        status = (NTSTATUS)0xc0000008;
+    else if (((volatile unsigned char *)address)[0] != 0x44)
+        status = (NTSTATUS)0xc0012220;
+    else if (((volatile unsigned char *)address)[3] != 0x77)
+        status = (NTSTATUS)0xc0012221;
     MmUnlockPages(locked);
     if (*(USHORT *)((unsigned char *)locked + 0x0a) & 0x0002)
-        return (NTSTATUS)0xc0000009;
+        status = (NTSTATUS)0xc0000009;
     IoFreeMdl(locked);
+    if (status)
+        return status;
     status = test_executable_alias();
     if (status)
         return status;

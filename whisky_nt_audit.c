@@ -97,7 +97,8 @@ static int audit_string(struct audit_cursor *cursor,
 
     if (copy_from_kernel_nofault(&source, parameter->address, sizeof(source)))
         return -EFAULT;
-    if (sizeof(wire) + source.length > parameter->length)
+    if ((source.length & 1) || source.length > source.maximum_length ||
+        sizeof(wire) + source.length > parameter->length)
         return -EINVAL;
     result = audit_reserve(cursor, sizeof(wire));
     if (result)
@@ -126,7 +127,8 @@ static int audit_sid_list(struct audit_cursor *cursor,
         return result;
     if (input.count && !input.entries)
         return -EFAULT;
-    wire = input;
+    wire.count = input.count;
+    wire.padding = 0;
     wire.entries = input.count ? offset + sizeof(input) : 0;
     if (cursor->wire)
         memcpy(cursor->wire + offset, &wire, sizeof(wire));
@@ -141,6 +143,8 @@ static int audit_sid_list(struct audit_cursor *cursor,
             !member.sid || copy_from_kernel_nofault(header,
                 (const void *)member.sid, sizeof(header)))
             return -EFAULT;
+        if (header[0] != 1 || header[1] > 15)
+            return -EINVAL;
         result = audit_bytes(cursor, member.sid, 8 + 4 * header[1]);
         if (result)
             return result;
@@ -207,6 +211,8 @@ static int audit_pack(const struct whisky_nt_audit_parameters *record,
             wire->entries[index].offset = offset;
     }
     *total = reserved;
+    if (cursor->offset > reserved)
+        return -EINVAL;
     if (wire) {
         wire->length = reserved;
         wire->flags |= WHISKY_NT_AUDIT_SELF_RELATIVE;
@@ -288,7 +294,7 @@ int whisky_nt_audit_submit(const struct whisky_nt_audit_parameters *record,
     u32 recovered = 0;
     int result;
 
-    if (record->count > ARRAY_SIZE(record->entries) ||
+    if (!record || record->count > ARRAY_SIZE(record->entries) ||
         (record->flags & WHISKY_NT_AUDIT_SELF_RELATIVE))
         return -EINVAL;
     spin_lock_irqsave(&audit_lock, flags);
@@ -388,8 +394,11 @@ void whisky_nt_audit_detach(enum whisky_nt_audit_channel channel,
     spin_lock_irqsave(&audit_lock, flags);
     if (audit_endpoints[channel] == endpoint) {
         audit_endpoints[channel] = NULL;
-        if (channel == WHISKY_NT_AUDIT_CHANNEL_LSA)
+        if (channel == WHISKY_NT_AUDIT_CHANNEL_LSA) {
             audit_policy_ready = false;
+            memset(audit_subcategories, 0, sizeof(audit_subcategories));
+            memset(audit_categories, 0, sizeof(audit_categories));
+        }
     }
     spin_unlock_irqrestore(&audit_lock, flags);
     mutex_unlock(&audit_delivery_lock);
@@ -446,7 +455,7 @@ bool whisky_nt_audit_should_report(u32 subcategory, u16 event_type, bool dispatc
     if (index >= ARRAY_SIZE(audit_subcategories))
         return false;
     spin_lock_irqsave(&audit_lock, flags);
-    if (!audit_closed) {
+    if (!audit_closed && audit_policy_ready) {
         if (event_type == 8)
             enabled = audit_subcategories[index][0];
         else if (dispatch || event_type == 16)

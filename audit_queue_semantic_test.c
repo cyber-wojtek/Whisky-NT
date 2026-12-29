@@ -76,6 +76,7 @@ static int __init audit_fixture_init(void)
     record = kzalloc(sizeof(*record), GFP_KERNEL);
     if (!record)
         return -ENOMEM;
+    CHECK(whisky_nt_audit_submit(NULL, false) == -EINVAL);
     CHECK(!whisky_nt_audit_should_report(100, 8, false));
     CHECK(whisky_nt_audit_publish_policy(&lsa, values, false) == -ENOTCONN);
     record->id = 12;
@@ -100,6 +101,7 @@ static int __init audit_fixture_init(void)
     CHECK(!completion_done(&delivered));
     CHECK(whisky_nt_audit_attach(WHISKY_NT_AUDIT_CHANNEL_LSA, &lsa) == 0);
     CHECK(whisky_nt_audit_publish_policy(&lsa, values, true) == 0);
+    CHECK(whisky_nt_audit_submit(NULL, false) == -EINVAL);
     CHECK(!whisky_nt_audit_should_report(100, 8, false));
     CHECK(whisky_nt_audit_publish_policy(&lsa, values, false) == 0);
     CHECK(whisky_nt_audit_should_report(100, 8, false));
@@ -122,6 +124,9 @@ static int __init audit_fixture_init(void)
     record->flags = WHISKY_NT_AUDIT_LSA;
     CHECK(whisky_nt_audit_submit(record, false) == 0);
     whisky_nt_audit_detach(WHISKY_NT_AUDIT_CHANNEL_LSA, &lsa);
+    CHECK(!whisky_nt_audit_should_report(100, 8, false));
+    CHECK(!whisky_nt_audit_should_report(101, 16, true));
+    CHECK(whisky_nt_audit_publish_policy(&lsa, values, false) == -ENOTCONN);
     CHECK(whisky_nt_audit_submit(record, false) == 1);
     record->flags = 0;
     record->id = 13;
@@ -131,6 +136,10 @@ static int __init audit_fixture_init(void)
     CHECK(whisky_nt_audit_attach(WHISKY_NT_AUDIT_CHANNEL_ETW, &etw) == 0);
     CHECK(WAIT(delivered) && seen == 1 && !bad);
     CHECK(whisky_nt_audit_attach(WHISKY_NT_AUDIT_CHANNEL_LSA, &lsa) == 0);
+    CHECK(!whisky_nt_audit_should_report(100, 8, false));
+    CHECK(whisky_nt_audit_publish_policy(&etw, values, false) == -ENOTCONN);
+    CHECK(!whisky_nt_audit_publish_policy(&lsa, values, false));
+    CHECK(whisky_nt_audit_should_report(100, 8, true));
     CHECK(WAIT(delivered));
     CHECK(WAIT(delivered));
     CHECK(WAIT(delivered) && seen == 4 && !bad);

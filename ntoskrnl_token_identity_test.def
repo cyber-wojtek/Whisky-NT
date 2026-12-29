@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwOpenProcessTokenEx
+    ZwDuplicateToken
+    ZwImpersonateAnonymousToken
+    ZwSetInformationThread
+    ZwOpenThreadTokenEx
+    ZwQueryInformationToken
+    ZwClose
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    KeDelayExecutionThread
+    KeGetCurrentThread

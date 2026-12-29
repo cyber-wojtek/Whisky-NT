@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoGetCurrentProcess
+    KeStackAttachProcess
+    KeUnstackDetachProcess
+    KeGetCurrentThread
+    PsGetHostSilo
+    PsGetCurrentSilo
+    PsGetCurrentServerSilo
+    PsAttachSiloToCurrentThread
+    PsDetachSiloFromCurrentThread

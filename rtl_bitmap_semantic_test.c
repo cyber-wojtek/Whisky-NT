@@ -655,37 +655,69 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     ULONG firmware_required_length = sizeof(firmware_partition) +
         sizeof(expected_firmware_path);
 
-    returned_length = 0xfeedface;
-    status = ZwQuerySystemInformation(0xc8, firmware_partition_buffer,
-                                      firmware_required_length - 1,
-                                      &returned_length);
-    if (status != (NTSTATUS)0xc0000023 ||
-        returned_length != firmware_required_length)
-        return (NTSTATUS)0xc0020030;
-    returned_length = 0xfeedface;
-    status = ZwQuerySystemInformation(0xc8, NULL,
-                                      sizeof(firmware_partition_buffer),
-                                      &returned_length);
-    if (status != (NTSTATUS)0xc0000023 ||
-        returned_length != firmware_required_length)
-        return (NTSTATUS)0xc0020031;
-    memset(firmware_partition_buffer, 0, sizeof(firmware_partition_buffer));
+    struct {
+        UCHAR identifier[16];
+        ULONG firmware_type;
+        ULONG padding;
+        uint64_t flags;
+    } environment = {};
     returned_length = 0;
-    status = ZwQuerySystemInformation(0xc8, firmware_partition_buffer,
-                                      sizeof(firmware_partition_buffer),
+    status = ZwQuerySystemInformation(90, &environment, sizeof(environment),
                                       &returned_length);
-    memcpy(&firmware_partition, firmware_partition_buffer,
-           sizeof(firmware_partition));
-    if (status || returned_length != firmware_required_length ||
-        firmware_partition.length != sizeof(expected_firmware_path) - 2 ||
-        firmware_partition.maximum_length !=
-            sizeof(firmware_partition_buffer) - sizeof(firmware_partition) ||
-        firmware_partition.buffer !=
-            (uint64_t)(uintptr_t)(firmware_partition_buffer +
-                                  sizeof(firmware_partition)) ||
-        memcmp((void *)(uintptr_t)firmware_partition.buffer,
-               expected_firmware_path, sizeof(expected_firmware_path)))
-        return (NTSTATUS)0xc002001e;
+    if (status || returned_length != sizeof(environment) ||
+        (environment.firmware_type != 1 && environment.firmware_type != 2))
+        return (NTSTATUS)0xc0020060;
+
+    /* Only the OS volume is configured. On EFI this does not identify
+     * an EFI system partition, even with a full output buffer. */
+    if (environment.firmware_type == 2) {
+        memset(firmware_partition_buffer, 0xa5, sizeof(firmware_partition_buffer));
+        for (ULONG index = 0; index < 3; ++index) {
+            returned_length = 0xfeedface;
+            status = ZwQuerySystemInformation(0xc8,
+                index == 1 ? NULL : firmware_partition_buffer,
+                index == 0 ? firmware_required_length - 1 :
+                             sizeof(firmware_partition_buffer),
+                &returned_length);
+            if (status != (NTSTATUS)0xc0000451 || returned_length != 0xfeedface)
+                return (NTSTATUS)(0xc0020061 + index);
+            for (ULONG byte = 0; byte < sizeof(firmware_partition_buffer); ++byte)
+                if (firmware_partition_buffer[byte] != 0xa5)
+                    return (NTSTATUS)0xc0020064;
+        }
+    } else {
+        returned_length = 0xfeedface;
+        status = ZwQuerySystemInformation(0xc8, firmware_partition_buffer,
+                                          firmware_required_length - 1,
+                                          &returned_length);
+        if (status != (NTSTATUS)0xc0000023 ||
+            returned_length != firmware_required_length)
+            return (NTSTATUS)0xc0020030;
+        returned_length = 0xfeedface;
+        status = ZwQuerySystemInformation(0xc8, NULL,
+                                          sizeof(firmware_partition_buffer),
+                                          &returned_length);
+        if (status != (NTSTATUS)0xc0000023 ||
+            returned_length != firmware_required_length)
+            return (NTSTATUS)0xc0020031;
+        memset(firmware_partition_buffer, 0, sizeof(firmware_partition_buffer));
+        returned_length = 0;
+        status = ZwQuerySystemInformation(0xc8, firmware_partition_buffer,
+                                          sizeof(firmware_partition_buffer),
+                                          &returned_length);
+        memcpy(&firmware_partition, firmware_partition_buffer,
+               sizeof(firmware_partition));
+        if (status || returned_length != firmware_required_length ||
+            firmware_partition.length != sizeof(expected_firmware_path) - 2 ||
+            firmware_partition.maximum_length !=
+                sizeof(firmware_partition_buffer) - sizeof(firmware_partition) ||
+            firmware_partition.buffer !=
+                (uint64_t)(uintptr_t)(firmware_partition_buffer +
+                                      sizeof(firmware_partition)) ||
+            memcmp((void *)(uintptr_t)firmware_partition.buffer,
+                   expected_firmware_path, sizeof(expected_firmware_path)))
+            return (NTSTATUS)0xc002001e;
+    }
 
     UCHAR isolated_user_mode[16];
     returned_length = 0;

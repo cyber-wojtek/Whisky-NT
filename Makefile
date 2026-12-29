@@ -47,6 +47,66 @@ wnf-query-semantic-test:
 	llvm-lib /def:ntoskrnl_wnf_query_test.def /machine:x64 /out:ntoskrnl_wnf_query_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wnf_query_semantic_test.obj ntoskrnl_wnf_query_test.lib /out:wnf_query_semantic_test.sys
 
+.PHONY: wnf-registered-semantic-test
+wnf-registered-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -DWHISKY_WNF_REGISTERED -c wnf_query_semantic_test.c -o wnf_registered_semantic_test.obj
+	llvm-lib /def:ntoskrnl_wnf_query_test.def /machine:x64 /out:ntoskrnl_wnf_query_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no wnf_registered_semantic_test.obj ntoskrnl_wnf_query_test.lib /out:wnf_registered_semantic_test.sys
+
+.PHONY: alpc-section-semantic-test
+alpc-section-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c alpc_section_semantic_test.c -o alpc_section_semantic_test.obj
+	llvm-lib /def:ntoskrnl_alpc_section_test.def /machine:x64 /out:ntoskrnl_alpc_section_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no alpc_section_semantic_test.obj ntoskrnl_alpc_section_test.lib /out:alpc_section_semantic_test.sys
+
+.PHONY: alpc-connection-semantic-test
+alpc-connection-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c alpc_connection_semantic_test.c -o alpc_connection_semantic_test.obj
+	llvm-lib /def:ntoskrnl_alpc_connection_test.def /machine:x64 /out:ntoskrnl_alpc_connection_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no alpc_connection_semantic_test.obj ntoskrnl_alpc_connection_test.lib /out:alpc_connection_semantic_test.sys
+
+.PHONY: token-query-semantic-test
+token-query-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c token_query_semantic_test.c -o token_query_semantic_test.obj
+	llvm-lib /def:ntoskrnl_token_query_test.def /machine:x64 /out:ntoskrnl_token_query_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no token_query_semantic_test.obj ntoskrnl_token_query_test.lib /out:token_query_semantic_test.sys
+
+.PHONY: token-identity-semantic-test
+token-identity-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c token_identity_semantic_test.c -o token_identity_semantic_test.obj
+	llvm-lib /def:ntoskrnl_token_identity_test.def /machine:x64 /out:ntoskrnl_token_identity_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no token_identity_semantic_test.obj ntoskrnl_token_identity_test.lib /out:token_identity_semantic_test.sys
+
+.PHONY: unicode-bounds-semantic-test
+unicode-bounds-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c unicode_bounds_semantic_test.c -o unicode_bounds_semantic_test.obj
+	llvm-lib /def:ntoskrnl_unicode_bounds_test.def /machine:x64 /out:ntoskrnl_unicode_bounds_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no unicode_bounds_semantic_test.obj ntoskrnl_unicode_bounds_test.lib /out:unicode_bounds_semantic_test.sys
+
+.PHONY: storage-executive-semantic-test
+storage-executive-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c storage_executive_semantic_test.c -o storage_executive_semantic_test.obj
+	llvm-lib /def:ntoskrnl_storage_executive_test.def /machine:x64 /out:ntoskrnl_storage_executive_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no storage_executive_semantic_test.obj ntoskrnl_storage_executive_test.lib /out:storage_executive_semantic_test.sys
+
+.PHONY: storage-irp-semantic-test
+storage-irp-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c storage_irp_semantic_test.c -o storage_irp_semantic_test.obj
+	llvm-lib /def:ntoskrnl_storage_irp_test.def /machine:x64 /out:ntoskrnl_storage_irp_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no storage_irp_semantic_test.obj ntoskrnl_storage_irp_test.lib /out:storage_irp_semantic_test.sys
+
+.PHONY: storage-packet-semantic-test
+storage-packet-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c storage_packet_semantic_test.c -o storage_packet_semantic_test.obj
+	llvm-lib /def:ntoskrnl_storage_packet_test.def /machine:x64 /out:ntoskrnl_storage_packet_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no storage_packet_semantic_test.obj ntoskrnl_storage_packet_test.lib /out:storage_packet_semantic_test.sys
+
+.PHONY: process-attach-semantic-test
+process-attach-semantic-test:
+	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -c process_attach_semantic_test.c -o process_attach_semantic_test.obj
+	llvm-lib /def:ntoskrnl_process_attach_test.def /machine:x64 /out:ntoskrnl_process_attach_test.lib
+	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no process_attach_semantic_test.obj ntoskrnl_process_attach_test.lib /out:process_attach_semantic_test.sys
+
 .PHONY: gs-standalone-semantic-test
 gs-standalone-semantic-test:
 	clang -target x86_64-pc-windows-msvc -c gs_standalone_semantic_test.S -o gs_standalone_semantic_test.obj
@@ -644,3 +704,16 @@ cache-coherency-semantic-test:
 	clang -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-protector -fcf-protection=branch -fms-extensions -fexceptions -fasync-exceptions -fno-builtin $(CACHE_COHERENCY_TEST_CFLAGS) -c cache_coherency_semantic_test.c -o cache_coherency_semantic_test.obj
 	llvm-lib /def:ntoskrnl_cache_coherency_test.def /machine:x64 /out:ntoskrnl_cache_coherency_test.lib
 	lld-link /dll /entry:DriverEntry /subsystem:native /nodefaultlib /machine:x64 /dynamicbase /fixed:no cache_coherency_semantic_test.obj ntoskrnl_cache_coherency_test.lib /out:cache_coherency_semantic_test.sys
+
+.PHONY: storage-host-test
+storage-host-test:
+	@set -eu; dir=$$(mktemp -d); trap 'rm -rf "$$dir"' EXIT; \
+	for name in registry packet; do \
+	  $(CC) -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -fno-strict-aliasing -ffunction-sections -fdata-sections -Wl,--gc-sections $(STORAGE_TEST_FLAGS) storage_"$$name"_host_test.c -o "$$dir/$$name"; \
+	  "$$dir/$$name"; \
+	done
+
+.PHONY: verify-storage-repeat
+verify-storage-repeat: storage-host-test
+	@test -n "$(STORAGE_EVIDENCE)" || { echo "STORAGE_EVIDENCE must name a repeat log directory" >&2; exit 1; }
+	python3 scripts/verify_storage_repeat.py "$(STORAGE_EVIDENCE)" --binaries "$(CURDIR)"

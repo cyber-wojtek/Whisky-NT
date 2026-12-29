@@ -1,0 +1,24 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoAllocateIrp
+    IoFreeIrp
+    IoGetGenericIrpExtension
+    IoSetGenericIrpExtension
+    IoGetPagingIoPriority
+    IoSetActivityIdIrp
+    IoPropagateActivityIdToThread
+    IoGetActivityIdThread
+    IoClearActivityIdThread
+    IoSetHardErrorOrVerifyDevice
+    IoSetStartIoAttributes
+    RtlWriteRegistryValue
+    RtlDeleteRegistryValue
+    IoCreateDevice
+    IoDeleteDevice
+    KeGetCurrentThread
+    ZwCreateKey
+    ZwQueryValueKey
+    ZwClose
+    IoReportInterruptActive
+    IoReportInterruptInactive
+    IoGetIoAttributionHandle

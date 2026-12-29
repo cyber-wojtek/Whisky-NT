@@ -240,6 +240,8 @@ struct whisky_ntmm_pci_claim {
 #define WHISKY_NTMM_BOOT_DRIVERS_COMPLETE _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x10)
 #define WHISKY_NTMM_BOOT_PHASE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x11, struct whisky_ntmm_boot_phase)
 #define WHISKY_NTMM_EM_DATABASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x12, struct whisky_ntmm_em_database)
+/* Wait through a complete action-worker pass with no new invalidations. */
+#define WHISKY_NTMM_PNP_DRAIN _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x20)
 #define WHISKY_NTMM_PNP_BIND_FIRMWARE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x13, struct whisky_ntmm_pnp_bind_firmware)
 #define WHISKY_NTMM_PCI_CLAIM _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x14, struct whisky_ntmm_pci_device)
 #define WHISKY_NTMM_PCI_RELEASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x15, struct whisky_ntmm_pci_device)

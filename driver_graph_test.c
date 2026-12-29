@@ -25,6 +25,37 @@
 
 static volatile unsigned char selector;
 
+/* Check while the creator still owns its mm. Process exit would hide an
+ * orphaned ALPC view. Object deletion may still be on the release queue. */
+static bool alpc_views_drained(void)
+{
+    for (unsigned int attempt = 0; attempt < 200; ++attempt) {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        char *line = NULL;
+        size_t capacity = 0;
+        bool found = false;
+
+        if (!maps) {
+            perror("open process maps");
+            return false;
+        }
+        while (getline(&line, &capacity, maps) >= 0) {
+            if (strstr(line, "whisky_alpc_section")) {
+                found = true;
+                break;
+            }
+        }
+        free(line);
+        bool complete = feof(maps) && !ferror(maps);
+        fclose(maps);
+        if (!found)
+            return complete;
+        usleep(10000);
+    }
+    fprintf(stderr, "ALPC view still mapped after driver teardown\n");
+    return false;
+}
+
 static int read_firmware_field(const char *entry, const char *field,
                                char *value, size_t capacity)
 {
@@ -251,10 +282,11 @@ static void stage_registry_snapshot(int fd, void *gateway, const char *path)
         request.key_path = (uintptr_t)key_path;
         request.value_name = (uintptr_t)value_name;
         request.data = (uintptr_t)data;
-        if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SET,
-                         (long)(uintptr_t)&request)) {
-            fprintf(stderr, "Registry snapshot record %u failed\n", index);
-            perror("registry snapshot");
+        long rc = gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SET,
+                               (long)(uintptr_t)&request);
+        if (rc) {
+            fprintf(stderr, "Registry snapshot record %u failed (%ld, %s)\n",
+                    index, rc, rc < 0 ? strerror((int)-rc) : "unexpected result");
             exit(EXIT_FAILURE);
         }
         free(key_path);
@@ -285,12 +317,12 @@ static void stage_registry_snapshot(int fd, void *gateway, const char *path)
             exit(EXIT_FAILURE);
         }
         request.key_path = (uintptr_t)key_path;
-        if (gateway_call(gateway, SYS_ioctl, fd,
-                         WHISKY_NTMM_REGISTRY_KEY_METADATA,
-                         (long)(uintptr_t)&request)) {
-            fprintf(stderr, "Registry key metadata record %u failed\n",
-                    index);
-            perror("registry key metadata");
+        long rc = gateway_call(gateway, SYS_ioctl, fd,
+                               WHISKY_NTMM_REGISTRY_KEY_METADATA,
+                               (long)(uintptr_t)&request);
+        if (rc) {
+            fprintf(stderr, "Registry key metadata record %u failed (%ld, %s)\n",
+                    index, rc, rc < 0 ? strerror((int)-rc) : "unexpected result");
             exit(EXIT_FAILURE);
         }
         free(key_path);
@@ -1177,6 +1209,8 @@ int main(int argc, char **argv)
         }
         if (image_unload_result)
             passed = false;
+        if (wmilib.image_id && unload_image(fd, &wmilib.image_id, "wmilib.sys"))
+            passed = false;
         if (hal.image_id && unload_image(fd, &hal.image_id, "hal.dll"))
             passed = false;
         if (host_affinity_saved &&
@@ -1189,8 +1223,14 @@ int main(int argc, char **argv)
         if (kernel.image_id && unload_image(fd, &kernel.image_id, "ntoskrnl.exe"))
             passed = false;
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (ioctl(fd, WHISKY_NTMM_PNP_DRAIN, 0)) {
+            perror("drain PnP actions");
+            passed = false;
+        }
         if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
             prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
+            passed = false;
+        if (!alpc_views_drained())
             passed = false;
         printf("Standalone PE %s%s%s %s load=%ld/%d executable=%u unresolved=%u "
                "entry=%08x object=%p start=%ld/%d stop=%ld/%d unload_called=%u "

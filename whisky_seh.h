@@ -78,6 +78,9 @@ struct whisky_seh_context {
     u64 last_exception_from_rip;
 } __aligned(16);
 
+extern void whisky_nt_seh_retire_imports(
+    const struct whisky_seh_context *context);
+
 struct whisky_seh_context_chunk {
     s32 offset;
     u32 length;
