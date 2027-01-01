@@ -179,6 +179,43 @@ The table describes the design scope. See [Current development status](#current-
 
 ## Current development status
 
+### January 1, 2027 executive and storage update
+
+The current source preserves native GS, translated FS and enforcing supervisor
+IBT on the tested stock Linux configuration. The executive now retains native
+process address-space identity, quota owners and system-thread module references
+through their actual retirement boundaries. Default quota accounting follows the
+four target entries, including return spill and exhaustion. Private quota blocks,
+SID sharing, growth callbacks and working-set resident/commit policy remain open.
+
+Paged pool uses an owned 16 TiB virtual range with separate guard pages. Physical
+pages are allocated on demand. Each allocation keeps its virtual claim and page
+ownership through publication failure, deferred release and page-table removal.
+Unexpected foreign entries retain ownership until restoration; synchronous
+all-CPU TLB invalidation precedes backing release and address reuse. The virtual
+reservation is not a guarantee of physical memory availability. Nonpaged capacity
+and the remaining MM policy are separate unfinished dependencies.
+
+The production synchronization also preserves shared configuration information,
+power-watchdog queries, buffered partition-table reads, and the existing storage
+accounting and paging-file ownership interfaces. Configuration identity, normal
+and failed partition I/O, absent-owner status precedence, watchdog transitions,
+and pool regressions passed twelve PE lifecycles across both execution modes.
+The shared host contracts pass GCC and Clang with AddressSanitizer and
+UndefinedBehaviorSanitizer, including retained parents, stale IDs and rundown.
+Positive storage-manager ownership tests remain scoped separately from the
+absent-owner PE tests; actual paging-store integration is unfinished.
+
+Verification uses an isolated EFI Q35 guest on stock Linux 6.18.66-1-lts, three
+CPUs, LA48 and enforcing legacy_bitmap. Native and translated runs check clean
+unload and restoration of supervisor CET state. Disposable instrumentation,
+synthetic launch issuers and local lab artifacts are kept outside the production
+source distribution. Permanent semantic fixtures and offline validators remain.
+
+Ordered boot remains behind the outstanding executive audit, independent second
+audit, authenticated authority/ETW, secured-VAD, PnP and MM requirements. Earlier
+dated checkpoints below describe their own revisions and test environments.
+
 ### December 28 source update
 
 The loader extends image-owned callback handling to imported provider targets.
@@ -186,9 +223,25 @@ The import fixture builds providers with and without ENDBR entries to exercise
 that path. The update also expands Timer2, DPC snapshot, MDL, and work-item
 fixtures and fixes the dispatcher graph build to use its source in this checkout.
 
+EFI runtime variable reads now back `NtGetEnvironmentVariableEx` and
+`NtQueryEnvironmentVariableInfoEx`. The implementation gates calls on EFI
+availability, privilege, IRQL, and service support, maps EFI statuses, and
+publishes outputs through fault-safe copies. The Windows fixture checks
+variable sizing, attributes, successful reads, missing variables, and query
+information. The unavailable-runtime fixture checks
+`STATUS_NOT_IMPLEMENTED` and untouched outputs. Both fixtures passed the
+standalone lifecycle replay in native GS and translated FS on Linux
+6.18.66-1-lts. Evidence is in
+`/mnt/data2/whisky-lab/pshed-firmware-read/focused-fixed-2238.log` and
+`focused-fixed-2243.log`. Each run records the same module and graph-test
+hashes, a distinct fixture hash, successful entry and unload, and restored host
+interrupt state.
+
 Earlier Wdf01000 admission results below belong to their recorded source
-snapshots. The December 28 update has no new strict Windows 10 boot-replay
-result recorded here.
+snapshots. The 2026-12-29 ordered replay completed CNG entry and the
+MSRPC and CEA provider initializers in both processor modes. Strict admission
+then stopped at Classpnp with seven unresolved imports. The separate MSRPC PE entry
+control returned STATUS_NOT_IMPLEMENTED. See the Executive token checkpoint below.
 
 Persisted-state locations resolve through the native Registry redirection maps
 for keys and files. Source identifiers, custom value names, defaults, cached
@@ -231,7 +284,7 @@ supervisor alias through an existing shared page-table path.
 The `legacy_bitmap` reservation uses the active paging depth for its size.
 LA57 bitmap runtime behavior remains unverified.
 
-The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. A strict replay tied to the current pushed source has not been recorded. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
+The archived active-order replay at the DMA bus-interface snapshot admitted genuine CNG and rejected Wdf01000 with nine unresolved `ntoskrnl.exe` imports in native GS and translated FS modes. That count predates later pushed shutdown, object-security, file CREATE, PnP eject, and SEH changes, so it does not describe the current pushed source. The current-source ordered replay on Linux 6.18.66-1-lts passes CNG `DriverEntry` and admits `PSHED.DLL` in native GS and translated FS. After implementing shared SID/security descriptor/string helpers, SList flush, selected ALPC port calls, thread alert, feature usage reporting, token queries, ALPC section views, I/O completion, WNF query support, and the evidenced same-process `KeStackAttachProcess`/`KeUnstackDetachProcess` fast path, the latest replay strictly rejects `msrpc.sys` with 9 unresolved imports in both modes. The remaining imports cover ALPC message query, connection, security and cancellation calls, anonymous impersonation, and thread token operations. The remainder of the ordered graph did not run. The five PSHED imports are exported, but the environment-variable HAL calls and hibernation-range call currently return conservative fallback statuses, WHEA event logging is dropped, and the error-source accessor exposes the internal configuration record. Those behaviors need target-backed validation before claiming PSHED runtime support. The previous standalone ACPI replay reported 16 unresolved `ntoskrnl.exe` imports and four from `WppRecorder.sys`. A preceding release passed genuine partmgr admission and `DriverEntry` in both modes with the exact kernel, HAL, WMILIB, and partmgr images. The attached disk-stack lifecycle remains open.
 
 `IoOpenDriverRegistryKey` validates the service `Type` and opens
 `Parameters` with the target access mask. Persistent state resolves
@@ -402,7 +455,7 @@ Physical CPU replacement races remain unverified.
 
 Development currently prioritizes genuine Windows kernel driver execution and correct NT executive semantics as foundations for broader Windows compatibility.
 
-Whisky executes genuine Windows AMD64 kernel binaries. The recorded Windows 10 19045.2965 active-order replay completes CNG `DriverEntry` in native GS and translated FS on stock Linux 6.18.66-1-lts, then strictly rejects Wdf01000 with nine unresolved imports at the earlier DMA bus-interface snapshot. Later pushed source changes have focused fixture coverage, but no strict WDF replay tied to the current pushed source is recorded here. The preceding release passed genuine partmgr strict admission and standalone `DriverEntry` in both modes. Integrated nested migration and affinity fixtures pass in both modes. Full integrated SEH retains the TCG `0xe8044009` result.
+Whisky executes genuine Windows AMD64 kernel binaries. The latest captured Windows 10 19045.2965 active-order replay completed CNG `DriverEntry` and admitted PSHED in native GS and translated FS on stock Linux 6.18.66-1-lts, then completed MSRPC and CEA provider initialization before rejecting Classpnp with seven unresolved imports. Both modes passed the revised ALPC fixture with bidirectional sharing within one region, isolation across regions and live view teardown. Foreign-process attach remains unsupported and currently triggers a bugcheck. I/O completion APIs and `ZwQueryWnfStateData` resolve. The completion fixture passed in both modes with clean unload, covering empty-queue timeout, packet post/dequeue, invalid handle, and unsupported object attributes. The WNF query fixture checks malformed and absent names and unsupported explicit scope. The registered WNF fixture is covered below. The Classpnp admission failure precedes ACPI and PCI device start. Separate admission diagnostics also reject ACPI and PCI. Wdf01000 was admitted as an executable provider. Its `DriverEntry` remains unverified. Integrated nested migration and affinity fixtures pass in both modes. Full integrated SEH passed on KVM in both modes. The separate historical TCG failure `0xe8044009` remains open.
 
 The kernel secure formatter supports Microsoft AMD64 variadic arguments, counted strings, and target buffer-failure behavior. The reference CP1250 best-fit mapping is shared with RTL string conversion. Other active ANSI code pages require NLS integration.
 
@@ -647,7 +700,11 @@ make ex-work-item-semantic-test
 make feature-notification-semantic-test
 make module-import-ibt-test
 make timer2-semantic-test
+make efi-environment-semantic-test
 ```
+
+The EFI target builds available-runtime and unavailable-runtime PE fixtures.
+The runtime replay result is recorded above.
 
 The fixture recipes invoke `clang`, `lld-link`, and `llvm-lib` from `PATH` and target `x86_64-pc-windows-msvc`.
 
@@ -785,3 +842,406 @@ If you find the project interesting, consider [starring the repository](https://
 Whisky's source code is distributed under GPL-2.0, subject to the licensing and attribution information supplied with individual components. See [LICENSE](LICENSE) and [LICENSING.md](LICENSING.md).
 
 Proprietary Windows system files are not included in this repository.
+
+### 2026-12-29 thread silos and teardown verification
+
+Module `de44ccc13a15a5b2027e5368a85a827a0c080512849c82bc1739b77d6966652f` and graph runner `bee2c3041e0e1b3db942bcca9ea026fc0b2c376fd39b1232e0478b65f577fd2b` passed process attachment, ALPC section, I/O completion, silo monitor, MDL and WNF query fixtures in separate native GS and translated FS sessions. Each reached zero references and unloaded. The standalone harness now unloads WMILIB and waits for the PnP action worker to finish the observed generation. This barrier does not block subsequent producers.
+
+The 19045.2965 kernel saves and restores the raw `ETHREAD.Silo` field at offset `0x608`. An initial value of −3 selects process inheritance. Null selects the host. The fixture checks nested overrides and server parent lookup with caller-supplied records. Creation and lifetime management of real non-host jobs remain open.
+
+The earlier clean translated ALPC run exited 137 after WMILIB staging. Its truncated log cannot localize the failure. A fresh translated baseline passed before the edits. The old vmalloc panic hit Linux 6.18.66's interrupt-context assertion in an ALPC allocation stack, interleaved with PnP output. The separate replay watchdog reported a CPU stall. Neither incident is established as fixed. The latest tests cover ordinary port close with a live mapping. Concurrent external address replacement, partial unmap and independent creator exit with a retained port remain unverified.
+
+That earlier ordered graph stopped before MSRPC entry. See the lab record in `pshed-firmware-read/ordered-current-record.md` and run directory `audit-cGrZ0E4s` for inputs, both per-mode kernel logs, and the remaining imports.
+
+### 2026-12-29 completion queues and registered WNF
+
+The target kernel uses argument six of `IoSetIoCompletionEx` for quota charging on packet allocation. Whisky requests Linux memory accounting for this path. NT process quota enforcement remains open. The completion fixture checks default concurrency, queue layout, packet order, duplicate rejection, switching queues, and reuse of a caller-owned packet after its callback. A controlled contention test is recorded below. Callback allocation failure and driver shutdown races require further testing.
+
+Build both WNF variants with `make wnf-query-semantic-test wnf-registered-semantic-test`. Run the query fixture standalone. For `wnf_registered_semantic_test.sys`, append the active SYSTEM snapshot after the Windows root and stage it before starting other drivers. The test uses untyped registration `00840B3AA3BC1075` to check empty reads, publication, callback readback, unsubscribe, short buffers, oversize writes, stale stamps and zero-length updates. Typed registration and subscription rundown results follow below.
+
+The earlier MDL alias failure reproduced as a null mapping in both modes after splitting the byte checks. The fixture retains the original priority and releases the MDL on failure. The final matrix for module `e107ab8fdb465fc99f4fe75b30f8b64459471b53af644c0229e6c0b869b191a9` and runner `7f1e3299de8fcb4c966b763f225472a44e737c7a60c52ec25fe4014f4b70a32e` validated 22/22 isolated cases, 10/10 additional MDL runs and 22/22 shared-session cases. See `pshed-firmware-read/semantics-I3lrsKxD` for full logs.
+
+The module prepares bitmap storage for the system PTE arena before device registration. Failed range publication defers the remote shootdown until after the atomic path. The historical failure did not record the internal errno.
+
+Both strict replays completed CNG entry and admitted PSHED. MSRPC still failed admission with ten unresolved imports.
+
+### WNF delivery and rundown on Windows 10 19045.2965
+
+The standalone registered fixture uses the active SYSTEM hive. The untyped name at `00840B3AA3BC1075` accepts four bytes. The typed name at `0280032EA3BC0875` requires the matching 16-byte identifier and accepts up to eight bytes. The fixture checks that missing or incorrect types and oversized updates preserve the previous stamp and value.
+
+Whisky tracks first and last data subscribers and pending data deliveries separately. It coalesces updates made while a callback runs. The worker passes a local state name, invokes the callback outside the registry and subscription locks, and drains pending work before destroying notification state. The registered test checks event masks 1, 2, 4 and 8, callback readback, failed output publication, sixteen immediate unsubscribe rounds, self-removal with an update pending, and driver cleanup with a live subscription. Self-removal is tested as a Whisky lifecycle case. Exact NT parity for that case remains open. Name deletion and other scopes remain unsupported.
+
+The target reads the stamp-check flag as a 32-bit value. A stale update with only bit 8 set reproduced fixture failure `0xc0020019` in both modes on the byte-wide implementation. The same fixture passed after widening the argument. The final module `c7e9040f518dc29395a92c8ac0ba12301cb6a8a3b651f047da89cb08db8def38` passed 22 isolated fixture cases, ten repeated MDL cases, six repeated WNF cases, and 22 cases in shared sessions on Linux 6.18.66-1-lts. All 40 sessions reached zero references and unloaded. Both ordered boot runs completed CNG entry and admitted PSHED before strict MSRPC rejection with ten unresolved imports. Evidence is recorded in `pshed-firmware-read/rundown-COSg5jGm`.
+
+### Completion port contention and alert rundown
+
+The 19045.2965 kernel puts the newest queue waiter at the front and takes the oldest packet first. Whisky now publishes the wait block in the queue header and reserves the worker slot and packet under the port lock before waking the recipient. Kernel alerts can interrupt alertable removals. A kernel APC check after wait publication covers insertions before sleep. Switching queues or releasing a thread unlinks its association before assigning work to a waiting thread.
+
+The expanded `io_completion_semantic_test.sys` creates three system threads on a kernel handle with concurrency one. It alerts the newest waiter, checks the two remaining waiters, posts a packet and verifies the selected worker. That worker posts a second packet and checks that it stays queued until an event wait releases the slot. The fixture checks both results, joins the threads and checks queue and association drainage. Both pre-change runs failed at `0xc0010024` because the first NT wait block was absent.
+
+Module `bf7b06f100e508b9cf9971131df5fa5b657da09fc9fd760875387e13ce3c2c93` passed 70 fixture executions across 50 module sessions on stock 6.18.66-1-lts in native GS and translated FS. Both ordered runs completed CNG entry and admitted PSHED before rejecting MSRPC with ten unresolved imports. The diagnostic logs and target disassembly are in `pshed-firmware-read/contention-m7vhY1WE`. These checks cover a controlled contention sequence. Interruptions during simultaneous APC delivery and packet arrival, shutdown under sustained contention, and allocation failures still require independent tests.
+
+### APC delivery before a completion wait
+
+The first worker queues a special kernel APC on its own running thread just before removing a packet. The fixture requires exactly one delivery on that thread at APC level with both arguments preserved. It verifies that the worker rejoins the wait list and receives the expected completion packet. Both prior runs rejected APC insertion with fixture status `0xc0010036` and reported a busy image on unload. System threads now admit APCs independently of the userspace syscall gateway. The existing rundown lock excludes insertion during exit. Both termination signals follow release of the callback and execution references, so a successful join no longer races those releases.
+
+The expanded fixture passed in both execution modes on module `aa7a8593f0aa247a525333ee75d83f628aff41c7dc144fc7223d133dc5c9fddd`. The final matrix repeated all 70 cases across 50 clean sessions. Both boot replays again stopped at the same ten unresolved MSRPC imports. See `pshed-firmware-read/queue-apc-KKkNCyoz` for the expanded test evidence. Simultaneous APC and packet arrival, sustained shutdown contention, quota enforcement and allocation failure paths still need separate verification.
+
+### ALPC sections, regions and resource reserves
+
+The 19045.2965 kernel rounds section capacity and region extents to 64 KiB and view lengths to 4 KiB. Independently created local views occupy distinct regions. Earlier shared-byte results reflected an incorrect mapping of every view at offset zero. The fixture now checks bidirectional sharing between two MDLs for the same view, separation from a second region, and reuse of the original bytes after remapping a vacant region. Removing a section handle leaves existing views alive. The tests also check quota rejection, capacity exhaustion, invalid addresses, copyout rollback and port destruction with a live view.
+
+Sections and resource reserves use a shared per-port handle table with type checks. Slots start at 0x10 and reserve identifiers set bit 31. The reserve fixture covers the MSRPC request for 256 bytes, both size boundaries, malformed flags and IDs, slot reuse, a four-byte output with a guard, failure cleanup and port closure with a live reserve. Reserve creation and deletion do not establish communication-port delivery. The section fixture also covers system-port views backed by retained shmem pages, including two-page writes, separation, reuse and section deletion before view teardown. Both mapping paths check MaxViewSize. A read-only MDL alias exercises failed user-view publication and region reuse. Individual user views retain distinct open file descriptions so teardown can identify surviving fragments under the mapping lock. The December 31 lifetime fixture below covers remote deletion, split and moved mappings, replacement and creator exit on the measured Linux build. Secure sections, creator-ownership equivalence and complete quota semantics remain open. No separate MaxSectionSize or MaxTotalSectionSize enforcement was found in the examined local creation paths.
+
+Module f636e603d0008234202287b89a829a358299a87a13bd61ab6af0ee92085fab00 and runner 7f1e3299de8fcb4c966b763f225472a44e737c7a60c52ec25fe4014f4b70a32e passed 70 fixture executions in 50 clean sessions across native GS and translated FS. The strict ordered replays completed CNG entry, staged PSHED and rejected MSRPC with nine unresolved imports. The previous ten-import result predates resource reserve support. MSRPC entry, ACPI and PCI startup and the storage lifecycle remain unverified. Evidence is in pshed-firmware-read/alpc-contract-QG5JSyle.
+
+### ALPC mapping lifetime, 2026-12-31
+
+Build the separate registered client and PE with make alpc-lifetime-semantic-test. Run scripts/test_alpc_lifetime.py native or translated in the isolated guest with the corresponding module mode and the existing standalone runner bundle. A seven-phase handshake keeps the first port open until the controller observes remote deletion in the live owner's address space. It checks a middle hole, a read-only split, a moved page, two unrelated replacements, duplicate deletion, live-owner port destruction and independent creator exit with the kernel-handle port retained. The client continuously replaces one page and verifies both replacement sentinels after deletion.
+
+Failed final removal now retains the view, section and address-space identity on a retirement list. A worker retries; unload stops retry admission and drains nested object/context destruction before retiring its operations table. The private removal file releases synchronously so it cannot defer a reference to module-owned file operations beyond teardown. Exhausted host removal during final shutdown still logs a possible surviving shmem mapping and releases metadata; that residual-mapping case remains open.
+
+Both GS modes passed the focused fixture and the integrated processor, SEH, Registry, storage, queue and genuine PSHED regressions on isolated EFI Q35 Linux 6.18.66-1-lts, LA48, with supervisor IBT enforcing through legacy_bitmap on three CPUs. Disposable controls rejected deletion deferred until port close, drained an injected final ENOMEM while its owner remained alive through unload, and forced replacement between address sampling and selector locking. The latter observed ESTALE, removed the remaining owned fragments and preserved all three sentinels. The initial matrix's PnP stop assertion c0010055 remains an unresolved intermittent discrepancy despite subsequent passes. Secure sections, full quota and creator-ownership semantics, enforcing LA57 and stock-host qualification remain open. Evidence is under pshed-firmware-read/audit106-nu2pgnhb/rm-auth-Ilemasbb/lifetime-barrier.rijczjkl.
+
+### Timer storage lifetime
+
+Build the runner and timer fixture with `make driver-graph-test coalescable-timer-semantic-test`. In the isolated standalone PE harness, set `WHISKY_STANDALONE_RESTART=1` for the coalescable timer fixture. The runner stops the driver and calls its entry point a second time while the same image remains mapped. The first entry reuses storage from a cancelled periodic timer and a completed one-shot. The second checks every byte of both regions before running the normal timer assertions again. Status 0xc0020a61 identifies a changed cancellation region, 0xc0020a62 a changed expiration region and 0xc0020a63 changes to both.
+
+The previous teardown wrote the insertion bit into both regions even after ownership returned to the driver. The corrected implementation clears the header during cleanup only for an armed timer. Timer operations retain the private host state across list removal. Reinitialization retires the old state and drains its host timer before reusing storage. The fixture runs concurrent set and cancellation from two threads followed by 32 sequential reinitialization cycles. The original translated full-profile stop failure remains a separate open investigation.
+
+### ALPC connection and message checkpoint, 2026-12-29
+
+Module `47c0ef19580e4f60adb1439b709e34bc37f08c023630717d1693847d80891e48` passed 74 standalone PE executions across 52 module sessions on stock Linux 6.18.66-1-lts with supervisor IBT in `legacy_bitmap` mode. Each mode ran twelve fixtures separately and together, five extra MDL runs, three extra registered WNF runs and five extra completion runs. All eight isolated registered WNF runs balanced 22 callback claims and releases apiece. Unload, image removal and affinity restoration checks passed.
+
+Build the connection fixture with `make alpc-connection-semantic-test`. It exercises both connect variants, synchronous acceptance and refusal, asynchronous acceptance, short receive retry, mismatched thread rejection, datagrams, correlated replies, disconnect during a wait and an alert from another system thread. It also checks token SID and modified ID queries after security context deletion, stale callback and wrong-port rejection, cancellation notifications and cleanup. Unsupported nested synchronous replies fail before waiting. The Windows 10 19045.2965 kernel uses a native 64-bit length for both connect paths. Message queries take the port first. Cancellation reads the context attribute directly.
+
+The RTL bitmap fixture now queries boot firmware type before checking the system partition. A UEFI guest with only the OS partition configured must return `0xc0000451` and leave both output and length intact. BIOS keeps its short, null and full buffer checks. This run used UEFI. All twelve KVM profiles passed across native GS and translated FS, including migration, nested migration, timer interrupt, hotplug, SEH restore and full SEH. The older TCG failure `0xe8044009` was not retested.
+
+Both strict replays completed CNG entry, admitted Wdf01000, acpiex and PSHED as providers, and stopped before MSRPC entry. The three missing exports are `ZwDuplicateToken`, `ZwImpersonateAnonymousToken` and `ZwSetInformationThread`. Downstream ACPI, PCI and storage startup remain unverified.
+
+The native ALPC path reserves a type-5 close message before queuing a connection. An eligible last-handle close sends the creation time of the process whose handle table is closing. A client close targets the listener using the accepted port context. A server close targets a client that allows requests. Explicit disconnect cancels traffic separately from handle cleanup. The connection fixture covers ordinary and System owners, short-buffer context and retry, receive flag changes, async refusal, first and repeated disconnect, pending asynchronous requests, and a second poll after delivery. Information class 0 reads basic port state. Setting class 1 changes only flag 0x20000. Querying class 1 returns STATUS_INVALID_PARAMETER.
+
+Open ALPC work includes direct delivery, nested callbacks, shared communication resource tables, inline security context creation, full static versus dynamic security tracking, and transferred handles. Pending synchronous cancellation and legacy LPC close handling still need separate qualification. Ordinary pending messages return `STATUS_PENDING` for class 2. The fixture does not establish the direct queue success case or complete cancellation parity. Existing assembler truncation and objtool warnings remain. Evidence is under `pshed-firmware-read/connect-VOOp569W` in the lab.
+
+### Token query regression, 2026-12-29
+
+The same `token_query_semantic_test.sys` failed at the token type check with `0xc0060002` on the connection checkpoint in both modes. The output helper returns true on a successful copy. Correcting its callers and deriving the user record size from the SID restores successful queries. The matching kernel at RVA `0x61d753` computes 24 bytes plus four bytes per subauthority. Its short buffer path returns `0xc0000023`. Querying the impersonation level of a primary token returns `0xc0000003`.
+
+Build the fixture with `make token-query-semantic-test`. It checks the primary token type, length publication, an untouched short buffer, the exact SYSTEM SID and pointer, a guard word, primary token level rejection, a closed token handle and an unimpersonated thread. The thread token open path now holds a reference across handle creation. Concurrent replacement of a live impersonation token remains untested.
+
+Module `8c03de6c8c92198a850360c87ba4f2d2a429d6f6a3ca1e76632f21cb30b0fa0f` passed 78 standalone fixture executions in 54 clean sessions and all 12 integrated KVM profiles. Both strict replays still stop at the same three MSRPC imports. The evidence directory is `pshed-firmware-read/token-query-mGhL5AaU`. The earlier ALPC results and limitations remain recorded above.
+
+### Executive token and provider checkpoint, 2026-12-29
+
+The active SYSTEM replay on stock Linux 6.18.66-1-lts completed CNG DriverEntry and returned zero from both MSRPC DllInitialize at RVA 0x5e1b0 and CEA DllInitialize. In a separate service control MSRPC returned 0xc0000002 with no driver object. The matching PE entry at RVA 0x5e010 calls RVA 0x5e250, which returns that constant. Wdf01000, acpiex and PSHED staging alone does not establish their DriverEntry results. The next strict admission failure is Classpnp with 20 unresolved ntoskrnl imports in both modes. ACPI, PCI, storage startup, security ETW and authenticated LSA remain open.
+
+The token implementation shares the existing Executive object, handle and subject infrastructure. ZwDuplicateToken takes a separate privilege and group snapshot, rebases internal SID pointers and checks impersonation level transitions. ZwSetInformationThread supports ThreadImpersonationToken (class 5) with a native handle and zero for reversion. Replacement and subject capture share a lock. Thread rundown releases the slot reference. ZwImpersonateAnonymousToken assigns a private anonymous logon identity with no SYSTEM privileges and checks the EveryoneIncludesAnonymous registry value. The implementation covers the current host SYSTEM and anonymous token model. Restricted tokens, application containers, server silo policy, general cross-logon authorization and full Windows copy-on-open behavior remain unverified. Kernel-mode handle lookup follows the existing Zw rules. Forced access checks use the Executive security path.
+
+Run make token-identity-semantic-test and make unicode-bounds-semantic-test to build the new fixtures. The first covers bad handles, primary rejection, prohibited impersonation level increases, forced access denial, handle-independent lifetime, anonymous SID, saved-token restoration, reversion, concurrent replacement and exit with an active token. The second checks the CEA dependencies RtlInitUnicodeStringEx and wcsnlen, including zero bounds, a 64-bit limit, empty inputs and UTF-16 length overflow.
+
+Module a93afce4e59f84610326b56d2d10b4b7aacba5ecbabf7e09e1e1c03bc6660991 passed 86 fixture executions across 58 sessions and all 12 integrated KVM profiles using native GS and translated FS with legacy_bitmap. All final matrix, profile and replay sessions reported zero live token copies after rundown. The two explicit entry controls are separate from the ordered runs. The older TCG SEH result and existing assembler and objtool warnings remain open. See pshed-firmware-read/identity-ieKcAThk for the per-mode logs, classpnp-imports.txt, symbol excerpts and verification manifest.
+
+### Storage, bus admission and security audit queue, 2026-12-29
+
+On the isolated three-CPU UEFI KVM guest running Linux 6.18.66-1-lts, module 3aa6c2f8ec10c2ce685c9fef8e991e494c7ed6298b6b9120b130b6a367b6fc48 passed 94 fixture executions in 62 module sessions, plus all 12 integrated processor and exception profiles. These results cover native GS and translated FS with supervisor IBT legacy_bitmap. The guest exposed a single NUMA node. Production host execution and multi-node behavior remain unverified.
+
+The active SYSTEM replay preserved its provider and service order. CNG DriverEntry and the MSRPC and CEA DLL initializers returned success. MSRPC's separate PE entry control still returned 0xc0000002. Neither bus diagnostic is an ordered boot. The ACPI diagnostic isolated the bus prerequisites and the PCI diagnostic attempted PCI admission independently. Neither reached driver entry or device start. The exact remaining imports match across modes.
+
+| Scope | Rejection | Unresolved imports |
+| --- | --- | --- |
+| Full ordered replay | Classpnp.sys | 7 |
+| Bus diagnostic | acpi.sys | 8 |
+| PCI diagnostic | pci.sys | 20 |
+
+The storage executive fixture exercises the shared RtlInitString and RtlInitAnsiString implementation, saturation at 65534 bytes, current node affinity and the 88-byte caller-owned work item. Linux submission state is separate from that object. The storage IRP fixture uses the active hive and checks named and borrowed registry handle deletion, compact zero-valued extension promotion, bounded copies, overwrite rules, nested activity pointers, paging priority, verify device, StartIo attributes and attribution lookup. Build with make storage-executive-semantic-test storage-irp-semantic-test. The interrupt tests use synthetic object and message layouts. They establish state-bit transitions only. Actual delivery on a registered line, physical masking and shared IRQ behavior still require validation.
+
+The host audit queue reads the LSA key under CurrentControlSet\Control. A four-byte DWORD named CrashOnAuditFail sets the cached response flag for value 1 and clears it for 0 or 2. Higher DWORDs preserve the previous setting. Missing or malformed values clear the flag. Bounds is an eight-byte binary pair containing the maximum followed by the minimum. The minimum must be at least 16 and the gap at least 16. Invalid pairs leave both thresholds unchanged. Registry initialization publishes the CurrentControlSet link before PCI enumeration. Its initial target is ControlSet001 unless current_control_set selects a different number. The module parameter pins an explicit selection during later imports. When the snapshot loader changes the CurrentControlSet link, the queue reads any values already present under the newly selected control set and stops tracking the previous key. This is a loader transition. The Windows reference registers a notification on an open LSA key. The read-only audit_settings module parameter exposes these settings to root. Durable hive writes, the failure event and the terminal bugcheck sequence remain open.
+
+Build the snapshot checks with `make driver-graph-test registry-snapshot-semantic-test audit-parameter-semantic-test`. Stage the runner, both fixtures, the module and matching Windows images in /home/codex/whisky-ordered-current in a disposable guest. Run scripts/verify_audit_registry.sh separately with native and translated. Start each run with the module absent. The test expects legacy_bitmap with active supervisor IBT.
+
+The runner submits each WHRG or WHR2 stream in one WHISKY_NTMM_REGISTRY_SNAPSHOT ioctl. The Executive captures the stream, prepares value storage and resolves paths under the namespace lock. A failed import restores the original control-set link and removes newly created keys in reverse order. Existing values, timestamps and cached policy are left untouched. Successful imports retain existing key identities. The single-value and metadata ioctls remain available for individual operations. This is an in-memory loader transaction. It supplies no durable hive flush or isolation guarantee for concurrent readers with existing handles.
+
+The selected LSA key is updated under one value-table lock. The Executive refreshes its cached audit settings once after applying all rows for that key, including aliases and repeated values. To exercise this, build `make registry-snapshot-writer` and run `python3 scripts/test_snapshot_concurrency.py` beside the writer in a disposable guest with a fresh module instance. The test writes synthetic LSA settings. Two independently registered writers replace the same settings while a third repeatedly submits invalid snapshots. The reader requires observations of both complete states and rejects any intermediate combination. Unload the guest module afterwards.
+
+The rollback fixture stages a valid prefix, then rejects an invalid control-set selection or truncated metadata. A PE reads the active and numbered keys, their timestamps and the Select value. It checks that the extra value and transient LSA path are absent. The guest log marks each retry so PCI enumeration can be checked separately.
+
+The internal reference monitor binding checks a retained process and both port identities against a caller-supplied trusted launch identity. It limits each silo to one active binding. Each successful bind issues a nonzero generation. Queued commands and disconnects carry that value together with the binding address. Reusing the same storage and identities cannot authorize an earlier session. Failed binds preserve the caller’s session output. Command 1 consumes 59 little-endian policy words at byte 44. The server-silo worker skips host publication. The queue withdraws the host policy before waiting for a delivery in progress. Guest queue fixtures exercise this interface with test identities. The production launch authority and ALPC service are still required. No command is exposed to an untrusted process.
+
+The ALPC connection fixture holds a system thread handle after termination and checks that its received request still resolves to the same process object. It races client disconnect separately against reply and sender lookup eight times each. Each operation can finish first or report a missing message. After disconnect, stale operations must fail and the process reference must survive handle closure. The fixture drains the listener close notice before continuing. This covers thread termination within a live system process. Genuine process exit remains open.
+
+The standalone audit queue test checks policy invalidation on LSA detach, publication ownership and delivery teardown with test endpoints. No production attachment or authenticated LSA exchange was observed. Security ETW session delivery and Spaceport security inheritance remain open. No successful storage startup is claimed. The earlier TCG SEH failure and the assembler and objtool warnings remain unresolved.
+
+Evidence is under pshed-firmware-read/classpnp-bl6yZBS7 and pshed-firmware-read/bus-storage-BCU26L6Y. The latter contains separate import lists for all three observations, logs, source-inventory.tsv and review-candidates.tsv. The inventory identifies review candidates mechanically. It does not establish that every candidate is defective or that the semantic audit is complete.
+
+### Packet queue and repeated registry fixture review
+
+The historical KVM matrix above omitted a separate failed repeat. Its third image returned 0x40000000 and reported unload_called=0 and image_unload=-1/16. The module subsequently unloaded. The translated repeat was missing. The aggregate matrix result does not verify same-session repeat teardown.
+
+The registry fixture now checks the first handle and disposition, reopens the key through a second handle, checks the written value from that handle and closes both handles on error and success. The Executive still returns STATUS_OBJECT_NAME_EXISTS with disposition 2. Run make verify-storage-repeat STORAGE_EVIDENCE=path with logs for native and translated modes and their corresponding binaries in the build directory. It requires IRP, executive and IRP in that order, including each image unload, affinity restoration and module rundown. Missing logs fail the target. The log parser has independent tests in scripts/test_storage_repeat.py.
+
+IoStartPacket and IoStartNextPacket use the device queue and IRP overlay, including stable key ordering, FIFO, cancellation, noncancelable promotion and coalescing deferred advances. The driver owns the queued IRPs and must retain device and callback lifetimes as required by the NT interface. make storage-packet-semantic-test builds the kernel fixture. make storage-host-test runs the shared queue logic and the registry fixture with a userspace adapter and injected registry responses. The host tests and parser tests do not execute Windows images or validate the kernel callback gateway.
+
+The previous disposable guest was retired. On Linux 6.18.66-1-lts the module and PE fixtures built, and host unit tests passed under GCC and Clang with address and undefined behavior sanitizers on the Clang run. The host had no Whisky device or loaded module, no effective capabilities in this session and no noninteractive sudo authorization. No supervisor settings were changed. The repeat, integrated profiles and active SYSTEM replay remain unverified for this revision. Five Classpnp imports are projected by static comparison only. The last measured rejection counts remain seven for Classpnp, eight for ACPI and twenty for PCI. Security ETW delivery, authenticated LSA, Spaceport security inheritance and genuine device startup remain open.
+
+### Shared IO configuration, host review
+
+The 19045.2965 kernel getter at RVA 0x77dd30 returns PAGEDATA at 0xd2d828. The initial 40 bytes are zero except for Version at byte 32, which contains 40. The PE GUID matches the public PDB. The PE and DBI ages are 1 and the PDB information stream age is 5. The stripped type stream lacks the full CONFIGURATION_INFORMATION definition. The installed AMD64 DDK declaration supplies the field order. Classpnp at 0x23266 reads and increments DiskCount. Disk at 0xedde increments it on a successful path and the call at 0xe5d8 precedes a decrement. The Executive exposes one writable object per module lifetime. Selecting a boot partition, opening another handle or creating an unrelated device does not reset or increment the driver-managed counts.
+
+The configuration PE fixture was built. The host test exercised the actual getter across threads and sixteen fresh userspace shared object loads under GCC and again under sanitized Clang. Kernel reload, cross-driver writes, the corrected IRP → executive → IRP teardown, processor and SEH profiles and full active SYSTEM replay are pending. The previous native repeat failed on the third image with entry 0x40000000 and image_unload=-1/16. Translated evidence was missing. The validator rejects both. The stock host has no loaded module or accessible device and this session has no module-loading privileges. KVM remains retired. No supervisor change was made. The last measured counts are seven Classpnp, eight ACPI and twenty PCI imports. Security ETW, authenticated LSA and Spaceport security inheritance remain open.
+
+### Classpnp power watchdog, host review
+
+The target PoQueryWatchdogTime at RVA 0x30f300 checks the current device and system power IRPs at device-node offsets 0x108 and 0x118. The last stack location supplies the POP_IRP_DATA pointer. Only enabled timers contribute. PopComputeWatchdogTimeout at RVA 0x39813c uses the resume policy for working system state or device D0 and the sleep policy otherwise. Classpnp checks the return byte before using the remaining seconds at the three call sites 0xb51f, 0x1ff03 and 0x206b1.
+
+The Executive samples both active slots under the power lock used for publication and retirement. No request pointer escapes the lock. Arming and query use the same timeout selection. An inactive query leaves the output untouched. An elapsed active deadline returns zero seconds. The current Executive publishes device power requests. The second slot was exercised synthetically in userspace. The power IRP fixture now checks inactivity, active dispatch, pending work and completion. The new power and configuration PE fixtures are compiled and await kernel execution.
+
+Host GCC and Clang address and undefined behavior sanitizer tests covered the shared configuration and queue implementations, the registry fixture's error paths, and the watchdog time calculation. The log validator rejected the old failed native registry repeat and absent translated evidence. No successful kernel repeat is claimed. The last measured Classpnp rejection is seven imports. Static comparison now leaves FsRtlIsSystemPagingFile, IoReadPartitionTableEx and IoRecordIoAttribution. Neither the processor and SEH regressions nor ordered driver admission were rerun on this revision. KVM stays retired and supervisor settings were unchanged. ACPI, PCI, storage startup, Spaceport security inheritance, security ETW delivery and authenticated LSA handoff remain open.
+
+### Partition read, host review
+
+The 19045.2965 IoReadPartitionTableEx path at RVA 0x890870 initializes an NT disk and passes it to SC_DISK. The implementation queries the target stack for disk length and geometry, then sends read requests with override-verify set. It retains the device while reading and uses the Executive pool tag 0x54506f49 for the layout. The caller owns the successfully returned allocation. A failed output copy releases it.
+
+The shared reader decodes little-endian MBR records, extended partition links, raw media and GPT headers and entries. It checks the header and array CRCs separately and retains the native 48-byte layout header and 144-byte records. The Windows RAW handler emits an MBR-style record. Metadata validation can select the backup GPT and then a reread of the protective MBR. The reader deliberately returns transport and allocation failures directly, including a device returning the same status as a malformed GPT. This is more conservative than the observed generic GPT retry branch. The implementation also rejects cyclic extended chains and rejects out-of-range GPT entries. Optional storage property and device-class-specific single-copy GPT behavior remain open.
+
+The shared parser passed 168 deterministic cases each under GCC and sanitized Clang, including 512-byte and 4096-byte media, allocation failures, device errors, short transfers, checksum damage and backup headers. The new storage-layout-semantic-test PE uses a buffered device dispatch and checks completion lengths, layout ownership and errors. It was compiled only. Neither the kernel adapter nor physical media, pending IRP delivery, direct I/O page locking or device removal were exercised by these userspace tests.
+
+Static comparison leaves FsRtlIsSystemPagingFile and IoRecordIoAttribution. The measured full replay boundary remains seven Classpnp imports. The last separate ACPI and PCI diagnostics rejected eight and twenty imports. The failed native registry repeat and missing translated repeat remain open, as do integrated kernel profiles, Spaceport inheritance, security ETW and authenticated LSA. No VM or host supervisor changes were made. Existing build warnings remain.
+
+### Storage ownership review, host tests only
+
+The reference paging-file query compares the exact file object against live Memory Manager entries under a shared lock. The isolated ownership code in whisky_nt_storage_ownership.h accepts a retained file-object reference and returns it on unlink. Tests cover object identity, duplicate publication, a retained reference across caller release and removal. No path infers paging-file membership from a file name or IRP flags.
+
+The same header contains disk accounting transitions derived from IoRecordIoAttribution, IopRecordIoAttribution and the allocation and rundown paths. The host harness uses a mutex to serialize manager operations. It checks a pinned child during parent and child removal, duplicate removal, identifier wrap, invalid version, stale lookup, read/write timing, byte units and parent exclusion. The lock and file objects in the test are userspace adapters. Production Memory Manager registration, accounting context producers, synchronization and teardown still require integration. These two exports remain unavailable under strict admission.
+
+The host tests passed under GCC and Clang with address and undefined behavior sanitizers on the Clang run. This does not change the measured admission counts or close the failed native registry repeat, missing translated repeat, integrated regressions, ACPI, PCI, storage startup, security ETW or authenticated LSA handoff.
+
+### Executive storage ownership, host-only verification
+
+The Executive now compiles the shared manager and exposes IoRecordIoAttribution, IoSetIoAttributionIrp and FsRtlIsSystemPagingFile through the NT import table. The trusted kernel owner interface in whisky_nt_storage.h starts and stops process accounts, snapshots accounting counters and registers or unregisters an accepted file object. These are kernel interfaces only. No new user control or synthetic identity is created.
+
+A successful account start takes a native process reference, publishes the account and updates EPROCESS at offset 0x958. Process teardown withdraws the key before releasing the native object. An in-flight record pins the account while copying input. Children retain their parents after public withdrawal. Counter updates are serialized and retired nodes are freed outside the lock. The IRP extension carries the numeric key. The manager checks record version before lookup, uses an 8192-byte accounting unit from the matching image, and applies the target parent exclusion rule. Runtime base-size overrides and job-specific attribution policies are not implemented.
+
+The paging manager must register an already accepted, live NT file object while its handle is open and unregister it before final close. A successful registration owns an independent object reference. Removal unlinks membership before releasing the reference. Reopening a path does not transfer membership to another file object. This interface does not implement NtCreatePagingFile, Linux swap activation or Windows paging policy. No in-tree production paging service or accounting controller was observed invoking the new owner hooks. Normal boot therefore has no verified positive registrations. The new PE fixture checks absent-owner and invalid-input paths and has only been built.
+
+The manager ran before and after integration with instrumented object references and pthread locking under GCC and sanitized Clang. Tests exercise stale IDs, a pinned update across withdrawal, parent accounting, failed capture, failed allocations, repeated rundown and 1000 file registration cycles under concurrent lookup. These are host unit tests. They do not exercise Linux object manager locks, the PE gateway or genuine driver entry.
+
+The prior seven measured Classpnp imports now have matching names in the static table. No new admission or boot result is claimed. The last measured counts remain seven Classpnp, eight ACPI and twenty PCI. The historical native IRP → executive → IRP sequence failed on its third entry with 0x40000000 and image_unload=-1/16. The translated repeat is missing. Both failures still reject validation. The VM remains retired and supervisor settings were untouched.
+
+On an authorized compatible stock host, first exercise the kernel owner hooks with retained native objects and concurrent withdrawal. Run the lifecycle and storage fixtures, verify both complete repeat logs, then rerun all integrated processor and SEH profiles and both strict active SYSTEM graphs. Record provider initialization, DriverEntry and device start separately. Security ETW, authenticated LSA, Spaceport inheritance and downstream startup remain open.
+
+### ETW activity and implicit IRP capture
+
+Build both sets of fixtures with `make activity-teb-test`. In the isolated
+guest use the standalone PE and HAL settings with the usual provider paths.
+Run `etw_activity_id_semantic_test.sys` and `irp_extension_semantic_test.sys`
+with `driver_graph_test` to exercise the missing TEB. Use `activity_teb_test`
+with the same arguments for `etw_activity_id_teb_semantic_test.sys` and
+`irp_extension_teb_semantic_test.sys`. The wrapper reserves three user pages
+at 0x30000000 without replacing any mapping. The fixtures temporarily install
+that address on the current test thread and restore the null pointer before
+returning. The wrapper checks the original contents of all three pages.
+
+Windows 10 19045.2965 checks system-thread and APC flags and TEB presence
+before handling controls other than creation. An ineligible implicit IRP
+capture must unwind the activity extension. Ordinary registration supplies
+no user TEB. The test mapping does not integrate the runtime TEB. Activity
+generation still uses ExUuidCreate and can differ from the target CPU counter.
+
+### Security audit target lifetime
+
+The host audit worker waits for a logger independently of provider registration.
+The internal registration call retains its process. Starting a logger requires
+the current provider generation, a referenced host process and protection
+0x31, 0x51, 0x61 or 0x62. Stopping the logger closes admission and cancels
+and joins its borrowed write before releasing the process. Unregistration
+also retires its logger. A logger exit permits a new logger on the same
+registration. Non-host records cannot be routed to the host by these audit
+frontends. The queue fixture uses synthetic owners and checks that provider
+registration alone leaves records pending.
+
+The internal endpoint has no authenticated Windows trace-session publisher yet.
+Production LSA policy still requires verified launch provenance. At Executive
+process creation, an ordinary host process can supply a process-owned snapshot
+of its Linux executable path. The kernel reads it from the referenced executable
+file and verifies that the path survives a UTF-16 round trip. If capture fails,
+the name stays absent. System retains an empty descriptor. This metadata
+identifies the host executable at capture time. It grants no authority and
+does not establish the Windows image path inside a hosted runtime.
+
+The isolated diagnostic receiver checked both FIPS records against the actual
+runner path. The unmodified module still has no live Windows recipient.
+Run the process identity PE in System context with WHISKY_STANDALONE_BOOT
+or in ordinary context with WHISKY_STANDALONE_DRIVER_KEY and a second
+process registering after the creation notification fixture reports ready.
+
+### WHEA error source lookup
+
+Windows 10 19045.2965 uses the source ID at descriptor offset 0x1c.
+The lookup returns a writable, source-owned 0x3cc-byte descriptor only
+while the source is active and its exclusion byte is clear. Configuring
+a callback slot does not create a source. Retired descriptor storage
+remains allocated through worker rundown. The production table starts
+empty. Staging an executable PSHED provider now runs initial discovery.
+Strict admission still rejects unsupported WHEA imports.
+
+Build the empty-table regression with `make whea-early-semantic-test`.
+Populated-table publication and retirement tests use a separate disposable
+research archive. Its injected source table and module are not shipped as
+production source. Restore the production module before the empty-table fixture.
+
+### PSHED discovery and source lifetime
+
+The provider loader calls PshedInitialize and queries the genuine PSHED
+descriptor list twice. Each pass sizes the buffer, allocates it through
+PshedAllocateMemory and releases the returned list with PshedFreeMemory.
+The first pass invokes slot one with phase zero on temporary descriptors.
+The second query supplies the live table. The Executive publishes processor
+routing at KPRCB+0x8320, activates type 7 first and visits other configured
+sources in descriptor order. Unconfigured sources stay hidden until
+registration. A rejected deferred initializer restores state 1. Startup
+failure rejects the provider and unwinds previously activated sources.
+This containment differs from the target kernel bugcheck path.
+
+Build with `make driver-graph-test whea-pshed-semantic-test`. In a fresh
+isolated guest session set WHISKY_STANDALONE_PE and WHISKY_STANDALONE_HAL
+to 1 and WHISKY_STANDALONE_PSHED to the matching PSHED.DLL path. Supply
+whea_pshed_semantic_test.sys to driver_graph_test with the three providers
+and Windows root. The optional registry snapshot is imported before PSHED.
+Use a fresh module per mode because the fixture checks the initial IDs.
+The separate source probe holds a report while a worker retires its source.
+
+The pinned DLL returned types 0, 1, 3 and 7 on the EFI guest. The registry
+controls exercised both the disabled branch and the HAL queries for HEST,
+BERT, ERST and EINJ. Those tables were absent. The loader memory list is
+empty. The shared work list has a passive corrected-report consumer. Corrected high-IRQL submissions use a deferred interrupt handoff. Real
+firmware records, MMIO-backed tables, type 16 and hardware error delivery
+remain unqualified. These checks run independently of ordered boot.
+
+### WHEA corrected-report queue
+
+Build with `make whea-report-semantic-test`. Use the same genuine PSHED,
+ntoskrnl, HAL, WMILIB and standalone runner as the discovery test. The
+guest script `scripts/test_whea_report.sh` takes the GS mode and a case
+name. Use `pending` for teardown with eventing disabled or `delivered`
+for a private trace instance. Capture stdout and the corresponding kernel
+log as MODE.log and MODE.dmesg under a directory named for each case.
+Run `python3 scripts/verify_whea_report.py pending delivered` above those
+directories. Overlap and failure injection use separate disposable research
+archives. Run privileged tests only in an isolated guest and restore production
+after diagnostics.
+
+The live path accepts corrected reports when the
+active source provides a record builder. The builder borrows the packet
+during its call. A source reference and a private CPER copy survive until
+delivery or cancellation. Queue reservations include builders and active
+delivery. The local limits are 32 records and one MiB of wrapper storage.
+Registration changes from a builder are refused to avoid self-rundown.
+The optional observer emits EVENT_WHEA_ERROR to the Linux tracepoint.
+Absent eventing holds queued records until observer enable or source
+teardown. Failed delivery is counted and retired once.
+
+The fixture uses synthetic packets and a PE builder. Hardware interrupts,
+boot and persisted producers, firmware
+finalization, predictive analysis, recovery, fatal bugchecks, hardware
+type 16 and authenticated Windows ETW delivery remain outside this test.
+
+### High-IRQL corrected reports
+
+Build with `make whea-high-semantic-test`. Above DISPATCH_LEVEL the
+registered builder uses a preallocated source wrapper. A separate template
+keeps mixed submissions independent. An exhausted source returns
+STATUS_INSUFFICIENT_RESOURCES. The first high-IRQL enqueue hands work to
+Linux irq_work. Its callback only schedules the passive worker. Source
+retirement closes admission and drains outstanding claims before storage
+release. Module teardown synchronizes irq_work before cancelling the worker.
+
+Use the isolated report harness with cases `high-pending`, `high-delivered`
+and `ready`. Stage both whea_high_semantic_test.sys and
+whea_ready_semantic_test.sys. For `high-overlap` pass the extra argument
+`high` to the disposable report probe builder. The validator checks the
+CPER markers, slot exhaustion and delivery counts. The tests raise guest
+IRQL to 3 and 5 on an ordinary registered thread. Actual hardware IRQs,
+NMI entry, fatal recovery, firmware persistence and type 16 remain open.
+
+### Reference monitor authorization
+
+The internal RM reference interface requires an independent authorization
+callback after the Executive has pinned the process, silo and both ports.
+Zero denies a bind. The binding retains the nonzero grant generation.
+A matching sender must present the same transport objects and pass a fresh
+authorization check before any policy command. A withdrawn or changed
+grant retires the old session. Foreign senders cannot trigger this teardown.
+The issuer must coordinate immediate revocation through disconnect. There
+is no background polling for revoked grants.
+
+The queue fixture supplies a synthetic verifier. No production launcher
+or broker has been designated. Image paths, numeric identities, tokens
+and protection values grant no launch authority. Production LSA policy
+and authenticated Windows delivery remain gated.
+
+### ALPC client process exit
+
+Build `alpc-exit-semantic-test`, `registry-snapshot-writer` and
+`driver-graph-test`. Stage the three binaries, matching Windows providers,
+system.whr2, module and both scripts/test_alpc_exit files in the isolated
+guest. Run `bash test_alpc_exit.sh native` and repeat with translated.
+The test uses the snapshot writer as a separately registered client. Its
+creation notification runs in the new process and leaves a process-local
+ALPC handle open with an asynchronous request outstanding. No registry
+import is requested. Only after the server has referenced the sender and
+the child confirms registration does the harness terminate its own waiting
+child. The listener remains open for a second independently registered
+process. Each exit must produce one close notice, invalidate further
+lookup and reply for the old request and preserve the referenced sender
+until release. The fixture also checks eventual retirement of the old CID.
+
+RM teardown matches the exact referenced command or reverse port on
+disconnect or terminal handle close. Handle table and transport locks are
+released before invoking cancellation. Process-exit notification remains
+a separate rundown path. The queue tests use synthetic grants. A live
+authenticated RM recipient and a designated launcher remain outstanding.
+
+### Live RM transport and security trace handoff
+
+The internal Executive entry points are declared in `whisky_rm_transport.h`.
+An independent issuer must retain the client and service process objects,
+both client ports, and the verifier evidence through synchronous disconnect.
+Only the host silo is supported. A different silo, missing verifier, zero
+grant, wrong service, disconnected endpoint or mismatched reverse owner
+prevents binding. No ioctl, configuration setting or PE import can issue a
+grant. Revoke through disconnect before releasing the launch evidence.
+The production runtime has no designated authority.
+
+The bridge accepts a captured command from its bound client, checks the
+grant generation and rejects a foreign holder of the same port. Reverse
+audit command 1 uses the 40-byte port header, command and storage DWORDs
+and either up to 464 inline bytes or an eight-byte recipient pointer. A
+packed array of 465 through 4096 bytes uses a read-only session page.
+Larger arrays use writable, page-rounded backing up to the queue's 1 MiB
+limit. Access is bound to the client's Executive object and Linux address
+space. The client acknowledges through the matching reverse port.
+
+Type 3 returns the release result after dispatch, even for a negative
+reply. Preparation failures retain their own status. The worker revokes
+backing by file identity and clears retained aliases. Reservation removal checks
+file and address-space identity. Failed removal retains its references and
+retries through unload; actual address-space teardown can own the remaining
+removal. Secured-VAD semantics and shared-section negotiation remain open.
+
+A terminal close or disconnect at either end cancels a pending delivery
+before the session releases its references. A replacement session cannot
+inherit a queued LSA record. Trace target publication separately verifies
+its provider and logger, with the Executive protection and silo checks.
+
+Diagnostic launch issuers and injected transport/failure probes belong to the
+separate research archive. They are not production authority and are excluded
+from the production source distribution. Their results cover synthetic grants,
+transport cancellation and ownership; authenticated Windows delivery remains open.
+
+The permanent offline validator accepts captured logs and matching artifacts:
+
+    python3 -B scripts/verify_rm_live.py logs --binaries artifacts --paging LA48 --cpus 3
+
+Supply the actual paging depth and CPU count. Privileged execution stays in an
+isolated guest, with production restored and module/device removal verified after
+diagnostic runs.

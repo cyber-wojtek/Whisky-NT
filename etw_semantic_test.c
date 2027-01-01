@@ -56,7 +56,7 @@ __declspec(dllimport) UCHAR EtwEventEnabled(
     const struct event_descriptor *descriptor);
 __declspec(dllimport) NTSTATUS EtwWrite(
     REGHANDLE registration_handle, const struct event_descriptor *descriptor,
-    ULONG data_count, const struct event_data_descriptor *data);
+    const struct guid *activity, ULONG data_count, const struct event_data_descriptor *data);
 __declspec(dllimport) NTSTATUS EtwWriteTransfer(
     REGHANDLE registration_handle, const struct event_descriptor *descriptor,
     const struct guid *activity, const struct guid *related_activity,
@@ -156,6 +156,39 @@ static NTSTATUS test_transfer_rundown(REGHANDLE handle)
     return STATUS_SUCCESS;
 }
 
+#ifdef WHISKY_ETW_OBSERVER_TEST
+/* Enable whisky_ntmm/whisky_etw before invoking this separate fixture.
+ * The existing disabled-provider and unregister tests remain independent. */
+NTSTATUS DriverEntry(void *driver_object, void *registry_path)
+{
+    static UCHAR bytes[2049];
+    static const struct guid related = { 0x76543210, 1, 2, { 3 } };
+    struct event_descriptor event = { 0x6142, 1, 0, 4, 0, 7, 0x20 };
+    struct event_data_descriptor data[2] = {
+        { (ULONGLONG)bytes, 511, 0 },
+        { (ULONGLONG)(bytes + 511), 1538, 0 }
+    };
+    NTSTATUS status;
+
+    (void)registry_path;
+    (void)force_base_relocation;
+    for (ULONG i = 0; i < sizeof(bytes); ++i)
+        bytes[i] = (UCHAR)(i * 37 + i / 1024);
+    status = EtwRegister(&provider_id, NULL, NULL, &unload_handle);
+    if (status)
+        return status;
+    if (!EtwEventEnabled(unload_handle, &event) ||
+        EtwWrite(unload_handle, &event, &provider_id, 2, data) ||
+        EtwWriteTransfer(unload_handle, &event, &provider_id, &related, 2, data) ||
+        EtwWrite(unload_handle, &event, NULL, 0, NULL) ||
+        EtwWrite(unload_handle, &event, NULL, 129, NULL) != STATUS_INVALID_PARAMETER) {
+        EtwUnregister(unload_handle);
+        return (NTSTATUS)0xc0010019L;
+    }
+    *(void (**)(void *))((UCHAR *)driver_object + 0x68) = DriverUnload;
+    return STATUS_SUCCESS;
+}
+#else
 NTSTATUS DriverEntry(void *driver_object, void *registry_path)
 {
     REGHANDLE handle = 0;
@@ -205,8 +238,8 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (EtwSetInformation(handle, 3, &enabled, 1) || callback_count != 0 ||
         callback_error)
         return (NTSTATUS)0xc0010004L;
-    if (EtwWrite(handle, &event, 1, &event_data) != STATUS_SUCCESS ||
-        EtwWrite(0xdead, &event, 1, &event_data) != STATUS_INVALID_HANDLE)
+    if (EtwWrite(handle, &event, &provider_id, 1, &event_data) != STATUS_SUCCESS ||
+        EtwWrite(0xdead, &event, NULL, 1, &event_data) != STATUS_INVALID_HANDLE)
         return (NTSTATUS)0xc0010012L;
     if (EtwWriteTransfer(handle, &event, &provider_id, &provider_id, 1,
                          &event_data) != STATUS_SUCCESS ||
@@ -214,7 +247,7 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         EtwWriteTransfer(0xdead, &event, NULL, NULL, 0, NULL) != STATUS_INVALID_HANDLE)
         return (NTSTATUS)0xc0010014L;
     UCHAR previous_irql = KfRaiseIrql(15);
-    NTSTATUS ordinary_write = EtwWrite(handle, &event, 1, &event_data);
+    NTSTATUS ordinary_write = EtwWrite(handle, &event, &provider_id, 1, &event_data);
     NTSTATUS transfer_write = EtwWriteTransfer(handle, &event, &provider_id,
                                                 NULL, 1, &event_data);
     KeLowerIrql(previous_irql);
@@ -249,3 +282,5 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     *(void (**)(void *))((UCHAR *)driver_object + 0x68) = DriverUnload;
     return STATUS_SUCCESS;
 }
+
+#endif

@@ -1,0 +1,9 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoGetConfigurationInformation
+    IoCreateDevice
+    IoDeleteDevice
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    ZwWaitForSingleObject
+    ZwClose

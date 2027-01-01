@@ -2872,10 +2872,19 @@ int main(void)
         };
 
         trace_gateway(gateway, marker, sizeof(marker) - 1);
-        if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
-                         (long)(uintptr_t)&coalescable_timer_stop, 0, 0, 0) != 0 ||
-            !coalescable_timer_stop.unload_called)
-            fail("stop coalescable timer semantic test");
+        long stop_rc = call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_DRIVER_STOP,
+                                    (long)(uintptr_t)&coalescable_timer_stop, 0, 0, 0);
+
+        if (stop_rc || !coalescable_timer_stop.unload_called) {
+            /* The gateway returns a raw syscall result and leaves errno alone. */
+            if (thread_selector_pointer)
+                *thread_selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+            else if (selector_pointer)
+                *selector_pointer = SYSCALL_DISPATCH_FILTER_ALLOW;
+            fprintf(stderr, "stop coalescable timer semantic test: rc=%ld unload_called=%u\n",
+                    stop_rc, coalescable_timer_stop.unload_called);
+            return EXIT_FAILURE;
+        }
     }
     if (call_gateway(gateway, SYS_ioctl, fd, WHISKY_NTMM_PE_UNLOAD,
                      (long)(uintptr_t)&coalescable_timer_image.image_id,

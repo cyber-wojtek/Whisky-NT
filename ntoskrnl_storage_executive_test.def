@@ -1,0 +1,16 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlInitString
+    RtlInitAnsiString
+    KeGetCurrentNodeNumber
+    KeGetCurrentProcessorNumberEx
+    KeQueryNodeActiveAffinity
+    KeRaiseIrqlToDpcLevel
+    KeLowerIrql
+    IoSizeofWorkItem
+    IoInitializeWorkItem
+    IoUninitializeWorkItem
+    IoAllocateWorkItem
+    IoFreeWorkItem
+    IoQueueWorkItemEx
+    KeDelayExecutionThread

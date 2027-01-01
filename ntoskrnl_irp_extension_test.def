@@ -6,6 +6,7 @@ EXPORTS
     IoFreeIrp
     IoInitializeIrp
     IoReuseIrp
+    EtwActivityIdControl
     IoGetActivityIdIrp
     IoSetActivityIdIrp
     KeGetCurrentIrql

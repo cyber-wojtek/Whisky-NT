@@ -1,0 +1,10 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    IoRecordIoAttribution
+    IoSetIoAttributionIrp
+    IoGetIoAttributionHandle
+    FsRtlIsSystemPagingFile
+    IoAllocateIrp
+    IoFreeIrp
+    PsGetCurrentProcess
+    KeGetCurrentThread

@@ -5,10 +5,11 @@
 #include <linux/build_bug.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
+#include "whisky_nt_working_set.h"
 
-/* Windows AMD64 type layouts under validation. The available kernel PDB Age
- * differs from the exact PE CodeView Age. KPCR/KPRCB tails below remain
- * provisional until independently verified for the selected kernel build. */
+/* Windows AMD64 type layouts under validation. The 19045.2965 kernel
+ * PDB matches by GUID and DBI age. Check individual fields against the
+ * target before relying on them. */
 
 struct whisky_nt_context_layout;
 struct whisky_seh_context;
@@ -293,7 +294,7 @@ struct whisky_nt_eprocess_layout {
     u64 commit_charge;
     u64 commit_charge_peak;
     u8 vm_support_padding[0x28];
-    u8 vm_support[0x140];
+    struct whisky_nt_mmsupport_full_layout vm_support;
     struct whisky_nt_list_entry_layout mm_process_links;
     u32 modified_page_count;
     s32 exit_status;
@@ -383,6 +384,7 @@ static_assert(offsetof(struct whisky_nt_kprocess_layout, active_processors) == 0
 static_assert(offsetof(struct whisky_nt_kprocess_layout, process_list_entry) == 0x350);
 static_assert(offsetof(struct whisky_nt_kprocess_layout, user_directory_table_base) == 0x388);
 static_assert(sizeof(struct whisky_nt_eprocess_layout) == 0xa40);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, vm_support) == 0x680);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, unique_process_id) == 0x440);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, create_time) == 0x468);
 static_assert(offsetof(struct whisky_nt_eprocess_layout, cookie) == 0x528);
@@ -1084,8 +1086,8 @@ struct whisky_nt_ethread_layout {
     void *cm_dbg_info;
 };
 
-/* KPCR/KPRCB extent and tail fields are provisional because no exact-age PDB
- * is available. Exact target entry disassembly records the active GDTR, IDTR,
+/* KPCR/KPRCB extent and tail fields remain provisional.
+ * Target entry disassembly records the active GDTR, IDTR,
  * TR and LDTR state, writes 0x1f80 to KPRCB.MxCsr at PRCB+0, and installs the
  * KPCR base at PRCB-0x180. Other corroborated offsets are KPCR.Self at +0x18,
  * KPCR.CurrentPrcb at GS:[0x20], KPCR.Prcb at +0x180, and
@@ -1098,13 +1100,25 @@ struct whisky_nt_dpc_data_layout {
     u64 reserved_20;
 };
 
+/* KeGetCurrentNodeNumber follows CurrentPrcb->ParentNode->NodeNumber.
+ * Only the verified prefix of KNODE is exposed here. */
+struct whisky_nt_knode_prefix {
+    u8 reserved[0x92];
+    u16 number;
+};
+static_assert(offsetof(struct whisky_nt_knode_prefix, number) == 0x92);
+
 struct whisky_nt_kprcb_layout {
     u32 mxcsr;
     u32 reserved_prefix;
     struct whisky_nt_ethread_layout *current_thread;
-    u8 to_processor_number[0x24 - 0x10];
+    u8 to_nesting_level[0x20 - 0x10];
+    u8 nesting_level;
+    u8 to_processor_number[0x24 - 0x21];
     u32 number;
-    u8 to_processor_group[0xd0 - 0x28];
+    u8 to_parent_node[0xc0 - 0x28];
+    struct whisky_nt_knode_prefix *parent_node;
+    u8 to_processor_group[0xd0 - 0xc8];
     u8 group;
     u8 group_index;
     u8 to_speculation_shadow[0xf8 - 0xd2];
@@ -1121,7 +1135,9 @@ struct whisky_nt_kprcb_layout {
     u16 reserved_ldt_register;
     u8 to_dpc_data[0x30c0 - 0x176];
     struct whisky_nt_dpc_data_layout dpc_data[2];
-    u8 remaining[0xaf00 - 0x3110];
+    u8 to_whea[0x8320 - 0x3110];
+    struct whisky_whea_cpu *whea;
+    u8 remaining[0xaf00 - 0x8328];
 };
 
 struct whisky_nt_kpcr_layout {
@@ -1183,12 +1199,20 @@ static_assert(offsetof(struct whisky_nt_kthread_layout, special_apc_disable) == 
 static_assert(sizeof(struct whisky_nt_ethread_layout) == 0x898);
 static_assert(offsetof(struct whisky_nt_ethread_layout, cross_thread_flags) == 0x510);
 static_assert(offsetof(struct whisky_nt_ethread_layout, io_boost_count) == 0x550);
+static_assert(offsetof(struct whisky_nt_ethread_layout, silo) == 0x608);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, server_silo) == 0x870);
+static_assert(offsetof(struct whisky_nt_eprocess_layout, job) == 0x510);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, nesting_level) == 0x20);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, whea) == 0x8320);
 static_assert(sizeof(struct whisky_nt_kprcb_layout) == 0xaf00);
 static_assert(sizeof(struct whisky_nt_dpc_data_layout) == 0x28);
 static_assert(sizeof(struct whisky_nt_kpcr_layout) == 0xb080);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, mxcsr) == 0x0);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, number) == 0x24);
+static_assert(offsetof(struct whisky_nt_kprcb_layout, parent_node) == 0xc0);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, group) == 0xd0);
+static_assert(offsetof(struct whisky_nt_ethread_layout, activity_id) == 0x5a0);
+static_assert(offsetof(struct whisky_nt_ethread_layout, device_to_verify) == 0x4c8);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, group_index) == 0xd1);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, task_register) == 0x170);
 static_assert(offsetof(struct whisky_nt_kprcb_layout, ldt_register) == 0x172);

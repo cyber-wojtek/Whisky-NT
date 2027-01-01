@@ -1,0 +1,12 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    WheaConfigureErrorSource
+    WheaUnconfigureErrorSource
+    WheaReportHwError
+    WheaGetErrorSource
+    DbgPrintEx
+    KeDelayExecutionThread
+    KfRaiseIrql
+    KeLowerIrql
+    memset
+    KeGetCurrentIrql

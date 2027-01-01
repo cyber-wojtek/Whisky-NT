@@ -1,0 +1,19 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwAlpcCreatePort
+    ZwAlpcConnectPort
+    ZwAlpcAcceptConnectPort
+    ZwAlpcSendWaitReceivePort
+    ZwAlpcOpenSenderProcess
+    ZwAlpcDisconnectPort
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ZwClose
+    PsGetCurrentProcess
+    PsGetCurrentProcessId
+    PsGetProcessId
+    PsGetProcessCreateTimeQuadPart
+    PsLookupProcessByProcessId
+    PsSetCreateProcessNotifyRoutine
+    KeDelayExecutionThread
+    DbgPrintEx

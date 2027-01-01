@@ -16,6 +16,9 @@
 #include <linux/crc32.h>
 #include <linux/dmi.h>
 #include <linux/fs.h>
+#include <linux/file.h>
+#include <linux/anon_inodes.h>
+#include <linux/nls.h>
 #include <linux/uio.h>
 #include <linux/falloc.h>
 #include <linux/ftrace.h>
@@ -30,6 +33,7 @@
 #include <linux/irq.h>
 #include <linux/irqdomain.h>
 #include <linux/mm.h>
+#include <linux/shmem_fs.h>
 #include <linux/mman.h>
 #include <linux/mmu_notifier.h>
 #include <linux/mc146818rtc.h>
@@ -63,6 +67,7 @@
 #include <linux/version.h>
 #include <linux/uuid.h>
 #include <linux/cper.h>
+#include <linux/efi.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <linux/wait.h>
@@ -224,8 +229,9 @@ static struct page *whisky_lcpb_alloc_table(struct page *source, gfp_t flags)
 	return owned->page;
 }
 
-static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
-                                  unsigned long *bitmap_base)
+static int whisky_reserve_vm_area(size_t payload_size, size_t alignment,
+                                  struct vm_struct **owned_area,
+                                  unsigned long *payload_base)
 {
 	static const unsigned long offsets[] = { 0 };
 	struct kprobe allocator = { .symbol_name = "pcpu_get_vm_areas" };
@@ -263,7 +269,7 @@ static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
 	    entry != 0xfa1e0ff3U)
 		return -EOPNOTSUPP;
 
-	if (check_add_overflow(bitmap_size, alignment, &span) ||
+	if (check_add_overflow(payload_size, alignment, &span) ||
 	    check_add_overflow(span, alignment, &span))
 		return -EOVERFLOW;
 	if (__same_type(&pcpu_get_vm_areas, reserve_gfp_t))
@@ -275,8 +281,8 @@ static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
 	if (!areas)
 		return -ENOMEM;
 	area = areas[0];
-	/* Equal to the qualified private release path for one area. The
-	 * ownership of the reservation itself transfers to bitmap cleanup. */
+	/* The single reservation transfers to the caller; free_vm_area owns
+	 * its eventual release. No backing pages have been installed. */
 	kfree(areas);
 	base = (unsigned long)area->addr;
 	if (!IS_ALIGNED(base, alignment) || base < VMALLOC_START ||
@@ -286,9 +292,16 @@ static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
 		free_vm_area(area);
 		return -EINVAL;
 	}
-	whisky_lcpb_area = area;
-	*bitmap_base = base + alignment;
+	*owned_area = area;
+	*payload_base = base + alignment;
 	return 0;
+}
+
+static int whisky_lcpb_reserve_area(size_t bitmap_size, size_t alignment,
+                                  unsigned long *bitmap_base)
+{
+	return whisky_reserve_vm_area(bitmap_size, alignment,
+				      &whisky_lcpb_area, bitmap_base);
 }
 
 static unsigned long whisky_lcpb_bitmap_page_index(unsigned long address)
@@ -954,6 +967,10 @@ static bool whisky_standalone_fs(void)
 #define WHISKY_NT_OBJECT_TYPE 16U
 #define WHISKY_NT_OBJECT_PROCESS 17U
 #define WHISKY_NT_OBJECT_ALPC_PORT 18U
+#define WHISKY_NT_OBJECT_IO_COMPLETION 19U
+#define WHISKY_NT_IO_COMPLETION_QUERY_STATE 0x0001U
+#define WHISKY_NT_IO_COMPLETION_MODIFY_STATE 0x0002U
+#define WHISKY_NT_IO_COMPLETION_ALL_ACCESS 0x001f0003U
 #define WHISKY_NT_EVENT_QUERY_STATE 0x0001U
 #define WHISKY_NT_EVENT_MODIFY_STATE 0x0002U
 #define WHISKY_NT_EVENT_SYNCHRONIZE 0x00100000U
@@ -1010,7 +1027,13 @@ static bool whisky_standalone_fs(void)
 #define WHISKY_NT_OBJ_OPENLINK 0x00000100U
 #define WHISKY_NT_ALPC_PORT_CONNECT 0x00000001U
 #define WHISKY_NT_ALPC_PORT_ALL_ACCESS 0x001f0001U
-#define WHISKY_NT_ALPC_PORT_FLAGS_VALID 0x03ff1000U
+#define WHISKY_ALPC_RESERVE_TAG BIT(31)
+#define WHISKY_ALPC_QUOTA_EXCEEDED 0xc0000044U
+#define WHISKY_ALPC_INVALID_ADDRESS 0xc0000141U
+#define WHISKY_NT_ALPC_PORT_FLAGS_VALID 0x03ff0000U
+#define WHISKY_NT_ALPC_PORT_ALLOW_REQUESTS 0x00020000U
+#define WHISKY_NT_STATUS_PORT_CLOSED 0xc0000700U
+#define WHISKY_NT_STATUS_LPC_REQUESTS_NOT_ALLOWED 0xc0000707U
 #define WHISKY_NT_ALPC_PORT_FLAG_SYSTEM_PROCESS 0x00100000U
 #define WHISKY_NT_ALPC_INFO_PORT_ATTRIBUTES 1U
 #define WHISKY_NT_ALPC_INFO_REGISTER_CALLBACK 9U
@@ -1102,6 +1125,7 @@ static bool whisky_slist_diagnostics;
 static bool whisky_device_diagnostics;
 module_param_named(device_diagnostics, whisky_device_diagnostics, bool, 0644);
 static struct workqueue_struct *whisky_nt_object_wq;
+static atomic_t whisky_pending_object_destructions = ATOMIC_INIT(0);
 static atomic_t whisky_nt_deferred_image_frees = ATOMIC_INIT(0);
 static u64 whisky_ki_bugcheck_data[5];
 static u8 whisky_kd_debugger_enabled;
@@ -1173,8 +1197,12 @@ static u32 whisky_nt_hal_initialize_acpi_registers(
 static void whisky_nt_hal_release_acpi_registers(void);
 static struct whisky_nt_hal_dispatch_table whisky_nt_hal_dispatch = {
     .version = 4,
-    .routines = { [0] = whisky_nt_HalQuerySystemInformation_uninitialized },
+    .routines = {
+        [0] = whisky_nt_HalQuerySystemInformation_uninitialized,
+        [20] = whisky_hal_get_acpi_table,
+    },
 };
+static_assert(offsetof(struct whisky_nt_hal_dispatch_table, routines[20]) == 0xa8);
 #define WHISKY_NT_HAL_INIT_PNP_SLOT 12U
 #define WHISKY_NT_HAL_PRIVATE_INIT_PNP_SLOT 12U
 #define WHISKY_NT_HAL_PRIVATE_SYNC_VOLUMES_SLOT 63U
@@ -2004,6 +2032,28 @@ static DEFINE_SPINLOCK(whisky_nt_exec_range_lock);
  * synchronous shootdown completes. Removals do not install mappings. */
 static bool whisky_lcpb_flush_pending;
 
+/* Prepare the bitmap storage for the system PTE arena at passive level.
+ * MDL publication holds meta->lock with IRQs disabled. A first allocation
+ * there cannot perform a synchronous remote TLB shootdown. Preparation
+ * does not register any executable range or set any eligibility bit. */
+static int whisky_nt_prepare_mdl_arena(unsigned long first, size_t size)
+{
+    unsigned long flags, end = first + size;
+    bool page_tables_changed = false;
+    int result = 0;
+
+    if (!whisky_ibt_mode_legacy_bitmap)
+        return 0;
+    if (!first || end <= first || !in_task() || !preemptible())
+        return -EINVAL;
+    spin_lock_irqsave(&whisky_nt_exec_range_lock, flags);
+    result = whisky_lcpb_prepare_range(first, end, true, &page_tables_changed);
+    spin_unlock_irqrestore(&whisky_nt_exec_range_lock, flags);
+    if (page_tables_changed)
+        on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+    return result;
+}
+
 static int whisky_nt_exec_range_add(struct whisky_nt_exec_range *range,
 				    void *base, size_t size)
 {
@@ -2612,8 +2662,10 @@ static u32 whisky_nt_hal_run_boot_phase(u32 phase);
 static void whisky_nt_hal_cleanup_image(struct whisky_nt_image *image);
 static void whisky_nt_hal_cleanup(void);
 struct whisky_task_context;
+static struct whisky_task_context *whisky_find_nt_thread_context_rcu(
+    const void *thread);
 static struct whisky_nt_object *whisky_create_host_thread_object(
-    struct task_struct *task);
+    struct task_struct *task, bool running_reference);
 static struct whisky_nt_hal_private_dispatch_table
     whisky_nt_hal_private_dispatch = {
         .version = 0x33,
@@ -2699,10 +2751,15 @@ enum whisky_nt_pool_backend {
     WHISKY_NT_POOL_PAGES,
     WHISKY_NT_POOL_EXECUTABLE,
     WHISKY_NT_POOL_EXECUTABLE_ARENA,
+    WHISKY_NT_POOL_PAGED_DOMAIN,
 };
 
 #define WHISKY_NT_POOL_ARENA_SIZE (1UL << 20)
 #define WHISKY_NT_POOL_ARENA_UNIT 16U
+
+/* ExpInitializePool +a6b73c freezes a power-of-two cache padding from the
+ * boot shared-data alignment, clamped to [16, PAGE_SIZE]. */
+static u32 whisky_nt_pool_cache_alignment = 64;
 
 struct whisky_nt_pool_arena {
     struct list_head node;
@@ -2716,6 +2773,223 @@ struct whisky_nt_pool_arena {
 static LIST_HEAD(whisky_nt_pool_arenas);
 static DEFINE_SPINLOCK(whisky_nt_pool_arena_lock);
 static void whisky_tlb_callback(void *unused);
+
+/* MiInitializePagedPool establishes 0x100000000 pages of virtual pool,
+ * not a promise of resident RAM. Reserve that actual VA before publishing
+ * the device. A record owns its range even while construction, failed
+ * publication, deferred release or an independent consumer owns it. */
+#define WHISKY_NT_PAGED_POOL_SIZE (1UL << 44)
+struct whisky_nt_pool_domain_page {
+    struct page *page;
+    pte_t *pte;
+};
+
+struct whisky_nt_pool_domain_backing {
+    struct list_head node;
+    unsigned long address;
+    size_t size;
+    unsigned long page_count;
+    struct whisky_nt_pool_domain_page *pages;
+    pte_t *installation_conflict;
+};
+
+static DEFINE_MUTEX(whisky_nt_paged_pool_lock);
+static LIST_HEAD(whisky_nt_paged_pool_ranges);
+static struct vm_struct *whisky_nt_paged_pool_area;
+static unsigned long whisky_nt_paged_pool_base;
+static unsigned long whisky_nt_paged_pool_used_pages;
+static bool whisky_nt_paged_pool_ready;
+
+static int whisky_nt_paged_pool_init(void)
+{
+    int result;
+
+    if (!whisky_nt_kuser_mm_is_init(
+            READ_ONCE(whisky_nt_authoritative_init_mm)))
+        return -EOPNOTSUPP;
+    result = whisky_reserve_vm_area(WHISKY_NT_PAGED_POOL_SIZE, PAGE_SIZE,
+                                    &whisky_nt_paged_pool_area,
+                                    &whisky_nt_paged_pool_base);
+    if (result)
+        return result;
+    WRITE_ONCE(whisky_nt_paged_pool_ready, true);
+    pr_info("whisky_ntmm: paged pool reserved pages=%lu guard_pages=2 init_context=1\n",
+            WHISKY_NT_PAGED_POOL_SIZE >> PAGE_SHIFT);
+    return 0;
+}
+
+static void whisky_nt_paged_pool_destroy(void)
+{
+    if (!whisky_nt_paged_pool_area)
+        return;
+    mutex_lock(&whisky_nt_paged_pool_lock);
+    WRITE_ONCE(whisky_nt_paged_pool_ready, false);
+    /* Never relinquish VA while a constructor or a backing owner can
+     * still use it. Normal teardown drains all pool owners beforehand. */
+    while (!list_empty(&whisky_nt_paged_pool_ranges) ||
+           whisky_nt_paged_pool_used_pages) {
+        mutex_unlock(&whisky_nt_paged_pool_lock);
+        pr_err_ratelimited("whisky_ntmm: waiting for paged pool backing retirement\n");
+        msleep(20);
+        mutex_lock(&whisky_nt_paged_pool_lock);
+    }
+    free_vm_area(whisky_nt_paged_pool_area);
+    whisky_nt_paged_pool_area = NULL;
+    whisky_nt_paged_pool_base = 0;
+    mutex_unlock(&whisky_nt_paged_pool_lock);
+    pr_info("whisky_ntmm: paged pool retired pages=0 ranges=0\n");
+}
+
+static int whisky_nt_paged_pool_claim(
+    struct whisky_nt_pool_domain_backing *backing)
+{
+    struct whisky_nt_pool_domain_backing *cursor;
+    struct list_head *before = &whisky_nt_paged_pool_ranges;
+    unsigned long address, end;
+    int result = -ENOMEM;
+
+    mutex_lock(&whisky_nt_paged_pool_lock);
+    if (!whisky_nt_paged_pool_ready)
+        goto out;
+    address = whisky_nt_paged_pool_base;
+    end = address + WHISKY_NT_PAGED_POOL_SIZE;
+    list_for_each_entry(cursor, &whisky_nt_paged_pool_ranges, node) {
+        if (backing->size <= cursor->address - address) {
+            before = &cursor->node;
+            break;
+        }
+        address = cursor->address + cursor->size;
+    }
+    if (backing->size > end - address)
+        goto out;
+    backing->address = address;
+    list_add_tail(&backing->node, before);
+    whisky_nt_paged_pool_used_pages += backing->page_count;
+    result = 0;
+out:
+    mutex_unlock(&whisky_nt_paged_pool_lock);
+    return result;
+}
+
+static void whisky_nt_paged_pool_unclaim(
+    struct whisky_nt_pool_domain_backing *backing)
+{
+    mutex_lock(&whisky_nt_paged_pool_lock);
+    list_del(&backing->node);
+    whisky_nt_paged_pool_used_pages -= backing->page_count;
+    mutex_unlock(&whisky_nt_paged_pool_lock);
+}
+
+static int whisky_nt_paged_pool_install_pte(pte_t *pte,
+                                           unsigned long address, void *data)
+{
+    struct whisky_nt_pool_domain_backing *backing = data;
+    unsigned long index = (address - backing->address) >> PAGE_SHIFT;
+
+    if (index >= backing->page_count)
+        return -EINVAL;
+    if (!pte_none(ptep_get(pte))) {
+        backing->installation_conflict = pte;
+        return -EBUSY;
+    }
+    backing->pages[index].pte = pte;
+    set_pte(pte, mk_pte(backing->pages[index].page, PAGE_KERNEL));
+    return 0;
+}
+
+static void whisky_nt_paged_pool_release(
+    struct whisky_nt_pool_domain_backing *backing)
+{
+    unsigned long index;
+    bool owned;
+
+    /* A foreign PTE is a retained-owner failure, never permission to free
+     * its page or recycle the range. Keep operations/backing resident
+     * until identity is restored, including during module removal. */
+    for (;;) {
+        owned = !backing->installation_conflict ||
+                pte_none(ptep_get(backing->installation_conflict));
+        cpus_read_lock();
+        for (index = 0; owned && index < backing->page_count; ++index) {
+            pte_t *pte = backing->pages[index].pte;
+            pte_t entry;
+
+            if (!pte)
+                continue;
+            entry = ptep_get(pte);
+            if (!pte_present(entry) ||
+                pte_pfn(entry) != page_to_pfn(backing->pages[index].page)) {
+                owned = false;
+                break;
+            }
+        }
+        if (owned)
+            break;
+        cpus_read_unlock();
+        pr_err_ratelimited("whisky_ntmm: retaining paged pool after PTE identity mismatch\n");
+        msleep(20);
+    }
+    for (index = 0; index < backing->page_count; ++index)
+        if (backing->pages[index].pte)
+            set_pte(backing->pages[index].pte, __pte(0));
+    on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+    cpus_read_unlock();
+    for (index = 0; index < backing->page_count; ++index)
+        if (backing->pages[index].page)
+            __free_page(backing->pages[index].page);
+    kvfree(backing->pages);
+    /* Capacity returns only after all aliases and physical ownership have
+     * retired, independently of the public allocation index. */
+    whisky_nt_paged_pool_unclaim(backing);
+    kfree(backing);
+}
+
+static struct whisky_nt_pool_domain_backing *whisky_nt_paged_pool_allocate(
+    size_t size, gfp_t gfp)
+{
+    struct whisky_nt_pool_domain_backing *backing;
+    unsigned long index;
+    int result;
+
+    if (!READ_ONCE(whisky_nt_paged_pool_ready) || !size ||
+        size > WHISKY_NT_PAGED_POOL_SIZE ||
+        DIV_ROUND_UP(size, PAGE_SIZE) > totalram_pages())
+        return NULL;
+    backing = kzalloc(sizeof(*backing), gfp);
+    if (!backing)
+        return NULL;
+    backing->size = PAGE_ALIGN(size);
+    backing->page_count = backing->size >> PAGE_SHIFT;
+    backing->pages = kvcalloc(backing->page_count, sizeof(*backing->pages), gfp);
+    if (!backing->pages)
+        goto fail;
+    if (whisky_nt_paged_pool_claim(backing))
+        goto fail_pages;
+    for (index = 0; index < backing->page_count; ++index) {
+        backing->pages[index].page = alloc_page(gfp);
+        if (!backing->pages[index].page)
+            goto fail_claimed;
+    }
+    /* The exported walker synchronizes newly created kernel parents.
+     * Each range belongs exclusively to this record, including rollback. */
+    cpus_read_lock();
+    result = apply_to_page_range(whisky_nt_authoritative_init_mm,
+                                 backing->address, backing->size,
+                                 whisky_nt_paged_pool_install_pte, backing);
+    on_each_cpu(whisky_nt_flush_kernel_tlb, NULL, true);
+    cpus_read_unlock();
+    if (result)
+        goto fail_claimed;
+    return backing;
+fail_claimed:
+    whisky_nt_paged_pool_release(backing);
+    return NULL;
+fail_pages:
+    kvfree(backing->pages);
+fail:
+    kfree(backing);
+    return NULL;
+}
 
 struct whisky_nt_pool_allocation {
     struct work_struct release_work;
@@ -2739,7 +3013,14 @@ struct whisky_nt_pool_allocation {
     struct whisky_nt_pool_arena *arena;
     unsigned long arena_start;
     unsigned long arena_units;
+    struct whisky_nt_object *quota_owner;
+    u64 quota_bytes;
+    struct whisky_nt_pool_domain_backing *paged_backing;
 };
+
+static u32 whisky_nt_pool_bill_allocation(void *pointer);
+static void whisky_nt_pool_return_allocation_quota(
+    struct whisky_nt_pool_allocation *allocation);
 
 struct whisky_nt_pool_mapping_context {
     void *mapping;
@@ -2955,7 +3236,9 @@ static bool whisky_nt_pool_is_executable(u32 pool_type)
 static void whisky_nt_pool_release_backing(
     struct whisky_nt_pool_allocation *allocation)
 {
-    if (allocation->backend == WHISKY_NT_POOL_EXECUTABLE_ARENA) {
+    if (allocation->backend == WHISKY_NT_POOL_PAGED_DOMAIN) {
+        whisky_nt_paged_pool_release(allocation->paged_backing);
+    } else if (allocation->backend == WHISKY_NT_POOL_EXECUTABLE_ARENA) {
         unsigned long flags;
 
         spin_lock_irqsave(&whisky_nt_pool_arena_lock, flags);
@@ -2989,9 +3272,11 @@ static void whisky_nt_pool_release_work(struct work_struct *work)
 
 static void whisky_nt_pool_release(struct whisky_nt_pool_allocation *allocation)
 {
+    whisky_nt_pool_return_allocation_quota(allocation);
     whisky_nt_exec_range_remove(&allocation->executable);
     if ((allocation->backend == WHISKY_NT_POOL_EXECUTABLE ||
-         allocation->backend == WHISKY_NT_POOL_VMALLOC) &&
+         allocation->backend == WHISKY_NT_POOL_VMALLOC ||
+         allocation->backend == WHISKY_NT_POOL_PAGED_DOMAIN) &&
         (in_atomic() || irqs_disabled())) {
         INIT_WORK(&allocation->release_work, whisky_nt_pool_release_work);
         queue_work(whisky_nt_object_wq, &allocation->release_work);
@@ -3031,8 +3316,10 @@ static void *whisky_nt_pool_allocate(u32 pool_type, size_t size, u32 tag)
     else
         gfp = GFP_KERNEL;
     alignment = (pool_type & WHISKY_NT_POOL_CACHE_ALIGNED) ?
-                SMP_CACHE_BYTES : 16;
-    if (size >= PAGE_SIZE)
+                whisky_nt_pool_cache_alignment : 16;
+    /* Exact +2121xx selects the page-aligned large-block path above
+     * 0xfe0, including the sub-page tail immediately below PAGE_SIZE. */
+    if (size > 0xfe0)
         alignment = PAGE_SIZE;
     force_vmalloc = alignment > 16;
     if (size > SIZE_MAX - WHISKY_NT_POOL_DATA_OFFSET ||
@@ -3045,7 +3332,14 @@ static void *whisky_nt_pool_allocate(u32 pool_type, size_t size, u32 tag)
     if (!allocation) {
         return NULL;
     }
-    if (whisky_nt_pool_is_executable(pool_type) &&
+    if (whisky_nt_pool_is_paged(pool_type)) {
+        allocation->paged_backing = whisky_nt_paged_pool_allocate(total_size, gfp);
+        if (!allocation->paged_backing)
+            goto fail;
+        allocation->backend = WHISKY_NT_POOL_PAGED_DOMAIN;
+        allocation->mapped_size = allocation->paged_backing->size;
+        base = (void *)allocation->paged_backing->address;
+    } else if (whisky_nt_pool_is_executable(pool_type) &&
         (in_atomic() || irqs_disabled())) {
         base = whisky_nt_pool_arena_allocate(allocation, total_size,
                                              alignment);
@@ -3533,12 +3827,62 @@ static void *WHISKY_NT_MS_ABI whisky_nt_RtlSubAuthoritySid(
            (size_t)index * sizeof(u32);
 }
 
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlValidSid(const struct whisky_nt_sid *sid)
+{
+    u8 header[8];
+
+    if (!sid || copy_from_kernel_nofault(header, sid, sizeof(header)))
+        return false;
+    return header[0] == 1 && header[1] <= 15;
+}
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlEqualSid(
+    const struct whisky_nt_sid *left, const struct whisky_nt_sid *right)
+{
+    u8 left_header[8], right_header[8];
+    u8 left_copy[68], right_copy[68];
+    u32 length;
+
+    if (!left || !right ||
+        copy_from_kernel_nofault(left_header, left, sizeof(left_header)) ||
+        copy_from_kernel_nofault(right_header, right, sizeof(right_header)) ||
+        left_header[0] != 1 || right_header[0] != 1 ||
+        left_header[1] > 15 || right_header[1] > 15 ||
+        left_header[1] != right_header[1])
+        return false;
+    length = 8 + left_header[1] * sizeof(u32);
+    if (copy_from_kernel_nofault(left_copy, left, length) ||
+        copy_from_kernel_nofault(right_copy, right, length))
+        return false;
+    return !memcmp(left_copy, right_copy, length);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlCopySid(
+    u32 destination_length, struct whisky_nt_sid *destination,
+    const struct whisky_nt_sid *source)
+{
+    u8 header[8];
+    u32 length;
+
+    if (!source || copy_from_kernel_nofault(header, source, sizeof(header)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (header[0] != 1 || header[1] > 15)
+        return WHISKY_NT_STATUS_INVALID_SID;
+    length = 8 + header[1] * sizeof(u32);
+    if (!destination || destination_length < length)
+        return WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+    if (copy_from_kernel_nofault(destination, source, length))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 struct whisky_nt_acl_header;
 
 struct whisky_nt_token {
     struct whisky_nt_object *object;
     u8 to_authentication_id[0x18 - sizeof(void *)];
     u64 authentication_id;
+    u64 modified_id;
     struct rw_semaphore security_lock;
     struct whisky_nt_sid user;
     struct whisky_nt_sid groups[8];
@@ -3555,6 +3899,7 @@ struct whisky_nt_token {
     bool primary;
 };
 
+static atomic64_t whisky_token_change_id = ATOMIC64_INIT(0x1000);
 #define WHISKY_NT_SYSTEM_AUTHENTICATION_ID 0x3e7ULL
 static_assert(offsetof(struct whisky_nt_token, authentication_id) == 0x18);
 
@@ -3650,6 +3995,7 @@ static const u16 whisky_type_name_ttm_terminal[] = u"Terminal";
 static const u16 whisky_type_name_ttm_event_queue[] = u"TerminalEventQueue";
 static const u16 whisky_type_name_process[] = u"Process";
 static const u16 whisky_type_name_alpc_port[] = u"ALPC Port";
+static const u16 whisky_type_name_io_completion[] = u"IoCompletion";
 
 static struct whisky_nt_type_descriptor whisky_type_directory = {
     .type_list = LIST_HEAD_INIT(whisky_type_directory.type_list),
@@ -3820,6 +4166,17 @@ static struct whisky_nt_type_descriptor whisky_type_alpc_port = {
                   .generic_all = WHISKY_NT_ALPC_PORT_ALL_ACCESS,
                   .valid_access = WHISKY_NT_ALPC_PORT_ALL_ACCESS},
 };
+static struct whisky_nt_type_descriptor whisky_type_io_completion = {
+    .type_list = LIST_HEAD_INIT(whisky_type_io_completion.type_list),
+    .callback_list = LIST_HEAD_INIT(whisky_type_io_completion.callback_list),
+    .name = WHISKY_NT_TYPE_NAME(whisky_type_name_io_completion),
+    .index = WHISKY_NT_OBJECT_IO_COMPLETION,
+    .type_info = {.generic_read = 0x00020001U,
+                  .generic_write = 0x00020002U,
+                  .generic_execute = 0x00100000U,
+                  .generic_all = WHISKY_NT_IO_COMPLETION_ALL_ACCESS,
+                  .valid_access = WHISKY_NT_IO_COMPLETION_ALL_ACCESS},
+};
 static struct whisky_nt_type_descriptor *whisky_io_file_object_type =
     &whisky_type_file;
 static struct whisky_nt_type_descriptor *whisky_io_device_object_type =
@@ -3965,7 +4322,11 @@ struct whisky_nt_object {
     bool native_body_embedded;
     struct whisky_nt_object *native_owner;
     struct whisky_nt_object *process_token_ref;
+    struct mm_struct *process_mm; /* Identity/directory ownership, not mm_users. */
+    bool process_quota_live;
+    bool process_quota_system;
     struct whisky_nt_object *file_device_ref;
+    struct whisky_nt_object *file_initiator_ref;
     bool file_cleanup_complete;
     bool file_create_succeeded;
     bool native_module_ref;
@@ -4141,6 +4502,11 @@ static struct whisky_nt_object *whisky_resolve_path_locked(
     const struct whisky_nt_path_component *components,
     unsigned int count, bool case_insensitive, bool follow_final,
     unsigned int depth);
+static struct whisky_nt_object *whisky_lookup_path_status_locked(
+    struct whisky_nt_object *start,
+    const struct whisky_nt_path_component *components,
+    unsigned int count, bool case_insensitive, bool follow_final,
+    unsigned int depth, int *error);
 static struct whisky_nt_object *whisky_lookup_path_locked(
     struct whisky_nt_object *start,
     const struct whisky_nt_path_component *components,
@@ -4638,7 +5004,10 @@ struct whisky_nt_device_object_extension_layout {
     u32 padding2;
     void *device_node;
     void *attached_to;
-    u8 reserved38[0x20];
+    u32 start_io_count;
+    u32 start_io_key;
+    u32 start_io_flags;
+    u8 reserved44[0x14];
     void *device_property_sidecar;
     void *dependency_set;
     u8 reserved68[0x08];
@@ -4973,6 +5342,7 @@ static irqreturn_t whisky_nt_host_interrupt(int irq, void *dev_id)
 
     if (!connection || !READ_ONCE(connection->connected) ||
         !READ_ONCE(connection->interrupt.connected) ||
+        (READ_ONCE(connection->interrupt.internal_state) & 1) ||
         irq != connection->irq)
         return IRQ_NONE;
     return whisky_nt_interrupt_invoke(connection) ?
@@ -5125,6 +5495,7 @@ static_assert(offsetof(struct whisky_nt_device_object_extension_layout,
 static_assert(offsetof(struct whisky_nt_device_object_extension_layout,
                         device_node) == 0x28);
 static_assert(sizeof(struct whisky_nt_device_object_extension_layout) == 0x70);
+static_assert(offsetof(struct whisky_nt_device_object_extension_layout, start_io_flags) == 0x40);
 static_assert(offsetof(struct whisky_nt_device_object_extension_layout, device_node) == 0x28);
 static_assert(offsetof(struct whisky_nt_device_object_extension_layout, attached_to) == 0x30);
 static_assert(offsetof(struct whisky_nt_device_object_extension_layout,
@@ -6269,6 +6640,16 @@ static int whisky_nt_security_descriptor_size(const void *descriptor,
     return 0;
 }
 
+static u8 WHISKY_NT_MS_ABI whisky_nt_RtlValidSecurityDescriptor(
+    const void *descriptor)
+{
+    u32 length;
+
+    if (whisky_nt_security_descriptor_size(descriptor, &length))
+        return false;
+    return whisky_nt_security_descriptor_valid(descriptor, length);
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_SeCaptureSecurityDescriptor(
     const void *source, u8 access_mode, u32 pool_type, u8 capture_kernel,
     const void **output)
@@ -7307,6 +7688,35 @@ static void WHISKY_NT_MS_ABI whisky_nt_RtlMapGenericMask(
 }
 
 
+static size_t WHISKY_NT_MS_ABI whisky_nt_wcsnlen(const u16 *source, size_t bound)
+{
+    size_t n = 0;
+
+    while (n < bound && source[n])
+        ++n;
+    return n;
+}
+
+/* 19045.2965 RVA 267e90 initializes the pointer even on overflow. */
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlInitUnicodeStringEx(
+    struct whisky_nt_kernel_unicode_string *out, const u16 *source)
+{
+    size_t length;
+
+    out->length = 0;
+    out->maximum_length = 0;
+    out->padding = 0;
+    out->buffer = (u16 *)source;
+    if (!source)
+        return WHISKY_NT_STATUS_SUCCESS;
+    length = whisky_nt_wcsnlen(source, SIZE_MAX);
+    if (length > 0x7ffe)
+        return WHISKY_NT_STATUS_NAME_TOO_LONG;
+    out->length = length * sizeof(u16);
+    out->maximum_length = out->length + sizeof(u16);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 static void WHISKY_NT_MS_ABI whisky_nt_RtlInitUnicodeString(
     void *destination, const u16 *source)
 {
@@ -7460,7 +7870,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_RtlInitAnsiString(
     string->buffer = (u16 *)source;
     if (!source)
         return;
-    while (length < 0xffff && source[length])
+    while (source[length])
         ++length;
     length = min_t(size_t, length, 0xfffe);
     string->length = length;
@@ -7481,6 +7891,52 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlxAnsiStringToUnicodeSize(
 }
 
 #include "whisky_nt_cp1250.h"
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlMultiByteToUnicodeN(
+    u16 *destination, u32 destination_bytes, u32 *bytes_written,
+    const u8 *source, u32 source_bytes)
+{
+    u32 count = min(source_bytes, destination_bytes / sizeof(u16));
+
+    if ((source_bytes && !source) || (count && !destination))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    for (u32 index = 0; index < count; ++index) {
+        u8 character;
+        u16 converted;
+
+        if (copy_from_kernel_nofault(&character, source + index,
+                                     sizeof(character)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        converted = character < 0x80 ? character :
+                    whisky_nt_cp1250_high[character - 0x80];
+        if (whisky_copy_to_kernel_nofault(destination + index, &converted,
+                                          sizeof(converted)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    if (bytes_written) {
+        u32 written = count * sizeof(u16);
+
+        if (whisky_copy_to_kernel_nofault(bytes_written, &written,
+                                          sizeof(written)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    return count == source_bytes ? WHISKY_NT_STATUS_SUCCESS :
+                                   WHISKY_NT_STATUS_BUFFER_OVERFLOW;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlxUnicodeStringToAnsiSize(
+    const struct whisky_nt_kernel_unicode_string *source)
+{
+    u16 source_length;
+
+    if (!source || copy_from_kernel_nofault(&source_length, source,
+                                             sizeof(source_length)))
+        whisky_seh_ExRaiseStatus(WHISKY_NT_STATUS_ACCESS_VIOLATION);
+    /* The active SYSTEM hive selects the single byte Windows code page 1250.
+     * RtlUnicodeToMultiByteSize counts UTF-16 code units and Rtlx adds the
+     * terminating ANSI byte. */
+    return source_length / sizeof(u16) + 1;
+}
 
 static u32 whisky_nt_RtlAnsiStringToUnicodeString_impl(
     struct whisky_nt_kernel_unicode_string *destination,
@@ -7788,6 +8244,7 @@ struct whisky_registry_value_table {
     struct list_head values;
     struct list_head change_waiters;
     u64 value_generation;
+    bool audit_policy_key;
     bool deleted;
     bool delete_protected;
     u16 *deleted_name;
@@ -8196,7 +8653,6 @@ static DEFINE_MUTEX(whisky_nt_pnp_lock);
 static LIST_HEAD(whisky_nt_pnp_interfaces);
 static LIST_HEAD(whisky_nt_pnp_nodes);
 static DEFINE_MUTEX(whisky_nt_pnp_host_acpi_lock);
-static struct whisky_nt_pnp_device_node *whisky_nt_pnp_host_pci_root;
 static LIST_HEAD(whisky_nt_pnp_events);
 static DECLARE_WAIT_QUEUE_HEAD(whisky_nt_pnp_event_wait);
 static DECLARE_WAIT_QUEUE_HEAD(whisky_nt_driver_rundown);
@@ -8238,6 +8694,8 @@ static bool whisky_irp_diagnostics;
 module_param_named(irp_diagnostics, whisky_irp_diagnostics, bool, 0444);
 static u64 whisky_nt_pnp_event_sequence;
 static atomic64_t whisky_nt_pnp_queue_generation = ATOMIC64_INIT(0);
+static atomic64_t whisky_nt_pnp_completed_generation = ATOMIC64_INIT(-1);
+static DECLARE_WAIT_QUEUE_HEAD(whisky_nt_pnp_drain_wait);
 static struct whisky_nt_object *whisky_nt_pnp_driver_object;
 static void whisky_nt_linux_pci_changed(void);
 static int whisky_nt_linux_pci_initialize(void);
@@ -8286,6 +8744,7 @@ static bool whisky_name_equal(const u16 *left, u16 left_length,
                               const u16 *right, u16 right_length);
 static void whisky_nt_pnp_node_put(struct whisky_nt_pnp_device_node *node);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentIrql(void);
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeGetEffectiveIrql(void);
 static struct whisky_nt_pnp_device_node *whisky_nt_pnp_node_from_device(
     void *device_body);
 static void whisky_nt_IoDeleteDevice_impl(void *device_body);
@@ -8703,6 +9162,8 @@ module_param_named(boot_initialization_phase, whisky_boot_initialization_phase,
                    uint, 0444);
 MODULE_PARM_DESC(boot_initialization_phase,
                  "NT initialization phase used by boot-driver exports (default 1)");
+#include "whisky_nt_configuration.h"
+
 static unsigned int whisky_boot_disk_number;
 module_param_named(boot_disk_number, whisky_boot_disk_number, uint, 0444);
 MODULE_PARM_DESC(boot_disk_number, "NT boot disk number exposed to drivers (default 0)");
@@ -8762,6 +9223,8 @@ struct whisky_nt_system_thread {
     struct completion started_completion;
     bool image_execution_user;
     bool running_reference;
+    bool user_registration;
+    bool module_reference;
     bool started;
 };
 static_assert(offsetof(struct whisky_nt_system_thread, target) == 0);
@@ -9008,14 +9471,22 @@ noinline void whisky_guard_trace_icall(void *target,
  * configures a slot.  They are deliberately kept as real callable routines
  * because a null field in a configuration means "retain the default" on
  * Windows. */
-static u64 WHISKY_NT_MS_ABI whisky_nt_whea_default_adjust_resource_list(void)
+/* 19045.2965 +245e60 (shared with recovery), +9932d0 and +39a580.
+ * The first two return success without writing through their arguments. */
+static noinline u32 WHISKY_NT_MS_ABI whisky_whea_default_correct(
+    void *descriptor, u32 *section_length)
 {
     return 0;
 }
 
-static u64 WHISKY_NT_MS_ABI whisky_nt_whea_default_get_error_source(void)
+static noinline u32 WHISKY_NT_MS_ABI whisky_whea_default_initialize(
+    u32 phase, void *descriptor, void *context)
 {
     return 0;
+}
+
+static void WHISKY_NT_MS_ABI whisky_whea_default_uninitialize(void *context)
+{
 }
 
 static u64 WHISKY_NT_MS_ABI whisky_nt_whea_default_set_error_source(
@@ -9032,14 +9503,14 @@ static void whisky_nt_whea_set_default_callbacks_locked(
 {
     lockdep_assert_held(&whisky_nt_whea_error_source_lock);
     source->configuration.callbacks[0] =
-        whisky_nt_whea_default_adjust_resource_list;
+        whisky_whea_default_correct;
     source->configuration.callbacks[1] =
-        whisky_nt_whea_default_get_error_source;
+        whisky_whea_default_initialize;
     source->configuration.callbacks[2] =
         whisky_nt_whea_default_set_error_source;
     source->configuration.callbacks[3] =
-        whisky_nt_whea_default_adjust_resource_list;
-    source->configuration.callbacks[4] = whisky_guard_check_icall;
+        whisky_whea_default_correct;
+    source->configuration.callbacks[4] = whisky_whea_default_uninitialize;
     source->configuration.reserved = 0;
 }
 
@@ -9096,27 +9567,187 @@ struct whisky_nt_port_message {
     u64 client_view_size;
 };
 
+enum whisky_alpc_port_type {
+    WHISKY_ALPC_LISTENER = 1,
+    WHISKY_ALPC_CLIENT,
+    WHISKY_ALPC_SERVER,
+};
+
 struct whisky_nt_alpc_port {
+    enum whisky_alpc_port_type role;
     struct whisky_nt_object *object;
     struct whisky_nt_object *owner_process;
+    /* mm_count identity only; a retained port must not keep its owner alive. */
+    struct mm_struct *owner_mm;
     spinlock_t lock;
-    wait_queue_head_t message_wait;
-    struct list_head queued_messages;
+    /* Protected by whisky_alpc_transport. */
+    struct whisky_nt_alpc_port *listener;
+    struct whisky_nt_alpc_port *peer;
+    struct list_head connections;
+    struct list_head connection_link;
+    /* Captured at connect, even for a kernel handle owned by System. */
+    struct whisky_nt_object *connecting_process;
+    struct whisky_alpc_transfer *close_notice;
+    struct whisky_rm_transport *rm_channel;
+    struct whisky_nt_rm_session rm_session;
+    void *port_context;
+    u32 receive_sequence;
+    struct whisky_nt_object *client_token;
+    struct mutex resource_lock;
+    struct xarray resources;
+    struct list_head views;
     struct whisky_nt_alpc_port_attributes attributes;
     struct whisky_nt_object *callback_object;
     void *callback_context;
-    u64 next_message_id;
     bool disconnected;
     bool stopping;
+    bool connecting;
+    bool refused;
+    bool no_flush_on_close;
     bool owner_system;
 };
 
-struct whisky_nt_alpc_message {
-    struct list_head link;
-    u8 *bytes;
-    u32 size;
-    u64 message_id;
+enum whisky_alpc_kind { WHISKY_ALPC_SECTION, WHISKY_ALPC_RESERVE, WHISKY_ALPC_SECURITY };
+
+struct whisky_alpc_resource {
+    enum whisky_alpc_kind kind;
+    u32 id;
+    struct whisky_nt_object *creator;
+    bool system;
 };
+
+struct whisky_alpc_security {
+    struct whisky_alpc_resource resource;
+    struct whisky_nt_object *token;
+    struct whisky_nt_security_quality_of_service qos;
+};
+
+struct whisky_alpc_security_attr {
+    u32 flags;
+    u32 padding;
+    const struct whisky_nt_security_quality_of_service *qos;
+    u64 handle;
+};
+
+static_assert(sizeof(struct whisky_alpc_security_attr) == 24);
+
+struct whisky_nt_alpc_section {
+    struct whisky_alpc_resource resource;
+    refcount_t refs;
+    struct list_head regions;
+    size_t size;
+    struct file *file;
+};
+
+struct whisky_nt_alpc_view {
+    struct list_head link;
+    struct list_head region;
+    struct whisky_nt_alpc_section *section;
+    size_t offset;
+    size_t extent;
+    void *base;
+    size_t size;
+    struct mm_struct *mm;
+    struct file *mapping;
+    struct page **pages;
+    bool deleted;
+};
+
+struct whisky_alpc_reserve {
+    struct whisky_alpc_resource resource;
+    size_t size;
+    struct whisky_nt_port_message *message;
+    void *extension;
+    size_t charge;
+};
+
+struct whisky_nt_alpc_data_view_attributes {
+    u32 flags;
+    u32 padding;
+    u64 section_handle;
+    void *view_base;
+    u64 view_size;
+};
+
+struct whisky_nt_io_completion_packet {
+    struct list_head link;
+    u8 packet_type;
+    u8 reserved[7];
+    void *key_context;
+    void *apc_context;
+    u32 status;
+    u32 padding;
+    u64 information;
+};
+
+typedef void (WHISKY_NT_MS_ABI_TYPE *whisky_mini_packet_callback)(
+    void *packet, void *context);
+
+struct whisky_nt_mini_packet {
+    struct whisky_nt_io_completion_packet packet;
+    whisky_mini_packet_callback callback;
+    void *context;
+    u8 allocated;
+};
+
+/* Type 4 packets belong to the caller. Keep the code reference outside
+ * the ABI record until the callback has actually returned. */
+struct whisky_mini_packet_owner {
+    struct list_head link;
+    struct whisky_nt_io_completion_packet *packet;
+    struct whisky_nt_image *image;
+    whisky_mini_packet_callback callback;
+    void *context;
+};
+
+static_assert(offsetof(struct whisky_nt_mini_packet, callback) == 0x38);
+static_assert(offsetof(struct whisky_nt_mini_packet, context) == 0x40);
+static_assert(offsetof(struct whisky_nt_mini_packet, allocated) == 0x48);
+static_assert(sizeof(struct whisky_nt_mini_packet) == 0x50);
+static_assert(offsetof(struct whisky_nt_io_completion_packet, key_context) == 0x18);
+static_assert(offsetof(struct whisky_nt_io_completion_packet, status) == 0x28);
+static_assert(offsetof(struct whisky_nt_io_completion_packet, information) == 0x30);
+
+struct whisky_nt_file_io_completion_information {
+    void *key_context;
+    void *apc_context;
+    struct {
+        u32 status;
+        u32 padding;
+        u64 information;
+    } io_status;
+};
+
+/* Keep host synchronization outside the target KQUEUE and completion
+ * extension. Kernel callers can inspect the queue and the linked packets. */
+struct whisky_nt_io_completion {
+    struct whisky_nt_dispatcher_header_layout header;
+    struct list_head packets;
+    u32 active;
+    u32 limit;
+    struct list_head threads;
+    void *extension;
+    u8 extension_flags;
+    u8 padding[7];
+    spinlock_t lock;
+    struct list_head mini_owners;
+};
+
+static void whisky_retire_completion_packet(struct whisky_nt_io_completion *port,
+    struct whisky_nt_io_completion_packet *packet);
+static_assert(offsetof(struct whisky_nt_io_completion, packets) == 0x18);
+static_assert(offsetof(struct whisky_nt_io_completion, active) == 0x28);
+static_assert(offsetof(struct whisky_nt_io_completion, limit) == 0x2c);
+static_assert(offsetof(struct whisky_nt_io_completion, threads) == 0x30);
+static_assert(offsetof(struct whisky_nt_io_completion, extension_flags) == 0x48);
+static_assert(offsetof(struct whisky_nt_kthread_layout, queue) == 0xe8);
+static_assert(offsetof(struct whisky_nt_kthread_layout, queue_list_entry) == 0x208);
+static_assert(sizeof(struct whisky_nt_io_completion_packet) == 0x38);
+static bool whisky_completion_wait_begin(struct whisky_task_context *context);
+static void whisky_completion_wait_end(struct whisky_task_context *context, bool released);
+static void whisky_completion_disassociate(struct whisky_task_context *context);
+
+static_assert(sizeof(struct whisky_nt_file_io_completion_information) == 0x20);
 
 static_assert(offsetof(struct whisky_nt_alpc_port_attributes,
                        security_qos) == 4);
@@ -9127,6 +9758,7 @@ static_assert(offsetof(struct whisky_nt_alpc_port_attributes,
 static_assert(sizeof(struct whisky_nt_alpc_port_attributes) == 0x48);
 static_assert(sizeof(struct whisky_nt_alpc_register_callback) == 0x10);
 static_assert(sizeof(struct whisky_nt_alpc_message_attributes) == 0x08);
+static_assert(sizeof(struct whisky_nt_alpc_data_view_attributes) == 0x20);
 static_assert(sizeof(struct whisky_nt_port_message) == 0x28);
 
 struct whisky_nt_callback_registration {
@@ -9276,6 +9908,7 @@ static void whisky_nt_dispatch_owner_exit(void *unused,
     whisky_nt_finish_host_exit(task);
     for (;;) {
         struct whisky_nt_system_thread *matched = NULL;
+        bool module_reference = false;
 
         spin_lock_irqsave(&whisky_nt_system_thread_lock, flags);
         /* Re-registration can leave more than one live thread object for
@@ -9285,6 +9918,8 @@ static void whisky_nt_dispatch_owner_exit(void *unused,
                 continue;
             thread->running_reference = false;
             thread->task = NULL;
+            module_reference = thread->module_reference;
+            thread->module_reference = false;
             matched = thread;
             break;
         }
@@ -9294,6 +9929,12 @@ static void whisky_nt_dispatch_owner_exit(void *unused,
         pr_emerg("whisky_ntmm: system thread host exit drops body=%px refs=%d\n",
                  matched, refcount_read(&matched->object->refs));
         whisky_object_put(matched->object);
+        /* A system thread reaches this observer only after returning from
+         * module text or entering non-returning do_exit. If this is the
+         * last module reference, observer unregistration synchronizes with
+         * our return before teardown can release its code or workqueue. */
+        if (module_reference)
+            module_put(THIS_MODULE);
     }
 }
 
@@ -9324,12 +9965,37 @@ static int whisky_nt_dispatch_register_owner_exit(void)
 
 static void whisky_nt_dispatch_unregister_owner_exit(void)
 {
+    struct whisky_nt_system_thread *thread;
+    unsigned long flags;
+
     if (!whisky_sched_process_exit_tracepoint)
         return;
     tracepoint_probe_unregister(whisky_sched_process_exit_tracepoint,
                                 whisky_nt_dispatch_task_exit, NULL);
     tracepoint_synchronize_unregister();
     whisky_sched_process_exit_tracepoint = NULL;
+    /* A detached registration can outlive the module in its Linux task.
+     * Its context/module reference has already drained, and removing this
+     * observer transfers the remaining running reference to teardown.
+     * PsCreateSystemThread owns a separate execution lifetime: never release
+     * that reference here or dereference a possibly exited host task. */
+    for (;;) {
+        struct whisky_nt_object *object = NULL;
+
+        spin_lock_irqsave(&whisky_nt_system_thread_lock, flags);
+        list_for_each_entry(thread, &whisky_nt_system_threads, exit_node) {
+            if (!thread->user_registration || !thread->running_reference)
+                continue;
+            thread->running_reference = false;
+            thread->task = NULL;
+            object = thread->object;
+            break;
+        }
+        spin_unlock_irqrestore(&whisky_nt_system_thread_lock, flags);
+        if (!object)
+            break;
+        whisky_object_put(object);
+    }
 }
 
 static void whisky_nt_dispatch_forget_range(void *base, size_t size)
@@ -9667,12 +10333,18 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForSingleObject(
         if (timeout) {
             if (whisky_nt_wait_expired(deadline, clock))
                 break;
+            bool released = whisky_completion_wait_begin(state.thread_context);
+
             whisky_nt_report_wait_schedule("KeWaitForSingleObject/timeout");
             schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS,
                                             clock);
+            whisky_completion_wait_end(state.thread_context, released);
         } else {
+            bool released = whisky_completion_wait_begin(state.thread_context);
+
             whisky_nt_report_wait_schedule("KeWaitForSingleObject");
             schedule();
+            whisky_completion_wait_end(state.thread_context, released);
         }
     }
     __set_current_state(TASK_RUNNING);
@@ -9763,7 +10435,12 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KeDelayExecutionThread(
         }
         if (whisky_nt_wait_expired(deadline, clock))
             break;
-        schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS, clock);
+        {
+            bool released = whisky_completion_wait_begin(context);
+
+            schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS, clock);
+            whisky_completion_wait_end(context, released);
+        }
     }
     __set_current_state(TASK_RUNNING);
     spin_lock_irqsave(&whisky_nt_dispatch_lock, flags);
@@ -10097,12 +10774,18 @@ static s32 WHISKY_NT_MS_ABI whisky_nt_KeWaitForMultipleObjects(
                 status = WHISKY_NT_STATUS_TIMEOUT;
                 break;
             }
+            bool released = whisky_completion_wait_begin(state->thread_context);
+
             whisky_nt_report_wait_schedule("KeWaitForMultipleObjects/timeout");
             schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS,
                                             clock);
+            whisky_completion_wait_end(state->thread_context, released);
         } else {
+            bool released = whisky_completion_wait_begin(state->thread_context);
+
             whisky_nt_report_wait_schedule("KeWaitForMultipleObjects");
             schedule();
+            whisky_completion_wait_end(state->thread_context, released);
         }
     }
     __set_current_state(TASK_RUNNING);
@@ -10546,6 +11229,8 @@ static size_t whisky_nt_unicode_length(const u16 *string)
     return length;
 }
 
+static void whisky_registry_select_audit_key_locked(struct whisky_nt_object *control_set);
+
 static int whisky_registry_publish_current_control_set(unsigned int number)
 {
     static const u16 system_path[] = {
@@ -10614,6 +11299,7 @@ static int whisky_registry_publish_current_control_set(unsigned int number)
             existing->target_length = target_length * sizeof(u16);
             link->target = NULL;
             link->target_length = 0;
+            whisky_registry_select_audit_key_locked(target_key);
             mutex_unlock(&whisky_nt_namespace_lock);
             kfree(old_target);
             kfree(link_record);
@@ -10636,6 +11322,7 @@ static int whisky_registry_publish_current_control_set(unsigned int number)
                                     sizeof(link_name), true);
     link_record->object = link;
     list_add_tail(&link_record->node, &whisky_registry_key_objects);
+    whisky_registry_select_audit_key_locked(target_key);
     mutex_unlock(&whisky_nt_namespace_lock);
     whisky_object_put(parent);
     whisky_object_put(target_key);
@@ -10988,7 +11675,77 @@ void whisky_nt_seh_exception_exit(void)
 static void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithQuotaTag(
     u32 pool_type, size_t size, u32 tag)
 {
-    return whisky_nt_ExAllocatePoolWithTag_normal(pool_type, size, tag);
+    u32 allocation_type = pool_type & ~8U;
+    u32 failure_status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    bool lower_failed;
+    void *allocation;
+
+    /* Exact +20a54d/+20a554 captures the caller's failure-policy bit 8
+     * separately from the pool type. The lower allocator's bit 0x10
+     * still raises even when the caller also requested null on failure. */
+    if (!whisky_nt_pool_is_valid_type(allocation_type))
+        return (void *)(unsigned long)(u32)WHISKY_NT_STATUS_INVALID_PARAMETER;
+    whisky_nt_xstate_suspend();
+    allocation = whisky_nt_pool_allocate(allocation_type, size, tag);
+    whisky_nt_xstate_resume();
+    lower_failed = !allocation;
+    if (allocation) {
+        failure_status = whisky_nt_pool_bill_allocation(allocation);
+        if ((s32)failure_status < 0) {
+            whisky_nt_xstate_suspend();
+            whisky_nt_pool_free(allocation, tag, true,
+                                (unsigned long)__builtin_return_address(0));
+            whisky_nt_xstate_resume();
+            allocation = NULL;
+        }
+    }
+    if (!allocation) {
+        if (lower_failed && (allocation_type & 2U))
+            whisky_nt_bugcheck(0x41, size);
+        /* The quota-denial cold path +41f649 frees the allocation, then
+         * consults only original bit 8. Bit 0x10 belongs to the lower
+         * allocator's resource-failure policy. */
+        if (!(pool_type & 8U) ||
+            (lower_failed && (pool_type & WHISKY_NT_POOL_RAISE_IF_FAILURE))) {
+            struct whisky_seh_exception_record record = {
+                .code = failure_status, .flags = 1,
+            };
+
+            whisky_seh_raise_import_exception(&record);
+        }
+    }
+    return allocation;
+}
+
+/* Exact +5b1be0 preserves SIZE_T and supplies the untagged pool tag. */
+static void *WHISKY_NT_MS_ABI whisky_nt_ExAllocatePoolWithQuota(
+    u32 pool_type, size_t size)
+{
+    return whisky_nt_ExAllocatePoolWithQuotaTag(pool_type, size, 0x656e6f4eU);
+}
+
+/* +4ee5e4 zero-extends EDX. The filesystem wrapper raises resource status
+ * only when its underlying quota call returns null; a raised quota status
+ * propagates directly through the original import caller's SEH frame. */
+static void *WHISKY_NT_MS_ABI whisky_nt_FsRtlAllocatePoolWithQuotaTag(
+    u32 pool_type, u32 size, u32 tag)
+{
+    void *allocation = whisky_nt_ExAllocatePoolWithQuotaTag(pool_type, size, tag);
+
+    if (!allocation) {
+        struct whisky_seh_exception_record record = {
+            .code = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES, .flags = 1,
+        };
+
+        whisky_seh_raise_import_exception(&record);
+    }
+    return allocation;
+}
+
+static void *WHISKY_NT_MS_ABI whisky_nt_FsRtlAllocatePoolWithQuota(
+    u32 pool_type, u32 size)
+{
+    return whisky_nt_FsRtlAllocatePoolWithQuotaTag(pool_type, size, 0x74725346U);
 }
 
 void whisky_nt_seh_exception_resume(void)
@@ -12770,6 +13527,81 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoConnectInterruptEx(void *parameters)
     return status;
 }
 
+/* IoConnectInterruptEx publishes line facades (version 2). Mask the
+ * individual registration, never an IRQ shared with other Linux devices.
+ * The caller retains the connection context until reporting completes.
+ * A delivery already inside its ISR may complete during this transition. */
+static DEFINE_SPINLOCK(whisky_nt_interrupt_state_lock);
+static_assert(offsetof(struct whisky_nt_kinterrupt_layout, internal_state) == 0x68);
+static_assert(offsetof(struct whisky_nt_interrupt_line_facade, lines) == 0x128);
+
+static void whisky_nt_interrupt_set_mask(struct whisky_nt_kinterrupt_layout *irq,
+                                         bool masked)
+{
+    if (masked)
+        atomic_or(1, (atomic_t *)&irq->internal_state);
+    else
+        atomic_andnot(1, (atomic_t *)&irq->internal_state);
+}
+
+static void whisky_nt_report_interrupt(const void *parameters, bool masked)
+{
+    struct {
+        u32 version;
+        u32 reserved;
+        void *context;
+    } input;
+    struct whisky_nt_interrupt_line_facade *facade;
+    unsigned long flags;
+
+    if (copy_from_kernel_nofault(&input, parameters, sizeof(input)))
+        whisky_nt_raise_access_violation((void *)parameters, false);
+    if (input.version < 1 || input.version > 4)
+        whisky_nt_KeBugCheckEx(0xca, 12, input.version, 0, 0);
+    if (!input.context)
+        whisky_nt_raise_access_violation(input.context, false);
+
+    spin_lock_irqsave(&whisky_nt_interrupt_state_lock, flags);
+    if (input.version == 2) {
+        facade = input.context;
+        for (u32 i = 0; i < facade->count; ++i) {
+            struct whisky_nt_interrupt_connection *line = facade->lines[i];
+            unsigned int cpu;
+
+            for_each_possible_cpu(cpu)
+                if (READ_ONCE(line->processor_interrupts[cpu].connected))
+                    whisky_nt_interrupt_set_mask(&line->processor_interrupts[cpu], masked);
+            whisky_nt_interrupt_set_mask(&line->interrupt, masked);
+        }
+        whisky_nt_interrupt_set_mask(&facade->interrupt, masked);
+    } else if (input.version == 3) {
+        /* IO_INTERRUPT_MESSAGE_INFO has an eight byte header followed
+         * by 0x30-byte entries with InterruptObject at entry +0x10. */
+        u8 *table = input.context;
+        u32 count = READ_ONCE(*(u32 *)(table + 4));
+
+        for (u32 i = 0; i < count; ++i) {
+            struct whisky_nt_kinterrupt_layout *object =
+                READ_ONCE(*(void **)(table + 0x18 + (size_t)i * 0x30));
+
+            whisky_nt_interrupt_set_mask(object, masked);
+        }
+    } else {
+        whisky_nt_interrupt_set_mask(input.context, masked);
+    }
+    spin_unlock_irqrestore(&whisky_nt_interrupt_state_lock, flags);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoReportInterruptInactive(const void *parameters)
+{
+    whisky_nt_report_interrupt(parameters, true);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoReportInterruptActive(const void *parameters)
+{
+    whisky_nt_report_interrupt(parameters, false);
+}
+
 static void WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters)
 {
     struct {
@@ -12801,21 +13633,69 @@ static void WHISKY_NT_MS_ABI whisky_nt_IoDisconnectInterruptEx(void *parameters)
     whisky_nt_xstate_resume();
 }
 
+/* The caller may embed this object in a larger allocation. No Linux
+ * worker state may reside behind the visible 0x58 bytes. */
+struct whisky_nt_io_work_layout {
+    struct whisky_nt_work_queue_item_layout work;
+    void *routine;
+    void *object;
+    void *context;
+    void *thread;
+    u32 extended;
+    u8 activity[16];
+    u32 padding;
+};
+static_assert(sizeof(struct whisky_nt_io_work_layout) == 0x58);
+static_assert(offsetof(struct whisky_nt_io_work_layout, object) == 0x28);
+static_assert(offsetof(struct whisky_nt_io_work_layout, activity) == 0x44);
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSizeofWorkItem(void)
+{
+    return sizeof(struct whisky_nt_io_work_layout);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_process_io_work(void *value)
+{
+    struct whisky_nt_io_work_layout *io = value;
+    void *target = whisky_nt_require_callback_target(io->routine);
+
+    if (io->extended)
+        ((void (WHISKY_NT_MS_ABI_TYPE *)(void *, void *, void *))target)(
+            io->object, io->context, io);
+    else
+        ((whisky_nt_work_item_routine)target)(io->object, io->context);
+}
+
+static void whisky_nt_init_io_work(void *object, struct whisky_nt_io_work_layout *io)
+{
+    io->thread = NULL;
+    io->extended = 1;
+    io->object = object;
+    io->work.flink = 0;
+    io->work.worker_routine = whisky_nt_process_io_work;
+    io->work.parameter = io;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoInitializeWorkItem(
+    void *object, struct whisky_nt_io_work_layout *io)
+{
+    u16 type;
+
+    if (copy_from_kernel_nofault(&type, object, sizeof(type)))
+        whisky_nt_raise_access_violation(object, false);
+    if (type != 3 && type != 4)
+        whisky_nt_KeBugCheckEx(0xe4, 3, (unsigned long)io, (unsigned long)object, 0);
+    whisky_nt_init_io_work(object, io);
+}
+
 static void *WHISKY_NT_MS_ABI whisky_nt_IoAllocateWorkItem(void *device)
 {
-    struct whisky_nt_work_item *item;
+    struct whisky_nt_io_work_layout *io =
+        whisky_nt_pool_allocate(WHISKY_NT_POOL_NX, sizeof(*io), 0x6b576f49);
 
-    if (!device)
-        return NULL;
-    item = kzalloc(sizeof(*item), GFP_KERNEL);
-    if (!item)
-        return NULL;
-    INIT_WORK(&item->work, whisky_nt_work_item_run);
-    INIT_LIST_HEAD(&item->executive_job_node);
-    INIT_LIST_HEAD(&item->executive_queue_node);
-    item->device = device;
-    atomic_set(&item->queued, 0);
-    return item;
+    if (io)
+        whisky_nt_init_io_work(device, io);
+    return io;
 }
 
 static bool whisky_nt_ex_work_queue_index(u32 queue_type, u32 *queue_index)
@@ -13225,7 +14105,7 @@ static void whisky_nt_ex_work_item_loop(struct whisky_nt_ex_worker_thread *worke
         }
         wake_up_all(&whisky_nt_ex_worker_wait);
 
-        wait_event(whisky_nt_ex_worker_wait,
+        wait_event_idle(whisky_nt_ex_worker_wait,
                    atomic_read(&whisky_nt_ex_pending_items) != 0 ||
                    READ_ONCE(whisky_nt_ex_pool_stopping) ||
                    kthread_should_stop());
@@ -13389,32 +14269,40 @@ static int whisky_nt_ex_work_item_workers_start(void)
 }
 
 static void whisky_nt_queue_io_work_item(
-    struct whisky_nt_work_item *item, void *routine, u32 queue_type,
+    struct whisky_nt_io_work_layout *io, void *routine, u32 queue_type,
     void *context, bool extended)
 {
+    struct whisky_nt_work_item *item;
     unsigned long flags;
     u32 queue_index;
 
-    if (!item || !routine ||
-        !whisky_nt_ex_work_queue_index(queue_type, &queue_index))
-        whisky_nt_bugcheck(0xe4, (unsigned long)item);
-    if (atomic_xchg(&item->queued, 1))
-        whisky_nt_bugcheck(0xe4, (unsigned long)item);
-    item->device_reference = whisky_reference_native_body(item->device, 0);
+    if (!io || !routine || !whisky_nt_ex_work_queue_index(queue_type, &queue_index))
+        whisky_nt_bugcheck(0xe4, (unsigned long)io);
+    item = kzalloc(sizeof(*item), GFP_ATOMIC);
+    if (!item)
+        whisky_nt_KeBugCheckEx(0xe4, 5, (unsigned long)io, queue_type, (unsigned long)-1);
+    item->device = io->object;
+    item->device_reference = whisky_reference_native_body(io->object, 0);
     if (!item->device_reference ||
         !whisky_image_claim_callback(routine, &item->callback_image))
-        whisky_nt_bugcheck(0x139, (unsigned long)item);
+        whisky_nt_bugcheck(0x139, (unsigned long)io);
     item->routine = routine;
     item->context = context;
     item->io_extended = extended;
     item->pooled = true;
+    item->executive_work_item = io;
     item->executive_queue_index = queue_index;
     spin_lock_irqsave(&whisky_nt_ex_work_item_lock, flags);
-    if (!whisky_nt_ex_pool_accepting) {
+    if (!whisky_nt_ex_pool_accepting || io->work.flink) {
         spin_unlock_irqrestore(&whisky_nt_ex_work_item_lock, flags);
-        whisky_nt_KeBugCheckEx(0xe4, 5, (unsigned long)item, queue_type,
-                               (unsigned long)-1);
+        whisky_nt_KeBugCheckEx(0xe4, 1, (unsigned long)io, queue_type, 0);
     }
+    io->routine = routine;
+    io->context = context;
+    io->extended = extended;
+    io->thread = NULL;
+    memset(io->activity, 0, sizeof(io->activity));
+    list_add_tail((struct list_head *)&io->work, &whisky_nt_ex_work_queues[queue_index]);
     list_add_tail(&item->executive_queue_node,
                   &whisky_nt_ex_pending_queues[queue_index]);
     atomic_inc(&whisky_nt_ex_work_item_job_count);
@@ -13436,16 +14324,19 @@ static void WHISKY_NT_MS_ABI whisky_nt_IoQueueWorkItemEx(
     whisky_nt_queue_io_work_item(work_item, routine, queue_type, context, true);
 }
 
-static void WHISKY_NT_MS_ABI whisky_nt_IoFreeWorkItem(void *work_item)
+static void WHISKY_NT_MS_ABI whisky_nt_IoUninitializeWorkItem(void *work_item)
 {
-    struct whisky_nt_work_item *item = work_item;
+    struct whisky_nt_io_work_layout *io = work_item;
 
-    if (!item)
-        return;
-    if (atomic_read_acquire(&item->queued))
+    if (smp_load_acquire(&io->work.flink))
         whisky_nt_KeBugCheckEx(0xe4, 2, (unsigned long)work_item,
                                (unsigned long)work_item + 0x20, 0);
-    kfree(item);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoFreeWorkItem(void *work_item)
+{
+    whisky_nt_IoUninitializeWorkItem(work_item);
+    whisky_nt_pool_free(work_item, 0, false, 0);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoInvalidateDeviceRelations(
@@ -13711,8 +14602,6 @@ static u32 whisky_nt_dependency_add(void *device_body,
     bool resolve)
 {
     struct whisky_nt_object *device = NULL;
-    struct whisky_nt_dependency_record *record;
-    struct whisky_nt_dependency_binding *binding;
     struct whisky_nt_dependency_set *source_set, *target_set, *set;
     bool source_record_created = false;
     bool target_record_created = false;
@@ -14714,6 +15603,27 @@ release:
     return ERR_PTR(-EINVAL);
 }
 
+/* Queue membership never owns a device's published state. Serialize
+ * each transition with the queue snapshot and with PnP withdrawal. */
+static void whisky_nt_ttm_publish_arrivals_locked(struct whisky_nt_ttm_session *session)
+{
+    struct whisky_nt_ttm_device *device;
+    struct whisky_nt_ttm_queue *queue;
+
+    lockdep_assert_held(&whisky_nt_ttm_lock);
+    list_for_each_entry(device, &session->devices, link) {
+        if ((device->flags & 5U) != 1U || READ_ONCE(device->node->removed))
+            continue;
+        device->flags = (device->flags & ~1U) | 2U;
+        if (session->flags & 0x800U) {
+            device->terminal_id = 0;
+            device->flags |= 0x40U;
+        }
+        list_for_each_entry(queue, &session->queues, session_link)
+            whisky_nt_ttm_queue_device_event_locked(queue, device, 3);
+    }
+}
+
 static void whisky_nt_ttm_sync_devices_locked(
     struct whisky_nt_ttm_session *session)
 {
@@ -14748,16 +15658,20 @@ static void whisky_nt_ttm_sync_devices_locked(
         list_add_tail(&device->link, &session->devices);
     }
     mutex_unlock(&whisky_nt_pnp_lock);
+    whisky_nt_ttm_publish_arrivals_locked(session);
 }
 
 static void whisky_nt_ttm_add_node(struct whisky_nt_pnp_device_node *node)
 {
-    struct whisky_nt_ttm_session *session = READ_ONCE(whisky_nt_ttm_system_session);
+    struct whisky_nt_ttm_session *session;
     struct whisky_nt_ttm_device *device;
 
-    if (!session || !node || node->removed || !node->is_pdo)
+    if (!node)
         return;
     mutex_lock(&whisky_nt_ttm_lock);
+    session = whisky_nt_ttm_system_session;
+    if (!session || session->terminating || READ_ONCE(node->removed) || !node->is_pdo)
+        goto out;
     list_for_each_entry(device, &session->devices, link)
         if (device->node == node)
             goto out;
@@ -14772,25 +15686,32 @@ static void whisky_nt_ttm_add_node(struct whisky_nt_pnp_device_node *node)
     device->flags = 1;
     INIT_LIST_HEAD(&device->link);
     list_add_tail(&device->link, &session->devices);
+    schedule_work(&session->state_work);
 out:
     mutex_unlock(&whisky_nt_ttm_lock);
 }
 
 static void whisky_nt_ttm_remove_node(struct whisky_nt_pnp_device_node *node)
 {
-    struct whisky_nt_ttm_session *session = READ_ONCE(whisky_nt_ttm_system_session);
+    struct whisky_nt_ttm_session *session;
     struct whisky_nt_ttm_device *device, *next;
 
-    if (!session || !node)
+    if (!node)
         return;
     mutex_lock(&whisky_nt_ttm_lock);
+    session = whisky_nt_ttm_system_session;
+    if (!session || session->terminating) {
+        mutex_unlock(&whisky_nt_ttm_lock);
+        return;
+    }
     list_for_each_entry_safe(device, next, &session->devices, link) {
         if (device->node != node)
             continue;
-        if (device->flags & 2) {
+        device->flags |= 4U;
+        if (device->flags & 2U) {
             struct whisky_nt_ttm_queue *queue;
 
-            device->terminal_id = -1;
+            device->flags |= 8U;
             list_for_each_entry(queue, &session->queues, session_link)
                 whisky_nt_ttm_queue_device_event_locked(queue, device, 5);
         }
@@ -14811,22 +15732,22 @@ static int whisky_nt_ttm_queue_device_event_locked(
         return -ENOMEM;
     INIT_LIST_HEAD(&event->link);
     memcpy(event->payload, &event_type, sizeof(event_type));
-    if (event_type == 1) {
-        list_add_tail(&event->link, &queue->events);
-        whisky_nt_KeSetEvent(
-            (struct whisky_nt_dispatch_event *)((u8 *)queue + 0x80), 0, 0);
-        return 0;
-    }
-    memcpy(event->payload + 8, &device->device_id, sizeof(device->device_id));
-    memcpy(event->payload + 12, &device->terminal_id,
-           sizeof(device->terminal_id));
-    memcpy(event->payload + 16, &device->category, sizeof(device->category));
-    memcpy(event->payload + 20, &device->device_type,
-           sizeof(device->device_type));
-    if (device->node && device->node->instance_id) {
-        size_t name_bytes = min_t(size_t, device->node->instance_length,
-                                  0x104) & ~(sizeof(u16) - 1);
-        memcpy(event->payload + 24, device->node->instance_id, name_bytes);
+    /* TtmpPublishDeviceEvent initializes a zeroed union. Only arrival
+     * and enumeration carry the category, type and WCHAR name. */
+    if (event_type == 0 || event_type == 3 || event_type == 4 || event_type == 5)
+        memcpy(event->payload + 8, &device->device_id, sizeof(device->device_id));
+    if (event_type == 0 || event_type == 3 || event_type == 4)
+        memcpy(event->payload + 12, &device->terminal_id, sizeof(device->terminal_id));
+    if (event_type == 0 || event_type == 3) {
+        memcpy(event->payload + 16, &device->category, sizeof(device->category));
+        memcpy(event->payload + 20, &device->device_type, sizeof(device->device_type));
+        if (device->node && device->node->instance_id) {
+            size_t limit = sizeof(event->payload) - 24 - sizeof(u16);
+            size_t bytes = min_t(size_t, device->node->instance_length,
+                                 limit) & ~(sizeof(u16) - 1);
+
+            memcpy(event->payload + 24, device->node->instance_id, bytes);
+        }
     }
     list_add_tail(&event->link, &queue->events);
     whisky_nt_KeSetEvent(
@@ -14842,6 +15763,7 @@ static void whisky_nt_ttm_session_state_work(struct work_struct *work)
 
     mutex_lock(&whisky_nt_ttm_lock);
     if (!session->terminating) {
+        whisky_nt_ttm_publish_arrivals_locked(session);
         list_for_each_entry(device, &session->devices, link) {
             struct whisky_nt_ttm_queue *queue;
 
@@ -14874,7 +15796,6 @@ static void whisky_nt_pnp_node_remove(struct whisky_nt_pnp_device_node *node)
 
     if (!node)
         return;
-    whisky_nt_ttm_remove_node(node);
     mutex_lock(&whisky_nt_pnp_lock);
     if (node->removed) {
         mutex_unlock(&whisky_nt_pnp_lock);
@@ -14907,6 +15828,10 @@ static void whisky_nt_pnp_node_remove(struct whisky_nt_pnp_device_node *node)
         list_add_tail(&entry->node, &retired);
     }
     mutex_unlock(&whisky_nt_pnp_lock);
+    /* Unlink from the PnP inventory before withdrawing TTM membership.
+     * Otherwise a concurrent queue snapshot can reinsert the node.
+     * Never acquire the TTM mutex while holding the PnP mutex. */
+    whisky_nt_ttm_remove_node(node);
     whisky_nt_interrupt_retire_device(node, NULL);
     whisky_nt_power_retire_device(node);
     list_for_each_entry_safe(entry, next, &retired, node) {
@@ -16929,6 +17854,118 @@ static u64 whisky_registry_current_time_100ns(void)
            116444736000000000ULL;
 }
 
+/* Read-only diagnostics for the effective host policy. No writes, keys,
+ * records or process identities are exposed through this attribute. */
+static int whisky_audit_settings_get(char *buffer, const struct kernel_param *param)
+{
+    struct whisky_nt_audit_settings settings;
+
+    whisky_nt_audit_get_settings(&settings);
+    return scnprintf(buffer, PAGE_SIZE, "crash_on_fail=%u maximum=%u minimum=%u\n",
+                     settings.crash_on_fail, settings.maximum, settings.minimum);
+}
+
+static const struct kernel_param_ops whisky_audit_settings_ops = {
+    .get = whisky_audit_settings_get,
+};
+module_param_cb(audit_settings, &whisky_audit_settings_ops, NULL, 0400);
+MODULE_PARM_DESC(audit_settings, "Effective host audit policy and queue watermarks");
+
+static const u16 whisky_audit_crash_name[] = u"CrashOnAuditFail";
+static const u16 whisky_audit_bounds_name[] = u"Bounds";
+
+/* The namespace lock protects this borrowed pointer. Key removal clears
+ * it before unpublishing the object. A control-set switch first drains the
+ * previous table under its mutex, then publishes the new table's snapshot. */
+static struct whisky_nt_object *whisky_audit_selected_key;
+static struct whisky_nt_object *whisky_audit_control_set;
+
+static struct whisky_nt_object *whisky_registry_audit_child_locked(
+    struct whisky_nt_object *parent, const u16 *name, u16 length)
+{
+    struct whisky_nt_object *child;
+
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    if (!parent)
+        return NULL;
+    child = whisky_namespace_find_child_locked(parent, name, length, true);
+    return child && child->type == WHISKY_NT_OBJECT_KEY ? child : NULL;
+}
+
+static struct whisky_nt_object *whisky_registry_audit_lookup_locked(void)
+{
+    struct whisky_nt_object *control = whisky_registry_audit_child_locked(
+        whisky_audit_control_set, u"Control", sizeof(u"Control") - sizeof(u16));
+
+    return whisky_registry_audit_child_locked(control, u"Lsa",
+                                             sizeof(u"Lsa") - sizeof(u16));
+}
+
+/* Serialize publication with replacement and deletion. No table or value
+ * pointer escapes the key lock. SepRegQueryValue requires exact type/size. */
+static void whisky_registry_audit_changed_locked(struct whisky_registry_value_table *table)
+{
+    struct whisky_registry_value *value;
+    u32 crash = 0, maximum = 0, minimum = 0;
+
+    lockdep_assert_held(&table->lock);
+    if (!table->audit_policy_key)
+        return;
+    if (!table->deleted) {
+        value = whisky_registry_find_value_locked(table, whisky_audit_crash_name,
+            sizeof(whisky_audit_crash_name) - sizeof(u16));
+        if (value && value->type == WHISKY_NT_REG_DWORD && value->data_length == 4)
+            crash = get_unaligned_le32(value->data);
+        value = whisky_registry_find_value_locked(table, whisky_audit_bounds_name,
+            sizeof(whisky_audit_bounds_name) - sizeof(u16));
+        if (value && value->type == WHISKY_NT_REG_BINARY && value->data_length == 8) {
+            maximum = get_unaligned_le32(value->data);
+            minimum = get_unaligned_le32(value->data + 4);
+        }
+    }
+    whisky_nt_audit_configure(crash, maximum, minimum);
+}
+
+static void whisky_registry_select_audit_key_locked(struct whisky_nt_object *control_set)
+{
+    struct whisky_registry_value_table *table;
+    struct whisky_nt_object *key;
+
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    whisky_audit_control_set = control_set;
+    key = whisky_registry_audit_lookup_locked();
+    if (whisky_audit_selected_key == key)
+        return;
+    if (whisky_audit_selected_key) {
+        table = whisky_audit_selected_key->registry_values;
+        mutex_lock(&table->lock);
+        table->audit_policy_key = false;
+        mutex_unlock(&table->lock);
+    }
+    whisky_audit_selected_key = key;
+    if (key) {
+        table = key->registry_values;
+        mutex_lock(&table->lock);
+        table->audit_policy_key = true;
+        whisky_registry_audit_changed_locked(table);
+        mutex_unlock(&table->lock);
+    } else {
+        whisky_nt_audit_configure(0, 0, 0);
+    }
+}
+
+/* The selected control set may predate creation of its Control or Lsa
+ * child. Subscribe when the key is published, before the first write. */
+static void whisky_registry_audit_key_created_locked(struct whisky_nt_object *key)
+{
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    if (!whisky_audit_selected_key && whisky_audit_control_set &&
+        key->name_length == sizeof(u"Lsa") - sizeof(u16) &&
+        !whisky_nt_compare_names(key->name, key->name_length,
+                                 u"Lsa", sizeof(u"Lsa") - sizeof(u16)))
+        whisky_registry_select_audit_key_locked(whisky_audit_control_set);
+}
+
 static u32 whisky_registry_delete_value(
     struct whisky_registry_value_table *table, const u16 *name, u16 length)
 {
@@ -16947,6 +17984,7 @@ static u32 whisky_registry_delete_value(
         list_del(&value->node);
         ++table->value_generation;
         table->last_write_time_100ns = whisky_registry_current_time_100ns();
+        whisky_registry_audit_changed_locked(table);
     }
     mutex_unlock(&table->lock);
     whisky_registry_value_put(value);
@@ -16954,6 +17992,27 @@ static u32 whisky_registry_delete_value(
         whisky_nt_calendar_registry_changed(table);
     return deleted ? WHISKY_NT_STATUS_SUCCESS :
                      WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
+}
+
+/* The caller owns the displaced value and publishes notifications only
+ * after all replacements for this key are complete. */
+static struct whisky_registry_value *whisky_registry_swap_locked(
+    struct whisky_registry_value_table *table, struct whisky_registry_value *value)
+{
+    struct rb_node *existing;
+    struct whisky_registry_value *old;
+
+    lockdep_assert_held(&table->lock);
+    existing = rb_find_add(&value->index_node, &table->index,
+                           whisky_registry_compare_value_nodes);
+    old = rb_entry_safe(existing, struct whisky_registry_value, index_node);
+    if (old) {
+        rb_replace_node(existing, &value->index_node, &table->index);
+        list_replace(&old->node, &value->node);
+    } else {
+        list_add_tail(&value->node, &table->values);
+    }
+    return old;
 }
 
 /* All allocation and capture precedes replacing any value in the key. */
@@ -16974,22 +18033,9 @@ static u32 whisky_registry_replace_values(
     }
     ++table->value_generation;
     table->last_write_time_100ns = whisky_registry_current_time_100ns();
-    for (size_t i = 0; i < count; ++i) {
-        struct whisky_registry_value *value = values[i];
-        struct rb_node *existing = rb_find_add(
-            &value->index_node, &table->index,
-            whisky_registry_compare_value_nodes);
-        struct whisky_registry_value *old = rb_entry_safe(
-            existing, struct whisky_registry_value, index_node);
-
-        if (old) {
-            rb_replace_node(existing, &value->index_node, &table->index);
-            list_replace(&old->node, &value->node);
-        } else {
-            list_add_tail(&value->node, &table->values);
-        }
-        values[i] = old;
-    }
+    for (size_t i = 0; i < count; ++i)
+        values[i] = whisky_registry_swap_locked(table, values[i]);
+    whisky_registry_audit_changed_locked(table);
     mutex_unlock(&table->lock);
     for (size_t i = 0; i < count; ++i)
         whisky_registry_value_put(values[i]);
@@ -17181,7 +18227,7 @@ static struct whisky_nt_object *whisky_registry_resolve_relative_key(
     return object;
 }
 
-static int whisky_registry_maybe_publish_current_control_set(
+static int whisky_registry_selected_number(
     const u16 *key_path, u16 key_path_length, const u16 *value_name,
     u16 value_name_length, u32 type, const void *data, u32 data_length)
 {
@@ -17201,7 +18247,9 @@ static int whisky_registry_maybe_publish_current_control_set(
         return -EINVAL;
     selected = whisky_registry_current_control_set ?
         whisky_registry_current_control_set : get_unaligned_le32(data);
-    return whisky_registry_publish_current_control_set(selected);
+    if (!selected || selected > 999)
+        return -EINVAL;
+    return selected;
 }
 
 static bool whisky_object_is_directory(const struct whisky_nt_object *object)
@@ -17217,6 +18265,7 @@ static int whisky_registry_set_value(const u16 *key_path, u16 key_path_length,
                                      struct whisky_nt_object **key_out)
 {
     struct whisky_registry_value *value;
+    int selected;
     struct whisky_nt_object *key_object;
 
     if (!key_path || !key_path_length || (key_path_length & 1) ||
@@ -17224,6 +18273,10 @@ static int whisky_registry_set_value(const u16 *key_path, u16 key_path_length,
         key_path_length > 0xfffe || data_length > 16 * 1024 * 1024 ||
         (data_length && !data))
         return -EINVAL;
+    selected = whisky_registry_selected_number(key_path, key_path_length,
+        value_name, value_name_length, type, data, data_length);
+    if (selected < 0)
+        return selected;
     value = whisky_registry_new_value(value_name, value_name_length, type);
     if (!value)
         return -ENOMEM;
@@ -17251,9 +18304,7 @@ static int whisky_registry_set_value(const u16 *key_path, u16 key_path_length,
     whisky_nt_io_error_log_capture_service_start(
         key_path, key_path_length, value_name, value_name_length,
         type, data, data_length);
-    return whisky_registry_maybe_publish_current_control_set(
-        key_path, key_path_length, value_name, value_name_length,
-        type, data, data_length);
+    return selected > 0 ? whisky_registry_publish_current_control_set(selected) : 0;
 }
 
 static void whisky_registry_destroy_value_table(
@@ -17471,6 +18522,8 @@ static unsigned long whisky_open_object_handle(
     struct whisky_nt_handle_table *table, struct whisky_nt_object *object,
     unsigned long access, bool lookup_by_name, bool check_security,
     u32 handle_attributes, unsigned long *status);
+static void whisky_publish_native_object_locked(struct whisky_nt_object *object);
+static void whisky_nt_io_completion_destroy(struct whisky_nt_object *object);
 static unsigned long whisky_close_handle(struct whisky_nt_process *process,
                                          unsigned long handle,
                                          bool kernel_handle);
@@ -18155,6 +19208,12 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetDeviceObjectPointer(
     struct whisky_nt_kernel_unicode_string *name, u32 desired_access,
     struct whisky_nt_file_object_layout **file_out,
     struct whisky_nt_device_object_layout **device_out);
+static void *WHISKY_NT_MS_ABI whisky_nt_IoGetInitiatorProcess(
+    struct whisky_nt_file_object_layout *file);
+static u16 whisky_file_name_capacity(u16 length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoReplaceFileObjectName(
+    struct whisky_nt_file_object_layout *file, const u16 *name,
+    u16 name_length);
 static u32 WHISKY_NT_MS_ABI whisky_nt_IoOpenDeviceRegistryKey(
     void *device_body, u32 key_type, u32 desired_access,
     unsigned long *key_handle)
@@ -18554,7 +19613,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EtwRegister(
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwUnregister(u64 registration_handle);
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwWrite(
     u64 registration_handle, const void *event_descriptor,
-    u32 data_descriptor_count, const void *data_descriptors);
+    const void *activity_id, u32 data_descriptor_count, const void *data_descriptors);
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwWriteTransfer(
     u64 registration_handle, const void *event_descriptor,
     const void *activity_id, const void *related_activity_id,
@@ -18639,7 +19698,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetSystemInformation(
     }
     if (information_class != 0x4b) {
         pr_emerg("whisky_ntmm: ZwSetSystemInformation class=%u status=%08x length=%u guest_caller=%px\n",
-                 information_class, WHISKY_NT_STATUS_INVALID_INFO_CLASS,
+                 information_class, (u32)WHISKY_NT_STATUS_INVALID_INFO_CLASS,
                  length, (void *)import_context.rip);
         return WHISKY_NT_STATUS_INVALID_INFO_CLASS;
     }
@@ -18672,12 +19731,45 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformation(
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformation_impl(
     u32 information_class, void *buffer, u32 buffer_length,
     u32 *return_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtGetEnvironmentVariableEx(
+    const u16 *variable_name, const efi_guid_t *vendor, void *value,
+    u32 *value_size, u32 *attributes);
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtQueryEnvironmentVariableInfoEx(
+    u32 attributes, u64 *storage, u64 *remaining, u64 *maximum);
+static u32 WHISKY_NT_MS_ABI whisky_nt_WheaReportHwError(const void *packet);
+static void *WHISKY_NT_MS_ABI whisky_nt_WheaGetErrorSource(u32 source_id);
+static void WHISKY_NT_MS_ABI whisky_nt_WheaLogInternalEvent(
+    const void *record);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetHiberRange(
+    void *base_address, u64 length, u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalEnumerateEnvironmentVariablesEx(
+    void *buffer, u32 buffer_length, u32 *returned_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalSetEnvironmentVariableEx(
+    const u16 *name, const efi_guid_t *vendor, const void *value,
+    u32 value_size, u32 attributes);
 static u32 WHISKY_NT_MS_ABI whisky_nt_NtQuerySystemInformation(
     u32 information_class, void *buffer, u32 buffer_length,
     u32 *return_length);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQuerySystemInformationEx(
     u32 information_class, const void *input_buffer, u32 input_buffer_length,
     void *output_buffer, u32 output_buffer_length, u32 *return_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcConnectPort(
+    unsigned long *out, const struct whisky_nt_kernel_unicode_string *name,
+    const struct whisky_nt_object_attributes_header *client,
+    const struct whisky_nt_alpc_port_attributes *attrs, u32 flags,
+    const void *sid, void *message, size_t *length, const void *send,
+    void *receive, const s64 *timeout);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcConnectPortEx(
+    unsigned long *out, const struct whisky_nt_object_attributes_header *remote,
+    const struct whisky_nt_object_attributes_header *client,
+    const struct whisky_nt_alpc_port_attributes *attrs, u32 flags,
+    const void *sd, void *message, size_t *length, const void *send,
+    void *receive, const s64 *timeout);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcAcceptConnectPort(
+    unsigned long *out, unsigned long listener_handle, u32 flags,
+    const struct whisky_nt_object_attributes_header *attributes,
+    const struct whisky_nt_alpc_port_attributes *settings,
+    void *port_context, const void *request, const void *attrs, u8 accept);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreatePort(
     unsigned long *port_handle,
     const struct whisky_nt_object_attributes_header *object_attributes,
@@ -18691,6 +19783,66 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSendWaitReceivePort(
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSetInformation(
     unsigned long port_handle, u32 information_class,
     const void *information, u32 information_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateSecurityContext(
+    unsigned long handle, u32 flags, struct whisky_alpc_security_attr *attr);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteSecurityContext(
+    unsigned long handle, u32 flags, u64 id);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateResourceReserve(
+    unsigned long port_handle, u32 flags, size_t size, u32 *id);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteResourceReserve(
+    unsigned long port_handle, u32 flags, u32 id);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreatePortSection(
+    unsigned long port_handle, u32 flags, unsigned long section_handle,
+    size_t section_size, u64 *alpc_section_handle, size_t *actual_size);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeletePortSection(
+    unsigned long port_handle, u32 flags, u64 section_handle);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateSectionView(
+    unsigned long port_handle, u32 flags,
+    struct whisky_nt_alpc_data_view_attributes *view_attributes);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteSectionView(
+    unsigned long port_handle, u32 flags, void *view_base);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDisconnectPort(
+    unsigned long port_handle, u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcOpenSenderProcess(
+    unsigned long *out, unsigned long handle, const struct whisky_nt_port_message *message,
+    u32 flags, u32 access, const struct whisky_nt_object_attributes_header *attributes);
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetProcessServerSilo(
+    const struct whisky_nt_eprocess_layout *process);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcQueryInformationMessage(
+    unsigned long port_handle, const struct whisky_nt_port_message *message,
+    u32 information_class, void *information, u32 information_length, u32 *returned_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCancelMessage(
+    unsigned long port_handle, u32 flags, const void *message);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcQueryInformation(
+    unsigned long port_handle, u32 information_class, void *information,
+    u32 information_length, u32 *returned_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateIoCompletion(
+    unsigned long *completion_handle, u32 desired_access,
+    const struct whisky_nt_object_attributes_header *object_attributes,
+    u32 concurrent_threads);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwRemoveIoCompletionEx(
+    unsigned long completion_handle,
+    struct whisky_nt_file_io_completion_information *information,
+    u32 count, u32 *removed, const s64 *timeout, u8 alertable);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetIoCompletionEx(
+    void *completion_object, void *key_context, void *apc_context,
+    u32 io_status, unsigned long information, u8 charge_quota,
+    struct whisky_nt_io_completion_packet *packet);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlertThread(unsigned long thread_handle);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwDuplicateToken(
+    unsigned long existing, u32 access, const struct whisky_nt_object_attributes_header *oa,
+    u8 effective_only, u32 type, unsigned long *output);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetInformationThread(
+    unsigned long thread, u32 info, const void *data, u32 length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwImpersonateAnonymousToken(unsigned long thread);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenThreadTokenEx(
+    unsigned long thread_handle, u32 desired_access, u8 open_as_self,
+    u32 handle_attributes, unsigned long *token_handle);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryInformationToken(
+    unsigned long token_handle, u32 information_class, void *information,
+    u32 information_length, u32 *return_length);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNotifyFeatureUsage(
+    const void *feature_usage_report);
 static u32 WHISKY_NT_MS_ABI whisky_nt_AlpcGetHeaderSize(u32 attribute_flags);
 static u32 WHISKY_NT_MS_ABI whisky_nt_AlpcInitializeMessageAttribute(
     u32 attribute_flags, struct whisky_nt_alpc_message_attributes *buffer,
@@ -18756,6 +19908,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetSystemInformation(
     u32 information_class, void *information, u32 length);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeQueryActiveProcessorCountEx(
     u16 group_number);
+static void WHISKY_NT_MS_ABI whisky_nt_KeStackAttachProcess(
+    void *process, void *apc_state);
+static void WHISKY_NT_MS_ABI whisky_nt_KeUnstackDetachProcess(
+    void *apc_state);
 static u64 WHISKY_NT_MS_ABI whisky_nt_KeQueryGroupAffinity(u16 group_number);
 struct whisky_nt_processor_number_layout {
     u16 group;
@@ -18765,6 +19921,7 @@ struct whisky_nt_processor_number_layout {
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentProcessorNumberEx(
     struct whisky_nt_processor_number_layout *processor_number);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentProcessorNumber(void);
+static u16 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentNodeNumber(void);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetProcessorIndexFromNumber(
     const struct whisky_nt_processor_number_layout *processor_number);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetProcessorNumberFromIndex(
@@ -19074,10 +20231,18 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExQueryWnfStateData(
     void *subscription, u32 *stamp, void *buffer, u32 *size);
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwUpdateWnfStateData(
     const u64 *name, const void *buffer, u32 size, const u8 *type,
-    const void *scope, u32 stamp, u8 check_stamp);
+    const void *scope, u32 stamp, u32 check_stamp);
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryWnfStateData(
+    const u64 *name, const u8 *type, const void *scope,
+    u32 *change_stamp, void *buffer, u32 *buffer_size);
 static void whisky_nt_wnf_cleanup(struct whisky_nt_image *image);
 struct whisky_nt_silo_monitor_registration;
+#define WHISKY_NT_SILO_INHERIT ((struct whisky_nt_ejob_layout *)-3L)
 static void *WHISKY_NT_MS_ABI whisky_nt_PsGetHostSilo(void);
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentServerSilo(void);
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentSilo(void);
+static void *WHISKY_NT_MS_ABI whisky_nt_PsAttachSiloToCurrentThread(void *silo);
+static void WHISKY_NT_MS_ABI whisky_nt_PsDetachSiloFromCurrentThread(void *previous);
 static u32 WHISKY_NT_MS_ABI whisky_nt_PsRegisterSiloMonitor(
     const struct whisky_nt_silo_monitor_registration *registration,
     void **output);
@@ -19226,6 +20391,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_PoFxIdleComponent(void *, u32, u32);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteIdleCondition(void *, u32);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteIdleState(void *, u32);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteDevicePowerNotRequired(void *);
+static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteDirectedPowerDown(void *);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxReportDevicePoweredOn(void *);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxSetComponentLatency(void *, u32, u64);
 static void WHISKY_NT_MS_ABI whisky_nt_PoFxSetComponentResidency(void *, u32, u64);
@@ -19314,6 +20480,8 @@ static void *WHISKY_NT_MS_ABI whisky_nt_ExpInterlockedPushEntrySList(
     void *list_head, void *entry);
 static void *WHISKY_NT_MS_ABI whisky_nt_ExpInterlockedPopEntrySList(
     void *list_head);
+static void *WHISKY_NT_MS_ABI whisky_nt_ExpInterlockedFlushSList(
+    void *list_head);
 static u16 WHISKY_NT_MS_ABI whisky_nt_ExQueryDepthSList(void *list_head);
 static void WHISKY_NT_MS_ABI whisky_nt_ExInitializeNPagedLookasideList(
     void *list, void *allocate, void *free, u32 flags, size_t size,
@@ -19337,6 +20505,20 @@ static void *WHISKY_NT_MS_ABI whisky_nt_PsGetProcessId(void *process);
 static s64 WHISKY_NT_MS_ABI whisky_nt_PsGetProcessCreateTimeQuadPart(
     const struct whisky_nt_eprocess_layout *process);
 static u8 WHISKY_NT_MS_ABI whisky_nt_PsIsSystemProcess(void *process);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PsChargeProcessPoolQuota(
+    void *process, u32 pool_type, u64 bytes);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PsChargeProcessPagedPoolQuota(
+    void *process, u64 bytes);
+static u32 WHISKY_NT_MS_ABI whisky_nt_PsChargeProcessNonPagedPoolQuota(
+    void *process, u64 bytes);
+static void WHISKY_NT_MS_ABI whisky_nt_PsChargePoolQuota(
+    void *process, u32 pool_type, u64 bytes);
+static void WHISKY_NT_MS_ABI whisky_nt_PsReturnPoolQuota(
+    void *process, u32 pool_type, u64 bytes);
+static void WHISKY_NT_MS_ABI whisky_nt_PsReturnProcessPagedPoolQuota(
+    void *process, u64 bytes);
+static void WHISKY_NT_MS_ABI whisky_nt_PsReturnProcessNonPagedPoolQuota(
+    void *process, u64 bytes);
 static u8 WHISKY_NT_MS_ABI whisky_nt_KeAlertThread(void *thread, u8 mode);
 static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentProcessId(void);
 static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentThreadId(void);
@@ -19823,54 +21005,28 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNtStatusToDosErrorNoTeb(u32 status)
     return 317; /* ERROR_MR_MID_NOT_FOUND */
 }
 
-/* RtlNtStatusToDosError is used by kernel components as a status-domain
- * conversion helper.  Keep the conversion in Whisky so a PE never falls
- * through to executable ntoskrnl text.  The common mappings below cover the
- * statuses produced by the shared Executive and Registry implementations.
- * Unknown NTSTATUS values follow Windows' ERROR_MR_MID_NOT_FOUND result. */
+/* 19045.2965 RVA 6b2ff0. Store the original status only in an
+ * eligible thread's TEB. A fault in this optional store must not
+ * prevent the shared NoTeb conversion. */
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNtStatusToDosError(u32 status)
 {
-    struct whisky_seh_context import_context = { };
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+    void *teb;
 
-    whisky_nt_seh_use_import_caller(&import_context);
-    pr_emerg("whisky_ntmm: RtlNtStatusToDosError status=%08x guest_caller=%px\n",
-             status, (void *)import_context.rip);
-    switch (status) {
-    case WHISKY_NT_STATUS_SUCCESS: return 0;
-    case WHISKY_NT_STATUS_PENDING: return 995; /* ERROR_IO_PENDING */
-    case WHISKY_NT_STATUS_TIMEOUT: return 1460; /* ERROR_TIMEOUT */
-    case WHISKY_NT_STATUS_ALERTED: return 378; /* ERROR_ALERTED */
-    case WHISKY_NT_STATUS_USER_APC: return 122; /* ERROR_WAIT_NO_CHILDREN */
-    case WHISKY_NT_STATUS_INVALID_INFO_CLASS: return 1; /* ERROR_INVALID_FUNCTION */
-    case WHISKY_NT_STATUS_INVALID_PARAMETER: return 87; /* ERROR_INVALID_PARAMETER */
-    case WHISKY_NT_STATUS_INVALID_HANDLE: return 6; /* ERROR_INVALID_HANDLE */
-    case WHISKY_NT_STATUS_ACCESS_VIOLATION: return 998; /* ERROR_NOACCESS */
-    case WHISKY_NT_STATUS_ACCESS_DENIED: return 5; /* ERROR_ACCESS_DENIED */
-    case WHISKY_NT_STATUS_NOT_IMPLEMENTED: return 120; /* ERROR_CALL_NOT_IMPLEMENTED */
-    case WHISKY_NT_STATUS_NOT_SUPPORTED: return 50; /* ERROR_NOT_SUPPORTED */
-    case WHISKY_NT_STATUS_UNSUCCESSFUL: return 31; /* ERROR_GEN_FAILURE */
-    case WHISKY_NT_STATUS_NO_MEMORY:
-    case WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES: return 8; /* ERROR_NOT_ENOUGH_MEMORY */
-    case WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND: return 2; /* ERROR_FILE_NOT_FOUND */
-    case WHISKY_NT_STATUS_OBJECT_PATH_NOT_FOUND: return 3; /* ERROR_PATH_NOT_FOUND */
-    case WHISKY_NT_STATUS_OBJECT_NAME_COLLISION: return 183; /* ERROR_ALREADY_EXISTS */
-    case WHISKY_NT_STATUS_BUFFER_TOO_SMALL: return 122; /* ERROR_INSUFFICIENT_BUFFER */
-    case WHISKY_NT_STATUS_BUFFER_OVERFLOW: return 234; /* ERROR_MORE_DATA */
-    case WHISKY_NT_STATUS_DATATYPE_MISALIGNMENT: return 128; /* ERROR_WAIT_NO_CHILDREN */
-    case WHISKY_NT_STATUS_SHARING_VIOLATION: return 32; /* ERROR_SHARING_VIOLATION */
-    case WHISKY_NT_STATUS_INVALID_IMAGE_FORMAT: return 193; /* ERROR_BAD_EXE_FORMAT */
-    case WHISKY_NT_STATUS_FILE_CORRUPT_ERROR: return 1392; /* ERROR_FILE_CORRUPT */
-    case WHISKY_NT_STATUS_PROCEDURE_NOT_FOUND: return 127; /* ERROR_PROC_NOT_FOUND */
-    case WHISKY_NT_STATUS_DEVICE_NOT_READY: return 21; /* ERROR_NOT_READY */
-    case WHISKY_NT_STATUS_INVALID_DEVICE_REQUEST: return 55; /* ERROR_DEV_NOT_EXIST */
-    case WHISKY_NT_STATUS_CANCELLED: return 1223; /* ERROR_CANCELLED */
-    case WHISKY_NT_STATUS_CANNOT_DELETE: return 82; /* ERROR_CANNOT_MAKE */
-    case WHISKY_NT_STATUS_NOT_FOUND: return 1168; /* ERROR_NOT_FOUND */
-    default:
-        if (status & BIT(29))
-            return status;
-        return 317; /* ERROR_MR_MID_NOT_FOUND */
+    static_assert(offsetof(struct whisky_nt_kthread_layout, misc_flags) == 0x74);
+    static_assert(offsetof(struct whisky_nt_kthread_layout, apc_state_index) == 0x24a);
+    static_assert(offsetof(struct whisky_nt_kthread_layout, teb) == 0xf0);
+    if (!(READ_ONCE(thread->tcb.misc_flags) & BIT(10)) &&
+        READ_ONCE(thread->tcb.apc_state_index) != 1) {
+        teb = READ_ONCE(thread->tcb.teb);
+        if (teb) {
+            u32 __user *last = (u32 __user *)((u8 __user *)teb + 0x1250);
+
+            if (access_ok(last, sizeof(status)))
+                (void)copy_to_user_nofault(last, &status, sizeof(status));
+        }
     }
+    return whisky_nt_RtlNtStatusToDosErrorNoTeb(status);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_SkIsSecureKernel(void);
@@ -20001,7 +21157,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_RtlFreeRangeList(void *range_list);
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlGetFirstRange(
     void *range_list, void *iterator, void **range_out);
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlGetNextRange(
-    void *iterator, void **range_out, u8 move_backward);
+    void *iterator, void **range_out, u8 forward);
 static s32 WHISKY_NT_MS_ABI whisky_nt_RtlDeleteRange(
     void *range_list, u64 start, u64 end, void *owner);
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlDeleteOwnersRanges(
@@ -20269,6 +21425,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlUnicodeStringToInteger(
 static u8 WHISKY_NT_MS_ABI whisky_nt_RtlEqualUnicodeString(
     const struct whisky_nt_unicode_string *left,
     const struct whisky_nt_unicode_string *right, u8 insensitive);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlMultiByteToUnicodeN(
+    u16 *destination, u32 destination_bytes, u32 *bytes_written,
+    const u8 *source, u32 source_bytes);
 static u16 *WHISKY_NT_MS_ABI whisky_nt_wcsstr(const u16 *string,
                                                const u16 *substring);
 static u32 WHISKY_NT_MS_ABI whisky_nt_KsrGetFirmwareInformation(void *information);
@@ -20385,7 +21544,62 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlPcToFileName(
     return status;
 }
 
+static void *WHISKY_NT_MS_ABI whisky_nt_IoGetActivityIdThread(void);
+static void WHISKY_NT_MS_ABI whisky_nt_IoClearActivityIdThread(void *previous);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateActivityIdToThread(
+    void *irp, void *activity, void **previous);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetPagingIoPriority(void *irp);
+static void WHISKY_NT_MS_ABI whisky_nt_IoSetHardErrorOrVerifyDevice(
+    void *irp, struct whisky_nt_device_object_layout *device);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetIoAttributionHandle(void *irp, u64 *out);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetGenericIrpExtension(
+    void *irp, void *buffer, u16 size);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetGenericIrpExtension(
+    void *irp, const void *buffer, u16 size, u8 overwrite);
+static void WHISKY_NT_MS_ABI whisky_nt_IoSetStartIoAttributes(
+    void *device, u8 deferred, u8 noncancelable);
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlDeleteRegistryValue(
+    u32 relative_to, const u16 *path, const u16 *value_name);
+
+struct whisky_nt_packet_entry;
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeRemoveEntryDeviceQueue(
+    struct whisky_nt_device_queue *, struct whisky_nt_packet_entry *);
+static void WHISKY_NT_MS_ABI whisky_nt_IoStartPacket(
+    struct whisky_nt_device_object_layout *, void *, const u32 *, void *);
+static void WHISKY_NT_MS_ABI whisky_nt_IoStartNextPacket(
+    struct whisky_nt_device_object_layout *, u8);
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_PoQueryWatchdogTime(void *device, u32 *seconds);
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoReadPartitionTableEx(void *device, void **output);
+
+struct whisky_disk_record;
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoRecordIoAttribution(
+    u64 handle, const struct whisky_disk_record *record);
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetIoAttributionIrp(
+    void *irp, void *source, u32 flags);
+static u32 WHISKY_NT_MS_ABI whisky_nt_FsRtlIsSystemPagingFile(const void *file);
+
 static const struct whisky_nt_export whisky_nt_exports[] = {
+    { "FsRtlIsSystemPagingFile", whisky_nt_FsRtlIsSystemPagingFile },
+    { "IoRecordIoAttribution", whisky_nt_IoRecordIoAttribution },
+    { "IoSetIoAttributionIrp", whisky_nt_IoSetIoAttributionIrp },
+    { "PoQueryWatchdogTime", whisky_nt_PoQueryWatchdogTime },
+    { "IoReadPartitionTableEx", whisky_nt_IoReadPartitionTableEx },
+    { "IoGetConfigurationInformation", whisky_nt_IoGetConfigurationInformation },
+    { "IoStartPacket", whisky_nt_IoStartPacket },
+    { "IoStartNextPacket", whisky_nt_IoStartNextPacket },
+    { "KeRemoveEntryDeviceQueue", whisky_nt_KeRemoveEntryDeviceQueue },
+    { "IoGetActivityIdThread", whisky_nt_IoGetActivityIdThread },
+    { "IoClearActivityIdThread", whisky_nt_IoClearActivityIdThread },
+    { "IoPropagateActivityIdToThread", whisky_nt_IoPropagateActivityIdToThread },
+    { "IoGetPagingIoPriority", whisky_nt_IoGetPagingIoPriority },
+    { "IoSetHardErrorOrVerifyDevice", whisky_nt_IoSetHardErrorOrVerifyDevice },
+    { "IoGetIoAttributionHandle", whisky_nt_IoGetIoAttributionHandle },
+    { "IoGetGenericIrpExtension", whisky_nt_IoGetGenericIrpExtension },
+    { "IoSetGenericIrpExtension", whisky_nt_IoSetGenericIrpExtension },
+    { "IoSetStartIoAttributes", whisky_nt_IoSetStartIoAttributes },
+    { "RtlDeleteRegistryValue", whisky_nt_RtlDeleteRegistryValue },
     { "KeBugCheck", whisky_nt_KeBugCheck },
     { "KeBugCheckEx", whisky_nt_KeBugCheckEx },
     { "HalBugCheckSystem", whisky_nt_HalBugCheckSystem },
@@ -20393,9 +21607,36 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "AlpcGetMessageAttribute", whisky_nt_AlpcGetMessageAttribute },
     { "AlpcInitializeMessageAttribute",
       whisky_nt_AlpcInitializeMessageAttribute },
+    { "ZwAlpcConnectPort", whisky_nt_ZwAlpcConnectPort },
+    { "ZwAlpcConnectPortEx", whisky_nt_ZwAlpcConnectPortEx },
+    { "ZwAlpcAcceptConnectPort", whisky_nt_ZwAlpcAcceptConnectPort },
     { "ZwAlpcCreatePort", whisky_nt_ZwAlpcCreatePort },
     { "ZwAlpcSendWaitReceivePort", whisky_nt_ZwAlpcSendWaitReceivePort },
     { "ZwAlpcSetInformation", whisky_nt_ZwAlpcSetInformation },
+    { "ZwAlpcCreateSecurityContext", whisky_nt_ZwAlpcCreateSecurityContext },
+    { "ZwAlpcDeleteSecurityContext", whisky_nt_ZwAlpcDeleteSecurityContext },
+    { "ZwAlpcCreateResourceReserve", whisky_nt_ZwAlpcCreateResourceReserve },
+    { "ZwAlpcDeleteResourceReserve", whisky_nt_ZwAlpcDeleteResourceReserve },
+    { "ZwAlpcCreatePortSection", whisky_nt_ZwAlpcCreatePortSection },
+    { "ZwAlpcDeletePortSection", whisky_nt_ZwAlpcDeletePortSection },
+    { "ZwAlpcCreateSectionView", whisky_nt_ZwAlpcCreateSectionView },
+    { "ZwAlpcDeleteSectionView", whisky_nt_ZwAlpcDeleteSectionView },
+    { "ZwAlpcDisconnectPort", whisky_nt_ZwAlpcDisconnectPort },
+    { "ZwAlpcQueryInformationMessage", whisky_nt_ZwAlpcQueryInformationMessage },
+    { "ZwAlpcOpenSenderProcess", whisky_nt_ZwAlpcOpenSenderProcess },
+    { "PsGetProcessServerSilo", whisky_nt_PsGetProcessServerSilo },
+    { "ZwAlpcCancelMessage", whisky_nt_ZwAlpcCancelMessage },
+    { "ZwAlpcQueryInformation", whisky_nt_ZwAlpcQueryInformation },
+    { "ZwCreateIoCompletion", whisky_nt_ZwCreateIoCompletion },
+    { "ZwRemoveIoCompletionEx", whisky_nt_ZwRemoveIoCompletionEx },
+    { "IoSetIoCompletionEx", whisky_nt_IoSetIoCompletionEx },
+    { "ZwAlertThread", whisky_nt_ZwAlertThread },
+    { "ZwDuplicateToken", whisky_nt_ZwDuplicateToken },
+    { "ZwSetInformationThread", whisky_nt_ZwSetInformationThread },
+    { "ZwImpersonateAnonymousToken", whisky_nt_ZwImpersonateAnonymousToken },
+    { "ZwOpenThreadTokenEx", whisky_nt_ZwOpenThreadTokenEx },
+    { "ZwQueryInformationToken", whisky_nt_ZwQueryInformationToken },
+    { "RtlNotifyFeatureUsage", whisky_nt_RtlNotifyFeatureUsage },
     { "PoRegisterPowerSettingCallback",
       whisky_nt_PoRegisterPowerSettingCallback },
     { "PoUnregisterPowerSettingCallback",
@@ -20428,8 +21669,13 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "SkReleasePushLockExclusive", whisky_nt_SkSecureKernelOnly },
     { "__C_specific_handler", whisky_nt_C_specific_handler },
     { "RtlInitUnicodeString", whisky_nt_RtlInitUnicodeString },
+    { "RtlInitUnicodeStringEx", whisky_nt_RtlInitUnicodeStringEx },
+    { "wcsnlen", whisky_nt_wcsnlen },
     { "RtlLengthRequiredSid", whisky_nt_RtlLengthRequiredSid },
     { "RtlLengthSid", whisky_nt_RtlLengthSid },
+    { "RtlValidSid", whisky_nt_RtlValidSid },
+    { "RtlEqualSid", whisky_nt_RtlEqualSid },
+    { "RtlCopySid", whisky_nt_RtlCopySid },
     { "SeConvertStringSidToSid", whisky_nt_SeConvertStringSidToSid },
     { "RtlInitializeSid", whisky_nt_RtlInitializeSid },
     { "RtlSubAuthoritySid", whisky_nt_RtlSubAuthoritySid },
@@ -20448,6 +21694,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "RtlLengthSecurityDescriptor", whisky_nt_RtlLengthSecurityDescriptor },
     { "RtlAbsoluteToSelfRelativeSD", whisky_nt_RtlAbsoluteToSelfRelativeSD },
     { "RtlValidRelativeSecurityDescriptor", whisky_nt_RtlValidRelativeSecurityDescriptor },
+    { "RtlValidSecurityDescriptor", whisky_nt_RtlValidSecurityDescriptor },
+    { "RtlMultiByteToUnicodeN", whisky_nt_RtlMultiByteToUnicodeN },
     { "SeConvertStringSecurityDescriptorToSecurityDescriptor",
       whisky_nt_SeConvertStringSecurityDescriptorToSecurityDescriptor },
     { "MmGetSystemRoutineAddress", whisky_nt_MmGetSystemRoutineAddress },
@@ -20644,6 +21892,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "ExAllocatePoolWithTagPriority",
       whisky_nt_ExAllocatePoolWithTagPriority },
     { "ExAllocatePoolWithQuotaTag", whisky_nt_ExAllocatePoolWithQuotaTag },
+    { "ExAllocatePoolWithQuota", whisky_nt_ExAllocatePoolWithQuota },
+    { "FsRtlAllocatePoolWithQuota", whisky_nt_FsRtlAllocatePoolWithQuota },
+    { "FsRtlAllocatePoolWithQuotaTag", whisky_nt_FsRtlAllocatePoolWithQuotaTag },
     { "ExFreePoolWithTag", whisky_nt_ExFreePoolWithTag },
     { "KeQueryPerformanceCounter", whisky_nt_KeQueryPerformanceCounter },
     { "KeQueryInterruptTimePrecise", whisky_nt_KeQueryInterruptTimePrecise },
@@ -20660,6 +21911,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoGetDeviceNumaNode", whisky_nt_IoGetDeviceNumaNode },
     { "IoConnectInterruptEx", whisky_nt_IoConnectInterruptEx },
     { "IoDisconnectInterruptEx", whisky_nt_IoDisconnectInterruptEx },
+    { "IoReportInterruptInactive", whisky_nt_IoReportInterruptInactive },
+    { "IoReportInterruptActive", whisky_nt_IoReportInterruptActive },
     { "IoInvalidateDeviceRelations", whisky_nt_IoInvalidateDeviceRelations },
     { "IoInvalidateDeviceState", whisky_nt_IoInvalidateDeviceState },
     { "IoRequestDeviceEject", whisky_nt_IoRequestDeviceEject },
@@ -20678,6 +21931,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "PoDeleteThermalRequest", whisky_nt_PoDeleteThermalRequest },
     { "PoSetThermalPassiveCooling", whisky_nt_PoSetThermalPassiveCooling },
     { "PoSetThermalActiveCooling", whisky_nt_PoSetThermalActiveCooling },
+    { "IoSizeofWorkItem", whisky_nt_IoSizeofWorkItem },
+    { "IoInitializeWorkItem", whisky_nt_IoInitializeWorkItem },
+    { "IoUninitializeWorkItem", whisky_nt_IoUninitializeWorkItem },
     { "IoAllocateWorkItem", whisky_nt_IoAllocateWorkItem },
     { "ExAcquirePushLockExclusiveEx", whisky_nt_ExAcquirePushLockExclusiveEx },
     { "ExAcquirePushLockSharedEx", whisky_nt_ExAcquirePushLockSharedEx },
@@ -20729,6 +21985,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoIsFileOriginRemote", whisky_nt_IoIsFileOriginRemote },
     { "IoSetFileOrigin", whisky_nt_IoSetFileOrigin },
     { "IoGetDeviceObjectPointer", whisky_nt_IoGetDeviceObjectPointer },
+    { "IoGetInitiatorProcess", whisky_nt_IoGetInitiatorProcess },
+    { "IoReplaceFileObjectName", whisky_nt_IoReplaceFileObjectName },
     { "IoGetFileObjectGenericMapping", whisky_nt_IoGetFileObjectGenericMapping },
     { "IoGetDeviceProperty", whisky_nt_IoGetDeviceProperty },
     { "IoOpenDeviceRegistryKey", whisky_nt_IoOpenDeviceRegistryKey },
@@ -20779,6 +22037,9 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "PoSetSystemWake", whisky_nt_PoSetSystemWake },
     { "_purecall", whisky_nt_purecall },
     { "NtQuerySystemInformation", whisky_nt_NtQuerySystemInformation },
+    { "NtGetEnvironmentVariableEx", whisky_nt_NtGetEnvironmentVariableEx },
+    { "NtQueryEnvironmentVariableInfoEx",
+      whisky_nt_NtQueryEnvironmentVariableInfoEx },
     { "ZwQuerySystemInformation", whisky_nt_ZwQuerySystemInformation },
     { "ZwQuerySystemInformationEx",
       whisky_nt_ZwQuerySystemInformationEx },
@@ -20787,7 +22048,10 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "ZwSetSystemInformation", whisky_nt_ZwSetSystemInformation },
     { "KeQueryActiveProcessorCountEx",
       whisky_nt_KeQueryActiveProcessorCountEx },
+    { "KeStackAttachProcess", whisky_nt_KeStackAttachProcess },
+    { "KeUnstackDetachProcess", whisky_nt_KeUnstackDetachProcess },
     { "KeQueryGroupAffinity", whisky_nt_KeQueryGroupAffinity },
+    { "KeGetCurrentNodeNumber", whisky_nt_KeGetCurrentNodeNumber },
     { "KeGetCurrentProcessorNumberEx",
       whisky_nt_KeGetCurrentProcessorNumberEx },
     { "KeGetCurrentProcessorNumber",
@@ -20834,12 +22098,24 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "EmClientQueryRuleState", whisky_nt_EmClientQueryRuleState },
     { "WheaConfigureErrorSource", whisky_nt_WheaConfigureErrorSource },
     { "WheaUnconfigureErrorSource", whisky_nt_WheaUnconfigureErrorSource },
+    { "WheaGetErrorSource", whisky_nt_WheaGetErrorSource },
+    { "WheaReportHwError", whisky_nt_WheaReportHwError },
+    { "WheaLogInternalEvent", whisky_nt_WheaLogInternalEvent },
+    { "PoSetHiberRange", whisky_nt_PoSetHiberRange },
+    { "HalEnumerateEnvironmentVariablesEx",
+      whisky_nt_HalEnumerateEnvironmentVariablesEx },
+    { "HalSetEnvironmentVariableEx",
+      whisky_nt_HalSetEnvironmentVariableEx },
     { "ExSubscribeWnfStateChange", whisky_nt_ExSubscribeWnfStateChange },
     { "ExUnsubscribeWnfStateChange", whisky_nt_ExUnsubscribeWnfStateChange },
     { "ExQueryWnfStateData", whisky_nt_ExQueryWnfStateData },
     { "ZwUpdateWnfStateData", whisky_nt_ZwUpdateWnfStateData },
+    { "ZwQueryWnfStateData", whisky_nt_ZwQueryWnfStateData },
     { "PsGetHostSilo", whisky_nt_PsGetHostSilo },
-    { "PsGetCurrentServerSilo", whisky_nt_PsGetHostSilo },
+    { "PsGetCurrentServerSilo", whisky_nt_PsGetCurrentServerSilo },
+    { "PsGetCurrentSilo", whisky_nt_PsGetCurrentSilo },
+    { "PsAttachSiloToCurrentThread", whisky_nt_PsAttachSiloToCurrentThread },
+    { "PsDetachSiloFromCurrentThread", whisky_nt_PsDetachSiloFromCurrentThread },
     { "PsRegisterSiloMonitor", whisky_nt_PsRegisterSiloMonitor },
     { "PsStartSiloMonitor", whisky_nt_PsStartSiloMonitor },
     { "PsUnregisterSiloMonitor", whisky_nt_PsUnregisterSiloMonitor },
@@ -20881,6 +22157,8 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "PoFxCompleteIdleCondition", whisky_nt_PoFxCompleteIdleCondition },
     { "PoFxCompleteIdleState", whisky_nt_PoFxCompleteIdleState },
     { "PoFxCompleteDevicePowerNotRequired", whisky_nt_PoFxCompleteDevicePowerNotRequired },
+    { "PoFxCompleteDirectedPowerDown",
+      whisky_nt_PoFxCompleteDirectedPowerDown },
     { "PoFxReportDevicePoweredOn", whisky_nt_PoFxReportDevicePoweredOn },
     { "PoFxSetComponentLatency", whisky_nt_PoFxSetComponentLatency },
     { "PoFxSetComponentResidency", whisky_nt_PoFxSetComponentResidency },
@@ -20890,10 +22168,13 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "PoDirectedDripsSetDeviceFlags", whisky_nt_PoDirectedDripsSetDeviceFlags },
     { "PoDirectedDripsClearDeviceFlags", whisky_nt_PoDirectedDripsClearDeviceFlags },
     { "RtlInitAnsiString", whisky_nt_RtlInitAnsiString },
+    { "RtlInitString", whisky_nt_RtlInitAnsiString },
     { "RtlAnsiStringToUnicodeSize",
       whisky_nt_RtlxAnsiStringToUnicodeSize },
     { "RtlxAnsiStringToUnicodeSize",
       whisky_nt_RtlxAnsiStringToUnicodeSize },
+    { "RtlxUnicodeStringToAnsiSize",
+      whisky_nt_RtlxUnicodeStringToAnsiSize },
     { "RtlCopyUnicodeString", whisky_nt_RtlCopyUnicodeString },
     { "RtlPcToFileName", whisky_nt_RtlPcToFileName },
     { "RtlAppendUnicodeStringToString",
@@ -20902,6 +22183,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "InitializeSListHead", whisky_nt_InitializeSListHead },
     { "ExpInterlockedPushEntrySList", whisky_nt_ExpInterlockedPushEntrySList },
     { "ExpInterlockedPopEntrySList", whisky_nt_ExpInterlockedPopEntrySList },
+    { "ExpInterlockedFlushSList", whisky_nt_ExpInterlockedFlushSList },
     { "ExQueryDepthSList", whisky_nt_ExQueryDepthSList },
     { "ExInitializeNPagedLookasideList",
       whisky_nt_ExInitializeNPagedLookasideList },
@@ -20980,6 +22262,7 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "IoAcquireCancelSpinLock", whisky_nt_IoAcquireCancelSpinLock },
     { "IoReleaseCancelSpinLock", whisky_nt_IoReleaseCancelSpinLock },
     { "KeGetCurrentIrql", whisky_nt_KeGetCurrentIrql },
+    { "KeGetEffectiveIrql", whisky_nt_KeGetEffectiveIrql },
     { "KeRaiseIrql", whisky_nt_KeRaiseIrql },
     { "KfRaiseIrql", whisky_nt_KfRaiseIrql },
     { "KeIpiGenericCall", whisky_nt_KeIpiGenericCall },
@@ -21030,6 +22313,13 @@ static const struct whisky_nt_export whisky_nt_exports[] = {
     { "PsGetProcessId", whisky_nt_PsGetProcessId },
     { "PsGetProcessCreateTimeQuadPart", whisky_nt_PsGetProcessCreateTimeQuadPart },
     { "PsIsSystemProcess", whisky_nt_PsIsSystemProcess },
+    { "PsChargeProcessPoolQuota", whisky_nt_PsChargeProcessPoolQuota },
+    { "PsChargeProcessPagedPoolQuota", whisky_nt_PsChargeProcessPagedPoolQuota },
+    { "PsChargeProcessNonPagedPoolQuota", whisky_nt_PsChargeProcessNonPagedPoolQuota },
+    { "PsChargePoolQuota", whisky_nt_PsChargePoolQuota },
+    { "PsReturnPoolQuota", whisky_nt_PsReturnPoolQuota },
+    { "PsReturnProcessPagedPoolQuota", whisky_nt_PsReturnProcessPagedPoolQuota },
+    { "PsReturnProcessNonPagedPoolQuota", whisky_nt_PsReturnProcessNonPagedPoolQuota },
     { "PsGetCurrentProcessId", whisky_nt_PsGetCurrentProcessId },
     { "PsGetCurrentThreadProcessId", whisky_nt_PsGetCurrentProcessId },
     { "PsGetCurrentThreadId", whisky_nt_PsGetCurrentThreadId },
@@ -22227,7 +23517,7 @@ noinline void whisky_guard_validate_icall(void *target,
                 whisky_module_name_equal(image->module_name,
                                          (const u8 *)"hal_query_semantic_test.sys",
                                          strlen("hal_query_semantic_test.sys")))
-                pr_emerg("whisky_ntmm: PDC fixture CFG image=%px target=%px rva=%x validated=%u count=%u table_rva=%x stride=%u listed=%u flags=%08x\n",
+                pr_emerg("whisky_ntmm: PDC fixture CFG image=%px target=%px rva=%x validated=%u count=%u table_rva=%llx stride=%u listed=%u flags=%08x\n",
                          image->mapping, target, target_rva,
                          image->guard_cf_table_validated,
                          image->guard_cf_count, image->guard_cf_table_rva,
@@ -22269,6 +23559,20 @@ noinline void whisky_guard_trace_icall(void *target,
 }
 
 static void whisky_nt_section_view_put(struct whisky_nt_section_view *view);
+
+static void whisky_nt_io_completion_destroy(struct whisky_nt_object *object)
+{
+    struct whisky_nt_io_completion *port = object->native_body;
+    struct whisky_nt_io_completion_packet *packet, *next;
+
+    /* Waiters and associated threads each retain an object reference. */
+    WARN_ON_ONCE(!list_empty(&port->threads) || port->active ||
+                 !list_empty((struct list_head *)&port->header.wait_list_head));
+    list_for_each_entry_safe(packet, next, &port->packets, link) {
+        list_del_init(&packet->link);
+        whisky_retire_completion_packet(port, packet);
+    }
+}
 
 struct whisky_nt_object_attributes_header {
     __u32 length;
@@ -22385,6 +23689,7 @@ struct whisky_task_context {
     struct whisky_nt_kpcr_storage_layout *kpcr;
     struct whisky_nt_kpcr_storage_layout *kpcr_storage;
     struct whisky_nt_token *impersonation_token;
+    bool token_rundown;
     struct task_struct *task;
     cpumask_t host_user_affinity;
     bool host_user_affinity_saved;
@@ -22408,9 +23713,6 @@ struct whisky_task_context {
     bool user_registration;
     bool authorized;
     spinlock_t alert_lock;
-    spinlock_t activity_lock;
-    u8 activity_id[16];
-    bool activity_id_set;
     bool alert_kernel;
     bool alert_user;
     spinlock_t apc_lock;
@@ -22419,9 +23721,15 @@ struct whisky_task_context {
     u8 apc_state_index;
     bool normal_apc_in_progress;
     bool apc_rundown;
+    bool system_thread_apcs; /* published before task context linkage */
     struct list_head pending_irps;
     wait_queue_head_t io_rundown_wait;
     atomic_t io_completion_apcs;
+    /* Owned by this NT thread, released on a switch or thread rundown. */
+    struct whisky_nt_object *completion_port;
+    bool completion_active;
+    u8 alpc_alert_modes; /* protected by alert_lock */
+    bool completion_alertable; /* protected by alert_lock */
     bool io_rundown;
 };
 
@@ -22544,6 +23852,7 @@ static void whisky_nt_dpc_xstate_trace_record(
 
 static DEFINE_SPINLOCK(whisky_task_context_lock);
 static DEFINE_PER_CPU(struct whisky_nt_kprcb_layout *, whisky_nt_prcb_bank);
+static struct whisky_nt_knode_prefix whisky_nt_nodes[MAX_NUMNODES];
 #define WHISKY_NT_INITIAL_KPRCB_MXCSR 0x1f80U
 
 static void whisky_nt_prcb_banks_cleanup(void)
@@ -22580,6 +23889,14 @@ static int whisky_nt_prcb_banks_init(void)
         }
         bank->mxcsr = WHISKY_NT_INITIAL_KPRCB_MXCSR;
         bank->number = cpu;
+        /* Use the same Linux node identifiers as the NUMA relationship
+         * records and KeQueryNodeActiveAffinity. */
+        if (cpu_to_node(cpu) >= 0 && cpu_to_node(cpu) < MAX_NUMNODES) {
+            int node = cpu_to_node(cpu);
+
+            whisky_nt_nodes[node].number = node;
+            bank->parent_node = &whisky_nt_nodes[node];
+        }
         bank->group = cpu / 64;
         bank->group_index = cpu % 64;
         for (unsigned int queue = 0; queue < ARRAY_SIZE(bank->dpc_data);
@@ -22749,8 +24066,11 @@ static void whisky_nt_prcb_save_cpu_state(
     memcpy(bank, local, thread_start);
     memcpy((u8 *)bank + thread_end, (u8 *)local + thread_end,
            dpc_start - thread_end);
+    /* WHEA routing belongs to the persistent processor bank. An older
+     * guest frame must never republish it after provider rundown. */
     memcpy((u8 *)bank + dpc_end, (u8 *)local + dpc_end,
-           sizeof(*bank) - dpc_end);
+           offsetof(struct whisky_nt_kprcb_layout, whea) - dpc_end);
+    memcpy(bank->remaining, local->remaining, sizeof(bank->remaining));
 }
 
 static int whisky_nt_prepare_kpcr(struct whisky_task_context *context)
@@ -22789,7 +24109,7 @@ static int whisky_nt_context_ensure_thread(
     if (!context->task)
         context->task = current;
     if (!context->thread_object) {
-        thread_object = whisky_create_host_thread_object(context->task);
+        thread_object = whisky_create_host_thread_object(context->task, false);
         if (!thread_object)
             return -ENOMEM;
         context->thread_object = thread_object;
@@ -23625,11 +24945,15 @@ static struct whisky_nt_image *whisky_nt_active_execution_image_get(void)
     return image;
 }
 
+static void whisky_nt_rundown_token(struct whisky_task_context *ctx);
+
 static void whisky_context_destroy_work(struct work_struct *work)
 {
     struct whisky_task_context *context =
         container_of(work, struct whisky_task_context, destroy_work);
 
+    whisky_nt_rundown_token(context);
+    whisky_completion_disassociate(context);
     whisky_process_put(context->process);
     if (context->thread_object)
         whisky_object_put(context->thread_object);
@@ -23637,16 +24961,20 @@ static void whisky_context_destroy_work(struct work_struct *work)
         kvfree(context->kpcr_storage->import_caller);
     kfree(context->kpcr_storage);
     kfree(context);
+    atomic_dec(&whisky_pending_object_destructions);
 }
 
 static void whisky_context_put(struct whisky_task_context *context)
 {
     if (!refcount_dec_and_test(&context->refs))
         return;
-    if (in_atomic() || irqs_disabled())
-        queue_work(whisky_nt_object_wq, &context->destroy_work);
-    else
+    atomic_inc(&whisky_pending_object_destructions);
+    if (in_atomic() || irqs_disabled()) {
+        if (WARN_ON_ONCE(!queue_work(whisky_nt_object_wq, &context->destroy_work)))
+            atomic_dec(&whisky_pending_object_destructions);
+    } else {
         whisky_context_destroy_work(&context->destroy_work);
+    }
 }
 
 static void whisky_object_destroy_work(struct work_struct *work)
@@ -23657,6 +24985,10 @@ static void whisky_object_destroy_work(struct work_struct *work)
 
     if (object->native_destroy)
         object->native_destroy(object);
+    if (object->process_mm) {
+        mmdrop(object->process_mm);
+        object->process_mm = NULL;
+    }
     if (object->process_token_ref) {
         whisky_object_put(object->process_token_ref);
         object->process_token_ref = NULL;
@@ -23693,6 +25025,7 @@ static void whisky_object_destroy_work(struct work_struct *work)
         kfree_rcu(object, native_body_rcu);
     else
         kfree(object);
+    atomic_dec(&whisky_pending_object_destructions);
 }
 
 static struct whisky_nt_object *whisky_alloc_native_object(
@@ -23703,6 +25036,24 @@ static struct whisky_nt_object *whisky_alloc_native_object(
 
     if (!object)
         return NULL;
+    if (type == WHISKY_NT_OBJECT_IO_COMPLETION) {
+        struct whisky_nt_io_completion *completion =
+            kzalloc(sizeof(*completion), GFP_KERNEL);
+
+        if (!completion) {
+            kfree(object);
+            return NULL;
+        }
+        spin_lock_init(&completion->lock);
+        completion->header.type = 4;
+        completion->header.size = 0x10;
+        INIT_LIST_HEAD((struct list_head *)&completion->header.wait_list_head);
+        INIT_LIST_HEAD(&completion->packets);
+        INIT_LIST_HEAD(&completion->threads);
+        INIT_LIST_HEAD(&completion->mini_owners);
+        body = completion;
+        body_size = sizeof(*completion);
+    }
     if (type == WHISKY_NT_OBJECT_KEY) {
         struct whisky_registry_value_table *table =
             kzalloc(sizeof(*table), GFP_KERNEL);
@@ -23779,6 +25130,9 @@ static struct whisky_nt_object *whisky_alloc_native_object(
         break;
     case WHISKY_NT_OBJECT_ALPC_PORT:
         object->type_descriptor = &whisky_type_alpc_port;
+        break;
+    case WHISKY_NT_OBJECT_IO_COMPLETION:
+        object->type_descriptor = &whisky_type_io_completion;
         break;
     default:
         object->type_descriptor = NULL;
@@ -23906,9 +25260,12 @@ static void whisky_delete_file_in_caller_context(struct whisky_nt_object *object
 
 static void whisky_schedule_object_destroy(struct whisky_nt_object *object)
 {
+    atomic_inc(&whisky_pending_object_destructions);
     if (WARN_ON_ONCE(!whisky_nt_object_wq) ||
-        !queue_work(whisky_nt_object_wq, &object->destroy_work))
+        !queue_work(whisky_nt_object_wq, &object->destroy_work)) {
+        atomic_dec(&whisky_pending_object_destructions);
         pr_warn("whisky_ntmm: object destruction queue unavailable\n");
+    }
 }
 
 static void whisky_object_put(struct whisky_nt_object *object)
@@ -26577,8 +27934,13 @@ static void WHISKY_NT_MS_ABI whisky_nt_RtlClearBit(void *bitmap_header,
 struct whisky_nt_rtl_range_entry {
     u64 minimum;
     u64 maximum;
-    void *user_data;
-    void *owner;
+    union {
+        struct {
+            void *user_data;
+            void *owner;
+        };
+        struct list_head children;
+    };
     u8 attributes;
     u8 flags;
     u16 child_range_list;
@@ -26698,84 +28060,87 @@ static void WHISKY_NT_MS_ABI whisky_nt_RtlFreeRangeList(void *range_list)
     }
 }
 
+struct whisky_nt_range_cursor {
+    struct whisky_nt_rtl_range_list *list;
+    struct list_head *children;
+    struct whisky_nt_rtl_range_entry *entry;
+    u32 generation;
+};
+static_assert(offsetof(struct whisky_nt_range_cursor, generation) == 0x18);
+static_assert(offsetof(struct whisky_nt_rtl_range_entry, children) == 0x10);
+static_assert(offsetof(struct whisky_nt_rtl_range_entry, child_range_list) == 0x22);
+
+/* A merged range overlays its owner and user data with an embedded list
+ * head. The iterator exposes its members, never the container itself. */
+static u32 whisky_nt_range_select(struct whisky_nt_range_cursor *cursor,
+    struct list_head *link, bool forward, void **out)
+{
+    struct whisky_nt_rtl_range_entry *entry;
+
+    lockdep_assert_held(&whisky_nt_range_list_lock);
+    if (link == &cursor->list->ranges) {
+        cursor->entry = NULL;
+        *out = NULL;
+        return WHISKY_NT_STATUS_NO_MORE_ENTRIES;
+    }
+    entry = list_entry(link, struct whisky_nt_rtl_range_entry, ranges);
+    if (!cursor->children && (entry->child_range_list & 1)) {
+        cursor->children = &entry->children;
+        link = forward ? cursor->children->next : cursor->children->prev;
+        entry = list_entry(link, struct whisky_nt_rtl_range_entry, ranges);
+    }
+    cursor->entry = entry;
+    *out = entry;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlGetFirstRange(
     void *range_list, void *iterator, void **range_out)
 {
     struct whisky_nt_rtl_range_list *list = range_list;
-    struct whisky_nt_rtl_range_entry *entry = NULL;
-    struct {
-        void *range_list;
-        void *child_list;
-        void *current_range;
-        u32 generation;
-    } *cursor = iterator;
-    u32 status = WHISKY_NT_STATUS_NO_MORE_ENTRIES;
+    struct whisky_nt_range_cursor *cursor = iterator;
+    u32 status;
 
     if (!list || !cursor || !range_out)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
     mutex_lock(&whisky_nt_range_list_lock);
-    cursor->range_list = list;
-    cursor->child_list = NULL;
+    cursor->list = list;
+    cursor->children = NULL;
     cursor->generation = list->generation;
-    if (!list_empty(&list->ranges)) {
-        entry = list_first_entry(&list->ranges,
-                                 struct whisky_nt_rtl_range_entry, ranges);
-        if (entry->child_range_list) {
-            /* Nested range-list records use separate storage not represented
-             * in this implementation. Preserve the public entry and continue
-             * top-level enumeration. */
-            cursor->child_list = NULL;
-        }
-        cursor->current_range = entry;
-        *range_out = entry;
-        status = WHISKY_NT_STATUS_SUCCESS;
-    } else {
-        cursor->current_range = NULL;
-        *range_out = NULL;
-    }
+    status = whisky_nt_range_select(cursor, list->ranges.next, true, range_out);
     mutex_unlock(&whisky_nt_range_list_lock);
     return status;
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_RtlGetNextRange(
-    void *iterator, void **range_out, u8 move_backward)
+    void *iterator, void **range_out, u8 forward)
 {
-    struct {
-        void *range_list;
-        void *child_list;
-        void *current_range;
-        u32 generation;
-    } *cursor = iterator;
-    struct whisky_nt_rtl_range_list *list;
-    struct whisky_nt_rtl_range_entry *entry;
-    struct list_head *next;
+    struct whisky_nt_range_cursor *cursor = iterator;
+    struct list_head *link;
     u32 status;
 
-    if (!cursor || !range_out || !cursor->range_list)
+    if (!cursor || !range_out || !cursor->list)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    list = cursor->range_list;
     mutex_lock(&whisky_nt_range_list_lock);
-    if (cursor->generation != list->generation) {
-        mutex_unlock(&whisky_nt_range_list_lock);
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (cursor->generation != cursor->list->generation) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto out;
     }
-    if (!cursor->current_range) {
-        *range_out = NULL;
-        mutex_unlock(&whisky_nt_range_list_lock);
-        return WHISKY_NT_STATUS_NO_MORE_ENTRIES;
-    }
-    entry = cursor->current_range;
-    next = move_backward ? entry->ranges.prev : entry->ranges.next;
-    if (next == &list->ranges) {
-        cursor->current_range = NULL;
+    if (!cursor->entry) {
         *range_out = NULL;
         status = WHISKY_NT_STATUS_NO_MORE_ENTRIES;
-    } else {
-        entry = list_entry(next, struct whisky_nt_rtl_range_entry, ranges);
-        cursor->current_range = entry;
-        *range_out = entry;
-        status = WHISKY_NT_STATUS_SUCCESS;
+        goto out;
     }
+    link = forward ? cursor->entry->ranges.next : cursor->entry->ranges.prev;
+    if (link == cursor->children) {
+        struct whisky_nt_rtl_range_entry *parent =
+            list_entry(link, struct whisky_nt_rtl_range_entry, children);
+
+        cursor->children = NULL;
+        link = forward ? parent->ranges.next : parent->ranges.prev;
+    }
+    status = whisky_nt_range_select(cursor, link, forward, range_out);
+out:
     mutex_unlock(&whisky_nt_range_list_lock);
     return status;
 }
@@ -28479,6 +29844,13 @@ static bool whisky_nt_debug_translate_format(
             translated[format_used++] = 's';
         } else if (wide_terminated) {
             translated[format_used++] = 's';
+        } else if (conversion == length_start + 1 &&
+                   *length_start == 'l' && strchr("diouxX", *conversion)) {
+            /* Windows LONG/ULONG remain 32-bit on AMD64. The exact debug
+             * formatter's _vsnprintf path consumes the low DWORD for a
+             * single l integer modifier; Linux long would consume all
+             * eight bytes of the marshalled argument slot. */
+            translated[format_used++] = *conversion;
         } else if (length_start < conversion && *length_start == 'I' &&
                    *(length_start + 1) == '6' && *conversion != '%') {
             translated[format_used++] = 'l';
@@ -31497,6 +32869,7 @@ static void *whisky_pe_data_export_address(const u8 *name, size_t name_length)
 
 struct whisky_etw_provider {
     struct list_head node;
+    struct rcu_head rcu;
     u8 provider_id[16];
     whisky_etw_enable_callback callback;
     struct whisky_nt_image *owner;
@@ -31529,14 +32902,30 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_PoEnergyEstimationEnabled(void)
 static void WHISKY_NT_MS_ABI whisky_nt_PsUpdateComponentPower(
     void *process, u32 operation, u64 amount)
 {
-    struct whisky_nt_process *system_process = NULL;
+    struct whisky_nt_object *system_object = NULL;
     struct whisky_nt_eprocess_layout *eprocess = process;
     void *energy_context;
 
     if (!eprocess) {
-        system_process = whisky_nt_get_system_process();
-        if (system_process && system_process->native_object)
-            eprocess = system_process->native_object->native_body;
+        struct whisky_nt_process *system_process;
+        unsigned long flags;
+
+        /* The target reads the persistent System identity without blocking.
+         * Live Executive workers and callback contexts retain its wrapper.
+         * Reference the native body under the index lock so this cold path
+         * also remains usable at DISPATCH_LEVEL, without the lazy cache's
+         * allocation/mutex or consuming its borrowed wrapper reference. */
+        spin_lock_irqsave(&whisky_nt_process_lock, flags);
+        hash_for_each_possible(whisky_nt_processes, system_process, node,
+                               (unsigned long)&init_task) {
+            if (system_process->leader == &init_task && system_process->linked) {
+                system_object = whisky_object_get(system_process->native_object);
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&whisky_nt_process_lock, flags);
+        if (system_object)
+            eprocess = system_object->native_body;
     }
     if (!eprocess)
         goto out;
@@ -31549,8 +32938,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_PsUpdateComponentPower(
     (void)operation;
     (void)amount;
 out:
-    if (system_process)
-        whisky_process_put(system_process);
+    whisky_object_put(system_object);
 }
 
 #define WHISKY_NT_ETW_REGISTRATION_FLAG_CLASS_3 0x0200U
@@ -31672,6 +33060,8 @@ struct whisky_nt_timer2_state {
 
 struct whisky_nt_legacy_timer_state {
     struct list_head node;
+    refcount_t refs;
+    bool retired;
     spinlock_t lock;
     struct hrtimer host_timer;
     void *timer_object;
@@ -31812,7 +33202,9 @@ static void whisky_etw_provider_free(struct whisky_etw_provider *provider)
     if (provider->owner)
         whisky_image_put(provider->owner);
     kfree(provider->traits);
-    kfree(provider);
+    /* Only the inline immutable provider_id is consumed under RCU.
+     * All callback, image and traits accesses require separate ownership. */
+    kfree_rcu(provider, rcu);
 }
 
 static void whisky_etw_cleanup_image(struct whisky_nt_image *image)
@@ -32717,6 +34109,28 @@ whisky_nt_RtlQueryFeatureConfigurationChangeStamp(void)
     return atomic64_read(&whisky_feature_configuration_change_stamp);
 }
 
+struct whisky_nt_feature_usage_report {
+    u32 feature_id;
+    u16 reporting_kind;
+    u16 reporting_options;
+};
+static_assert(sizeof(struct whisky_nt_feature_usage_report) == 8);
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlNotifyFeatureUsage(
+    const void *feature_usage_report)
+{
+    struct whisky_nt_feature_usage_report report;
+
+    if (!feature_usage_report)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (copy_from_kernel_nofault(&report, feature_usage_report,
+                                 sizeof(report)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+
+    /* Usage notifications do not change feature configuration. */
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
 enum whisky_rtl_generic_compare {
     WHISKY_RTL_GENERIC_LESS = 0,
     WHISKY_RTL_GENERIC_GREATER = 1,
@@ -33173,22 +34587,70 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EtwUnregister(u64 registration_handle)
     return status;
 }
 
-/* EtwWriteEx consumes no event data on the disabled path. Check for a live
- * registration without dereferencing the XArray result after lookup. */
-static u32 whisky_etw_write_status(u64 registration_handle)
+static atomic64_t whisky_etw_sequence = ATOMIC64_INIT(0);
+
+struct whisky_etw_record;
+static void whisky_etw_fragment(u64 sequence, const struct whisky_etw_record *event,
+                                u32 offset, u32 length);
+static u64 whisky_etw_next_sequence(void)
 {
-    return xa_load(&whisky_etw_providers, registration_handle) ?
-        WHISKY_NT_STATUS_SUCCESS : WHISKY_NT_STATUS_INVALID_HANDLE;
+    return atomic64_inc_return(&whisky_etw_sequence);
+}
+
+static void *whisky_etw_alloc(size_t length)
+{
+    return kmalloc(length, GFP_ATOMIC | __GFP_NOWARN);
+}
+#define whisky_etw_free kfree
+#define whisky_etw_read copy_from_kernel_nofault
+#include "whisky_etw_capture.h"
+#undef whisky_etw_read
+#undef whisky_etw_free
+
+static void whisky_etw_fragment(u64 sequence, const struct whisky_etw_record *event,
+                                u32 offset, u32 length)
+{
+    trace_whisky_etw(sequence, event->provider, event->descriptor,
+                     event->activity, event->related, event->supplied,
+                     event->count, event->length, offset,
+                     event->bytes + offset, length);
+}
+
+/* A tracepoint subscriber observes all registered providers. Snapshot only
+ * the immutable GUID under RCU. Interrupt-time writers cannot take the
+ * XArray lock because they can interrupt an insertion or removal.
+ * Disabled writes must not touch any caller descriptor or payload. */
+static u32 whisky_etw_write(u64 handle, const void *descriptor,
+                            const void *activity, const void *related,
+                            u32 count, const void *data)
+{
+    struct whisky_etw_provider *provider;
+    u8 guid[16];
+    u32 status;
+
+    if (!trace_whisky_etw_enabled())
+        return xa_load(&whisky_etw_providers, handle) ?
+            WHISKY_NT_STATUS_SUCCESS : WHISKY_NT_STATUS_INVALID_HANDLE;
+    rcu_read_lock();
+    provider = xa_load(&whisky_etw_providers, handle);
+    if (!provider) {
+        rcu_read_unlock();
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    }
+    memcpy(guid, provider->provider_id, sizeof(guid));
+    rcu_read_unlock();
+    whisky_nt_xstate_suspend();
+    status = whisky_etw_capture(guid, descriptor, activity, related, count, data);
+    whisky_nt_xstate_resume();
+    return status;
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwWrite(
     u64 registration_handle, const void *event_descriptor,
-    u32 data_descriptor_count, const void *data_descriptors)
+    const void *activity_id, u32 data_descriptor_count, const void *data_descriptors)
 {
-    (void)event_descriptor;
-    (void)data_descriptor_count;
-    (void)data_descriptors;
-    return whisky_etw_write_status(registration_handle);
+    return whisky_etw_write(registration_handle, event_descriptor, activity_id,
+                            NULL, data_descriptor_count, data_descriptors);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwWriteTransfer(
@@ -33196,35 +34658,19 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EtwWriteTransfer(
     const void *activity_id, const void *related_activity_id,
     u32 data_descriptor_count, const void *data_descriptors)
 {
-    (void)event_descriptor;
-    (void)activity_id;
-    (void)related_activity_id;
-    (void)data_descriptor_count;
-    (void)data_descriptors;
-    return whisky_etw_write_status(registration_handle);
+    return whisky_etw_write(registration_handle, event_descriptor, activity_id,
+                            related_activity_id, data_descriptor_count, data_descriptors);
 }
 
-/* No ETW logger sessions are active in Whisky's cold-boot model. Match the
- * target's disabled-provider result after validating the descriptor that the
- * native implementation inspects for level and keyword filtering. */
 static u8 WHISKY_NT_MS_ABI whisky_nt_EtwEventEnabled(
     u64 registration_handle, const void *event_descriptor)
 {
-    struct {
-        u16 id;
-        u8 version;
-        u8 channel;
-        u8 level;
-        u8 opcode;
-        u16 task;
-        u64 keyword;
-    } descriptor;
+    u8 descriptor[16];
 
-    if (!registration_handle || !event_descriptor ||
-        copy_from_kernel_nofault(&descriptor, event_descriptor,
-                                 sizeof(descriptor)))
-        return 0;
-    return 0;
+    return trace_whisky_etw_enabled() && registration_handle &&
+           xa_load(&whisky_etw_providers, registration_handle) &&
+           event_descriptor && !copy_from_kernel_nofault(
+               descriptor, event_descriptor, sizeof(descriptor));
 }
 
 static bool whisky_etw_traits_valid(const u8 *traits, u32 length)
@@ -33939,6 +35385,26 @@ static void *WHISKY_NT_MS_ABI whisky_nt_ExpInterlockedPopEntrySList(
     return entry;
 }
 
+static void *WHISKY_NT_MS_ABI whisky_nt_ExpInterlockedFlushSList(
+    void *list_head)
+{
+    struct whisky_nt_slist_header *head = list_head;
+    u64 header, next;
+
+    if (!head || ((unsigned long)head & 0xf))
+        whisky_nt_bugcheck(0xA, (unsigned long)head);
+    for (;;) {
+        u64 replacement;
+
+        header = READ_ONCE(head->sequence_and_depth);
+        next = READ_ONCE(head->next_entry);
+        replacement = (header & ~0xffffULL) + 0x10000ULL;
+        if (whisky_nt_slist_compare_exchange(head, &header, &next,
+                                             replacement, 0))
+            return (void *)(unsigned long)(next & ~0xfULL);
+    }
+}
+
 static bool whisky_nt_slist_push_bounded(
     struct whisky_nt_slist_header *head, void *entry, u16 maximum_depth)
 {
@@ -34572,6 +36038,193 @@ out:
     return status;
 }
 
+#ifdef CONFIG_EFI
+static u32 whisky_nt_efi_status(efi_status_t status)
+{
+    switch (status) {
+    case EFI_SUCCESS:
+        return WHISKY_NT_STATUS_SUCCESS;
+    case EFI_LOAD_ERROR:
+        return 0xc000026cU; /* STATUS_DRIVER_UNABLE_TO_LOAD */
+    case EFI_INVALID_PARAMETER:
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    case EFI_UNSUPPORTED:
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    case EFI_BAD_BUFFER_SIZE:
+        return 0xc0000206U; /* STATUS_INVALID_BUFFER_SIZE */
+    case EFI_BUFFER_TOO_SMALL:
+        return WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+    case EFI_NOT_READY:
+        return WHISKY_NT_STATUS_DEVICE_NOT_READY;
+    case EFI_DEVICE_ERROR:
+        return 0xc0000185U; /* STATUS_IO_DEVICE_ERROR */
+    case EFI_WRITE_PROTECTED:
+        return 0xc00000a2U; /* STATUS_MEDIA_WRITE_PROTECTED */
+    case EFI_OUT_OF_RESOURCES:
+        return 0xc0000454U; /* STATUS_INSUFFICIENT_NVRAM_RESOURCES */
+    case EFI_NOT_FOUND:
+        return 0xc0000100U; /* STATUS_VARIABLE_NOT_FOUND */
+    case EFI_ACCESS_DENIED:
+    case EFI_SECURITY_VIOLATION:
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    case EFI_TIMEOUT:
+        return 0xc00000b5U; /* STATUS_IO_TIMEOUT */
+    case EFI_ABORTED:
+        return 0xc0000240U; /* STATUS_REQUEST_ABORTED */
+    default:
+        return WHISKY_NT_STATUS_UNSUCCESSFUL;
+    }
+}
+
+static u32 whisky_nt_efi_query_gate(unsigned int service)
+{
+    if (!efi_enabled(EFI_RUNTIME_SERVICES) || !efivar_is_available())
+        return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
+    if (whisky_nt_ExGetPreviousMode())
+        return WHISKY_NT_STATUS_PRIVILEGE_NOT_HELD;
+    if (!efi_rt_services_supported(service))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (whisky_nt_read_cr8() >= 2 || irqs_disabled())
+        return WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 whisky_nt_copy_efi_name(efi_char16_t *name, const u16 *source)
+{
+    for (unsigned int i = 0; i < 256; ++i) {
+        if (copy_from_kernel_nofault(&name[i], &source[i], sizeof(name[i])))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        if (!name[i])
+            return WHISKY_NT_STATUS_SUCCESS;
+    }
+    return WHISKY_NT_STATUS_INVALID_PARAMETER;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtGetEnvironmentVariableEx(
+    const u16 *variable_name, const efi_guid_t *vendor, void *value,
+    u32 *value_size, u32 *attributes)
+{
+    efi_char16_t name[256];
+    efi_guid_t guid;
+    unsigned long length = 0, allocation_size = 0;
+    void *data = NULL;
+    u32 returned_attributes = 0xdeadbeef;
+    u32 capacity, returned_length;
+    u32 status;
+    efi_status_t firmware_status;
+    bool report_length;
+    u8 probe_data;
+
+    status = whisky_nt_efi_query_gate(EFI_RT_SUPPORTED_GET_VARIABLE);
+    if (status)
+        return status;
+    status = whisky_nt_copy_efi_name(name, variable_name);
+    if (status)
+        return status;
+    if (copy_from_kernel_nofault(&guid, vendor, sizeof(guid)) ||
+        copy_from_kernel_nofault(&capacity, value_size, sizeof(capacity)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (capacity && !value)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+
+    whisky_nt_xstate_suspend();
+    if (efivar_lock()) {
+        status = WHISKY_NT_STATUS_DEVICE_NOT_READY;
+        goto out;
+    }
+    /* Keep the firmware-facing probe pointer valid even for a zero-capacity
+     * caller. Some efivar backends reject or dereference a NULL data pointer
+     * during GetVariable probing. */
+    probe_data = 0;
+    firmware_status = efivar_get_variable(name, &guid, &returned_attributes,
+                                          &length, &probe_data);
+    if (firmware_status == EFI_BUFFER_TOO_SMALL && length && length <= capacity) {
+        allocation_size = length;
+        data = kvmalloc(allocation_size, GFP_KERNEL);
+        if (!data) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            efivar_unlock();
+            goto out;
+        }
+        firmware_status = efivar_get_variable(name, &guid, &returned_attributes,
+                                              &length, data);
+    }
+    efivar_unlock();
+
+    status = whisky_nt_efi_status(firmware_status);
+    report_length = firmware_status == EFI_SUCCESS ||
+                    firmware_status == EFI_BUFFER_TOO_SMALL ||
+                    (data && length != allocation_size);
+    if (firmware_status == EFI_SUCCESS && length > allocation_size) {
+        status = WHISKY_NT_STATUS_UNSUCCESSFUL;
+        goto out;
+    }
+    if (report_length && length > U32_MAX) {
+        status = WHISKY_NT_STATUS_INTEGER_OVERFLOW;
+        goto out;
+    }
+    returned_length = length;
+    if ((firmware_status == EFI_SUCCESS && length &&
+         whisky_copy_to_kernel_nofault(value, data, length)) ||
+        (report_length &&
+         whisky_copy_to_kernel_nofault(value_size, &returned_length,
+                                       sizeof(returned_length))) ||
+        (attributes && whisky_copy_to_kernel_nofault(attributes,
+                         &returned_attributes, sizeof(returned_attributes))))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+out:
+    kvfree(data);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtQueryEnvironmentVariableInfoEx(
+    u32 attributes, u64 *storage, u64 *remaining, u64 *maximum)
+{
+    u64 total_size, remaining_size, variable_size;
+    u32 status;
+
+    status = whisky_nt_efi_query_gate(EFI_RT_SUPPORTED_QUERY_VARIABLE_INFO);
+    if (status)
+        return status;
+    if (!(attributes & EFI_VARIABLE_NON_VOLATILE))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+
+    whisky_nt_xstate_suspend();
+    if (efivar_lock()) {
+        status = WHISKY_NT_STATUS_DEVICE_NOT_READY;
+    } else {
+        status = whisky_nt_efi_status(efivar_query_variable_info(
+            attributes | EFI_VARIABLE_BOOTSERVICE_ACCESS |
+            EFI_VARIABLE_RUNTIME_ACCESS, &total_size, &remaining_size,
+            &variable_size));
+        efivar_unlock();
+    }
+    if (!status &&
+        (whisky_copy_to_kernel_nofault(storage, &total_size, sizeof(total_size)) ||
+         whisky_copy_to_kernel_nofault(remaining, &remaining_size,
+                                       sizeof(remaining_size)) ||
+         whisky_copy_to_kernel_nofault(maximum, &variable_size,
+                                       sizeof(variable_size))))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    whisky_nt_xstate_resume();
+    return status;
+}
+#else
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtGetEnvironmentVariableEx(
+    const u16 *variable_name, const efi_guid_t *vendor, void *value,
+    u32 *value_size, u32 *attributes)
+{
+    return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_NtQueryEnvironmentVariableInfoEx(
+    u32 attributes, u64 *storage, u64 *remaining, u64 *maximum)
+{
+    return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
+}
+#endif
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_NtQuerySystemInformation(
     u32 information_class, void *buffer, u32 buffer_length,
     u32 *return_length)
@@ -35102,17 +36755,24 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_RtlPrefixUnicodeString(
     return 1;
 }
 
+static u8 whisky_nt_process_is_32bit(void *process);
+
+/* 19045.2965 +0x3640e0. Creation is independent of the current TEB.
+ * All other controls test eligibility before dispatching the operation.
+ * The TEB belongs to the calling task and may fault on either access. */
 static u32 WHISKY_NT_MS_ABI whisky_nt_EtwActivityIdControl(
     u32 control_code, void *activity_id)
 {
     struct whisky_task_context *context;
+    struct whisky_nt_ethread_layout *thread;
+    u8 __user *teb, *slot;
+    unsigned long offset;
     u8 old_id[16], new_id[16];
-    unsigned long flags;
     u32 status;
 
-    if (!activity_id)
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
     if (control_code == 3) {
+        if (!activity_id)
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
         status = whisky_nt_ExUuidCreate(new_id);
         if ((s32)status < 0)
             return status;
@@ -35120,37 +36780,55 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EtwActivityIdControl(
                                               sizeof(new_id)) ?
                WHISKY_NT_STATUS_ACCESS_VIOLATION : WHISKY_NT_STATUS_SUCCESS;
     }
-    if (control_code != 1 && control_code != 2 && control_code != 4 &&
-        control_code != 5)
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+
+    static_assert(offsetof(struct whisky_nt_kthread_layout, apc_state.process) == 0xb8);
+    static_assert(offsetof(struct whisky_nt_eprocess_layout, wow64_process) == 0x580);
     context = whisky_find_task_context_get(current);
     if (!context)
         return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    thread = context->thread_object ? context->thread_object->native_body : NULL;
+    status = WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!thread || (READ_ONCE(thread->tcb.misc_flags) & BIT(10)) ||
+        READ_ONCE(thread->tcb.apc_state_index) == 1)
+        goto out;
+    teb = READ_ONCE(thread->tcb.teb);
+    if (!teb)
+        goto out;
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!activity_id || (control_code != 1 && control_code != 2 &&
+                         control_code != 4 && control_code != 5))
+        goto out;
+
+    offset = whisky_nt_process_is_32bit(READ_ONCE(thread->tcb.apc_state.process)) ?
+             0x2f50 : 0x1710;
+    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!current->mm || !access_ok(teb, offset + sizeof(old_id)))
+        goto out;
+    slot = teb + offset;
+    if (control_code != 2 &&
+        copy_from_user_nofault(old_id, slot, sizeof(old_id)))
+        goto out;
     if ((control_code == 2 || control_code == 4) &&
-        copy_from_kernel_nofault(new_id, activity_id, sizeof(new_id))) {
-        whisky_context_put(context);
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    }
+        copy_from_kernel_nofault(new_id, activity_id, sizeof(new_id)))
+        goto out;
+    /* CREATE_SET returns the previous ID before it changes the slot.
+     * GET_SET writes the replacement before returning the previous ID. */
     if (control_code == 5) {
+        if (whisky_copy_to_kernel_nofault(activity_id, old_id, sizeof(old_id)))
+            goto out;
         status = whisky_nt_ExUuidCreate(new_id);
-        if ((s32)status < 0) {
-            whisky_context_put(context);
-            return status;
-        }
+        if ((s32)status < 0)
+            goto out;
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
     }
-    spin_lock_irqsave(&context->activity_lock, flags);
-    memcpy(old_id, context->activity_id, sizeof(old_id));
-    if (control_code == 2 || control_code == 4 || control_code == 5) {
-        memcpy(context->activity_id, new_id, sizeof(new_id));
-        context->activity_id_set = true;
-    }
-    spin_unlock_irqrestore(&context->activity_lock, flags);
-    if (control_code == 1 || control_code == 4 || control_code == 5)
-        status = whisky_copy_to_kernel_nofault(activity_id, old_id,
-                                               sizeof(old_id)) ?
-                 WHISKY_NT_STATUS_ACCESS_VIOLATION : WHISKY_NT_STATUS_SUCCESS;
-    else
-        status = WHISKY_NT_STATUS_SUCCESS;
+    if (control_code != 1 &&
+        copy_to_user_nofault(slot, new_id, sizeof(new_id)))
+        goto out;
+    if ((control_code == 1 || control_code == 4) &&
+        whisky_copy_to_kernel_nofault(activity_id, old_id, sizeof(old_id)))
+        goto out;
+    status = WHISKY_NT_STATUS_SUCCESS;
+out:
     whisky_context_put(context);
     return status;
 }
@@ -35362,7 +37040,8 @@ static struct whisky_nt_irp_extension_layout *whisky_irp_get_extension(
     memset(candidate, 0, 0x50);
     candidate->extension_flags = 1;
     candidate->types_allocated = (u16)(1U << type);
-    if (extension && (allocation_flags & 0x80)) {
+    /* A compact all-zero extension still occupies type 2. */
+    if (allocation_flags & 0x80) {
         if (copy_from_kernel_nofault(&compact_code,
                                      (u8 *)irp + 0xc8, sizeof(compact_code))) {
             whisky_nt_pool_free(candidate, 0x58707249, true, 0);
@@ -35547,6 +37226,143 @@ fault:
     whisky_irp_meta_put(destination_meta);
     whisky_nt_raise_access_violation(fault, false);
 }
+
+/* Thread activity is a borrowed GUID pointer in ETHREAD. The caller owns
+ * both the destination and the previously installed activity buffer. */
+static void *WHISKY_NT_MS_ABI whisky_nt_IoGetActivityIdThread(void)
+{
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+
+    return READ_ONCE(thread->activity_id);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoClearActivityIdThread(void *previous)
+{
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+
+    WRITE_ONCE(thread->activity_id, previous);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoPropagateActivityIdToThread(
+    void *irp, void *activity, void **previous)
+{
+    void *old;
+    u32 status = whisky_nt_IoGetActivityIdIrp(irp, activity);
+
+    if (status)
+        return status;
+    old = whisky_nt_IoGetActivityIdThread();
+    whisky_nt_IoClearActivityIdThread(activity);
+    if (whisky_copy_to_kernel_nofault(previous, &old, sizeof(old)))
+        whisky_nt_raise_access_violation(previous, true);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetPagingIoPriority(void *irp)
+{
+    u32 flags;
+
+    if (copy_from_kernel_nofault(&flags, (u8 *)irp + 0x10, sizeof(flags)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0x10, false);
+    if (!(flags & BIT(1)))
+        return 0;
+    return ((flags >> 17) & 7) == 5 ? 2 : 1;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_IoSetHardErrorOrVerifyDevice(
+    void *irp, struct whisky_nt_device_object_layout *device)
+{
+    struct whisky_nt_ethread_layout *requestor;
+
+    if (copy_from_kernel_nofault(&requestor, (u8 *)irp + 0x98, sizeof(requestor)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0x98, false);
+    if (requestor && whisky_copy_to_kernel_nofault(&requestor->device_to_verify,
+                                                   &device, sizeof(device)))
+        whisky_nt_raise_access_violation(&requestor->device_to_verify, true);
+}
+
+#include "whisky_nt_storage_backend.h"
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetIoAttributionHandle(void *irp, u64 *out)
+{
+    struct whisky_nt_irp_extension_layout *extension;
+    u64 value;
+
+    if (!whisky_irp_extension_type_present(irp, 6, NULL))
+        return WHISKY_NT_STATUS_NOT_FOUND;
+    if (copy_from_kernel_nofault(&extension, (u8 *)irp + 0xc8, sizeof(extension)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0xc8, false);
+    if (copy_from_kernel_nofault(&value, &extension->disk_io_attribution_handle,
+                                 sizeof(value)))
+        whisky_nt_raise_access_violation(&extension->disk_io_attribution_handle, false);
+    if (whisky_copy_to_kernel_nofault(out, &value, sizeof(value)))
+        whisky_nt_raise_access_violation(out, true);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoGetGenericIrpExtension(
+    void *irp, void *buffer, u16 size)
+{
+    struct whisky_nt_irp_extension_layout *ext;
+    u8 flags, bytes[4];
+
+    if (size > sizeof(bytes))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!whisky_irp_extension_type_present(irp, 2, NULL))
+        return WHISKY_NT_STATUS_NOT_FOUND;
+    if (copy_from_kernel_nofault(&flags, (u8 *)irp + 0x47, 1))
+        whisky_nt_raise_access_violation((u8 *)irp + 0x47, false);
+    if (flags & 0x80)
+        ext = (void *)((u8 *)irp + 0xc4);
+    else if (copy_from_kernel_nofault(&ext, (u8 *)irp + 0xc8, sizeof(ext)))
+        whisky_nt_raise_access_violation((u8 *)irp + 0xc8, false);
+    if (size && copy_from_kernel_nofault(bytes, ext->generic_extension, size))
+        whisky_nt_raise_access_violation(ext->generic_extension, false);
+    if (size && whisky_copy_to_kernel_nofault(buffer, bytes, size))
+        whisky_nt_raise_access_violation(buffer, true);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetGenericIrpExtension(
+    void *irp, const void *buffer, u16 size, u8 overwrite)
+{
+    struct whisky_nt_irp_extension_layout *ext;
+    struct whisky_nt_irp_meta *meta;
+    u8 bytes[4];
+    u32 status;
+
+    if (size > sizeof(bytes))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!overwrite && whisky_irp_extension_type_present(irp, 2, NULL))
+        return 0xc0000021U; /* STATUS_ALREADY_COMMITTED */
+    if (size && copy_from_kernel_nofault(bytes, buffer, size))
+        whisky_nt_raise_access_violation((void *)buffer, false);
+    meta = whisky_irp_meta_get_or_create(irp, &status);
+    if (!meta)
+        return status;
+    ext = whisky_irp_get_extension(irp, 2, meta, &status);
+    if (ext && size && whisky_copy_to_kernel_nofault(ext->generic_extension, bytes, size)) {
+        whisky_irp_meta_put(meta);
+        whisky_nt_raise_access_violation(ext->generic_extension, true);
+    }
+    whisky_irp_meta_put(meta);
+    return status;
+}
+
+/* The two boolean parameters set independent sticky bits. */
+static void WHISKY_NT_MS_ABI whisky_nt_IoSetStartIoAttributes(
+    void *device, u8 deferred, u8 noncancelable)
+{
+    struct whisky_nt_device_object_extension_layout *extension;
+    u32 mask = (deferred ? BIT(8) : 0) | (noncancelable ? BIT(9) : 0);
+
+    if (!mask)
+        return;
+    if (copy_from_kernel_nofault(&extension, (u8 *)device + 0x138, sizeof(extension)))
+        whisky_nt_raise_access_violation((u8 *)device + 0x138, false);
+    atomic_or(mask, (atomic_t *)&extension->start_io_flags);
+}
+
 
 static bool whisky_irp_propagate_copy(
     void *destination_irp, struct whisky_nt_irp_meta **meta, u32 *status)
@@ -36020,6 +37836,32 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KeQueryActiveProcessorCountEx(
     return active_processors;
 }
 
+static void WHISKY_NT_MS_ABI whisky_nt_KeStackAttachProcess(
+    void *process, void *apc_state)
+{
+    struct whisky_nt_kapc_state_layout *state = apc_state;
+
+    /* Exact 19041.2965 fast path for the process already attached to this
+     * thread. The target records a sentinel and does not switch address space. */
+    if (!state || process != whisky_nt_IoGetCurrentProcess())
+        whisky_nt_bugcheck(5, (unsigned long)process);
+    WRITE_ONCE(state->process,
+               (struct whisky_nt_kprocess_layout *)(unsigned long)1);
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_KeUnstackDetachProcess(void *apc_state)
+{
+    struct whisky_nt_kapc_state_layout *state = apc_state;
+
+    if (!state)
+        whisky_nt_bugcheck(5, 0);
+    /* The exact target returns immediately for the same-process sentinel. */
+    if (READ_ONCE(state->process) ==
+        (struct whisky_nt_kprocess_layout *)(unsigned long)1)
+        return;
+    whisky_nt_bugcheck(5, (unsigned long)state->process);
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentProcessorNumberEx(
     struct whisky_nt_processor_number_layout *processor_number)
 {
@@ -36057,6 +37899,17 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentProcessorNumberEx(
 static u32 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentProcessorNumber(void)
 {
     return whisky_nt_KeGetCurrentProcessorNumberEx(NULL);
+}
+
+static u16 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentNodeNumber(void)
+{
+    unsigned int cpu = get_cpu();
+    struct whisky_nt_kprcb_layout *bank = this_cpu_read(whisky_nt_prcb_bank);
+    struct whisky_nt_knode_prefix *node = bank ? READ_ONCE(bank->parent_node) : NULL;
+    u16 number = node ? READ_ONCE(node->number) : cpu_to_node(cpu);
+
+    put_cpu();
+    return number;
 }
 
 /* The exact target has 0x500 persistent processor-index map entries.
@@ -36684,6 +38537,20 @@ whisky_nt_legacy_timer_find_locked(void *timer)
     return NULL;
 }
 
+/* The registry owns one reference through host callback cancellation.
+ * Set, cancel and reinitialization may finish after the entry is unlinked.
+ * Keep the execution image pinned until those operations have drained. */
+static void whisky_nt_legacy_timer_put(struct whisky_nt_legacy_timer_state *state)
+{
+    if (!refcount_dec_and_test(&state->refs))
+        return;
+    if (state->owner_image) {
+        atomic_dec(&state->owner_image->execution_users);
+        whisky_image_put(state->owner_image);
+    }
+    kfree(state);
+}
+
 static struct whisky_nt_legacy_timer_state *
 whisky_nt_legacy_timer_get(void *timer, bool create)
 {
@@ -36695,6 +38562,8 @@ whisky_nt_legacy_timer_get(void *timer, bool create)
         return NULL;
     spin_lock_irqsave(&whisky_nt_legacy_timer_lock, flags);
     state = whisky_nt_legacy_timer_find_locked(timer);
+    if (state)
+        refcount_inc(&state->refs);
     spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
     if (state || !create)
         return state;
@@ -36715,10 +38584,12 @@ whisky_nt_legacy_timer_get(void *timer, bool create)
     if (!state) {
         if (owner)
             atomic_inc(&owner->execution_users);
+        refcount_set(&created->refs, 1);
         list_add_tail(&created->node, &whisky_nt_legacy_timer_states);
         state = created;
         created = NULL;
     }
+    refcount_inc(&state->refs);
     spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
     if (created) {
         whisky_image_put(created->owner_image);
@@ -36819,41 +38690,48 @@ static enum hrtimer_restart whisky_nt_legacy_timer_expired(
 {
     struct whisky_nt_legacy_timer_state *state =
         container_of(timer, struct whisky_nt_legacy_timer_state, host_timer);
-    struct whisky_nt_ktimer_layout *nt_timer = state->timer_object;
+    struct whisky_nt_ktimer_layout *nt_timer;
+    wait_queue_head_t *waiters;
     unsigned long flags;
-    u32 period_ms;
-    u64 tolerable_delay_ns;
     void *dpc;
     bool rearm;
 
     spin_lock_irqsave(&state->lock, flags);
-    rearm = state->armed && state->period_ms;
-    period_ms = state->period_ms;
-    tolerable_delay_ns = state->tolerable_delay_ns;
+    /* Cancel can win after the host dequeues a timer but before this
+     * callback acquires the lock. It then owns the last guest access. */
+    if (!state->armed || hrtimer_is_queued(timer)) {
+        /* A concurrent set may already have requeued this host timer.
+         * The outgoing callback must not consume the new deadline. */
+        spin_unlock_irqrestore(&state->lock, flags);
+        return HRTIMER_NORESTART;
+    }
+    nt_timer = state->timer_object;
+    waiters = whisky_nt_event_wait_queue(
+        (struct whisky_nt_dispatch_event *)&nt_timer->header);
     dpc = state->dpc;
-    if (!rearm) {
+    rearm = state->period_ms != 0;
+    if (rearm) {
+        /* Finish all periodic updates before publishing the signal. */
+        hrtimer_set_expires(timer, hrtimer_get_softexpires(timer));
+        hrtimer_forward_now(timer, ms_to_ktime(state->period_ms));
+        hrtimer_set_expires_range_ns(timer, hrtimer_get_expires(timer),
+                                     state->tolerable_delay_ns);
+        WRITE_ONCE(nt_timer->due_time.quad_part,
+                   div_u64((u64)hrtimer_get_softexpires(timer), 100));
+    } else {
         state->armed = false;
-        state->period_ms = 0;
+        state->dpc = NULL;
         state->tolerable_delay_ns = 0;
         WRITE_ONCE(nt_timer->header.type,
                    READ_ONCE(nt_timer->header.type) & ~0x80U);
     }
+    /* A waiter may immediately reuse one-shot storage. */
     WRITE_ONCE(nt_timer->header.signal_state, 1);
     spin_unlock_irqrestore(&state->lock, flags);
-
-    wake_up_all(whisky_nt_event_wait_queue(
-        (struct whisky_nt_dispatch_event *)&nt_timer->header));
+    wake_up_all(waiters);
     if (dpc)
         whisky_nt_dpc_insert(dpc, NULL, NULL);
-    if (!rearm)
-        return HRTIMER_NORESTART;
-    hrtimer_set_expires(timer, hrtimer_get_softexpires(timer));
-    hrtimer_forward_now(timer, ms_to_ktime(period_ms));
-    hrtimer_set_expires_range_ns(timer, hrtimer_get_expires(timer),
-                                 tolerable_delay_ns);
-    WRITE_ONCE(nt_timer->due_time.quad_part,
-               div_u64((u64)hrtimer_get_softexpires(timer), 100));
-    return HRTIMER_RESTART;
+    return rearm ? HRTIMER_RESTART : HRTIMER_NORESTART;
 }
 
 static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimerEx(
@@ -36870,7 +38748,11 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimerEx(
         spin_lock_irqsave(&whisky_nt_legacy_timer_lock, flags);
         state = whisky_nt_legacy_timer_find_locked(timer);
         if (state) {
+            /* Reinitializing the same bytes starts a new ownership lifetime.
+             * Take the list reference and remove the old identity first. */
+            list_del_init(&state->node);
             spin_lock(&state->lock);
+            state->retired = true;
             state->armed = false;
             state->dpc = NULL;
             state->period_ms = 0;
@@ -36878,8 +38760,10 @@ static void WHISKY_NT_MS_ABI whisky_nt_KeInitializeTimerEx(
             spin_unlock(&state->lock);
         }
         spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
-        if (state)
+        if (state) {
             whisky_nt_legacy_timer_cancel_host(state);
+            whisky_nt_legacy_timer_put(state);
+        }
     }
     WRITE_ONCE(*(u64 *)timer, 0);
     WRITE_ONCE(*(u8 *)timer, 8 + timer_type);
@@ -36949,6 +38833,11 @@ static u8 whisky_nt_legacy_timer_set(
     if (!state)
         return 0;
     spin_lock_irqsave(&state->lock, flags);
+    if (state->retired) {
+        spin_unlock_irqrestore(&state->lock, flags);
+        whisky_nt_legacy_timer_put(state);
+        return 0;
+    }
     was_armed = state->armed;
     state->armed = arm_timer;
     state->dpc = dpc;
@@ -36972,6 +38861,7 @@ static u8 whisky_nt_legacy_timer_set(
     spin_unlock_irqrestore(&state->lock, flags);
     if (!arm_timer)
         whisky_nt_legacy_timer_cancel_host(state);
+    whisky_nt_legacy_timer_put(state);
     return was_armed;
 }
 
@@ -37008,6 +38898,7 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer(void *timer)
     spin_lock_irqsave(&whisky_nt_legacy_timer_lock, flags);
     state = whisky_nt_legacy_timer_find_locked(timer);
     if (state) {
+        refcount_inc(&state->refs);
         spin_lock(&state->lock);
         was_armed = state->armed;
         state->armed = false;
@@ -37019,8 +38910,10 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeCancelTimer(void *timer)
         spin_unlock(&state->lock);
     }
     spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
-    if (state)
+    if (state) {
         whisky_nt_legacy_timer_cancel_host(state);
+        whisky_nt_legacy_timer_put(state);
+    }
     return was_armed;
 }
 
@@ -37049,31 +38942,29 @@ static void whisky_nt_legacy_timer_cleanup_image(struct whisky_nt_image *image)
 
     spin_lock_irqsave(&whisky_nt_legacy_timer_lock, flags);
     list_for_each_entry_safe(state, next, &whisky_nt_legacy_timer_states, node) {
+        struct whisky_nt_ktimer_layout *nt_timer;
+
         if (image && state->owner_image != image)
             continue;
-        list_del_init(&state->node);
-        list_add_tail(&state->node, &retired);
-    }
-    spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
-    list_for_each_entry_safe(state, next, &retired, node) {
-        struct whisky_nt_ktimer_layout *nt_timer = state->timer_object;
-        unsigned long timer_flags;
-
-        list_del_init(&state->node);
-        spin_lock_irqsave(&state->lock, timer_flags);
+        spin_lock(&state->lock);
+        state->retired = true;
+        if (state->armed) {
+            nt_timer = state->timer_object;
+            WRITE_ONCE(nt_timer->header.type,
+                       READ_ONCE(nt_timer->header.type) & ~0x80U);
+        }
         state->armed = false;
         state->dpc = NULL;
         state->period_ms = 0;
         state->tolerable_delay_ns = 0;
-        WRITE_ONCE(nt_timer->header.type,
-                   READ_ONCE(nt_timer->header.type) & ~0x80U);
-        spin_unlock_irqrestore(&state->lock, timer_flags);
+        list_move_tail(&state->node, &retired);
+        spin_unlock(&state->lock);
+    }
+    spin_unlock_irqrestore(&whisky_nt_legacy_timer_lock, flags);
+    list_for_each_entry_safe(state, next, &retired, node) {
+        list_del_init(&state->node);
         hrtimer_cancel(&state->host_timer);
-        if (state->owner_image) {
-            atomic_dec(&state->owner_image->execution_users);
-            whisky_image_put(state->owner_image);
-        }
-        kfree(state);
+        whisky_nt_legacy_timer_put(state);
     }
 }
 
@@ -37567,6 +39458,340 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_EmClientQueryRuleState(
     return status;
 }
 
+/* The source table at 19045.2965 RVA cdaf98 is distinct from the
+ * provider callbacks at cf44c0. WheapAddErrorSource assigns an ID even
+ * when several descriptors share the same type. The returned descriptor
+ * is borrowed, writable storage, with no matching release API. Keep nodes
+ * linked until all driver callers have drained at module shutdown. */
+struct whisky_whea_descriptor {
+    u32 length;
+    u32 version;
+    u32 type;
+    u32 state;
+    u32 raw_data_length;
+    u32 records;
+    u32 sections;
+    u32 source_id;
+    u8 payload[0x3cc - 0x20];
+};
+
+struct whisky_whea_source {
+    struct list_head link;
+    u8 reserved[0x1c - sizeof(struct list_head)];
+    u32 record_count;
+    u8 to_type[8];
+    u32 type;
+    u32 stride;
+    void *records;
+    void *context;
+    u32 sections;
+    u32 section_length;
+    struct whisky_nt_image *provider;
+    u64 padding;
+    u8 excluded;
+    u8 pad[3];
+    atomic_t users;
+    struct whisky_whea_descriptor descriptor;
+};
+
+static_assert(offsetof(struct whisky_whea_source, record_count) == 0x1c);
+static_assert(offsetof(struct whisky_whea_source, users) == 0x5c);
+static_assert(offsetof(struct whisky_whea_source, section_length) == 0x44);
+static DECLARE_WAIT_QUEUE_HEAD(whisky_whea_drain);
+static struct whisky_nt_image *whisky_whea_provider;
+static struct task_struct *whisky_whea_callback_task;
+
+/* Shared source table prefix at cdaf98. Nodes stay allocated after
+ * retirement because the guest borrows descriptors without a release. */
+struct whisky_whea_table {
+    u32 signature, count, next_id, reserved;
+    struct list_head sources;
+};
+static struct whisky_whea_table whisky_whea_table = {
+    .signature = 0x4c424154,
+    .sources = LIST_HEAD_INIT(whisky_whea_table.sources),
+};
+
+/* +a61868 and +a61d75. Processor slots live for the module lifetime.
+ * The IRQ callback only schedules the passive report consumer. */
+struct whisky_whea_cpu {
+    u32 number, reserved;
+    struct whisky_whea_table *table;
+    struct list_head *queue;
+};
+static_assert(sizeof(struct whisky_whea_cpu) == 0x18);
+static_assert(offsetof(struct whisky_whea_table, sources) == 0x10);
+static DEFINE_PER_CPU(struct whisky_whea_cpu, whisky_whea_cpu_info);
+static LIST_HEAD(whisky_whea_work);
+
+static void whisky_whea_route_processors(bool attach, bool ready)
+{
+    unsigned int cpu;
+
+    for_each_possible_cpu(cpu) {
+        struct whisky_nt_kprcb_layout *bank = per_cpu(whisky_nt_prcb_bank, cpu);
+        struct whisky_whea_cpu *info = &per_cpu(whisky_whea_cpu_info, cpu);
+
+        if (!attach)
+            WRITE_ONCE(bank->whea, NULL);
+        info->number = cpu;
+        WRITE_ONCE(info->queue, ready ? &whisky_whea_work : NULL);
+        smp_store_release(&info->table, ready ? &whisky_whea_table : NULL);
+        if (attach)
+            smp_store_release(&bank->whea, info);
+    }
+}
+
+static DEFINE_MUTEX(whisky_whea_discovery_lock);
+static bool whisky_whea_ready;
+
+static_assert(sizeof(struct whisky_whea_descriptor) == 0x3cc);
+static_assert(offsetof(struct whisky_whea_source, excluded) == 0x58);
+static_assert(offsetof(struct whisky_whea_source, descriptor) == 0x60);
+static_assert(offsetof(struct whisky_whea_source, descriptor.state) == 0x6c);
+static_assert(offsetof(struct whisky_whea_source, descriptor.source_id) == 0x7c);
+static_assert(sizeof(struct whisky_whea_source) == 0x430);
+
+static u64 whisky_whea_next_id;
+
+/* Discovery assigns an ID before activation. Unconfigured sources
+ * remain excluded until a matching provider registers its callbacks. */
+static struct whisky_whea_source *
+whisky_whea_publish_source(const struct whisky_whea_descriptor *descriptor)
+{
+    struct whisky_whea_source *source;
+
+    lockdep_assert_held(&whisky_nt_whea_error_source_lock);
+    if (!descriptor || descriptor->length != sizeof(*descriptor) ||
+        descriptor->type >= ARRAY_SIZE(whisky_nt_whea_error_sources) ||
+        whisky_whea_next_id > U32_MAX)
+        return NULL;
+    source = kzalloc(sizeof(*source), GFP_KERNEL);
+    if (!source)
+        return NULL;
+    source->descriptor = *descriptor;
+    source->type = descriptor->type;
+    source->provider = whisky_whea_provider;
+    source->excluded = 1;
+    atomic_set(&source->users, INT_MIN);
+    source->descriptor.source_id = (u32)whisky_whea_next_id++;
+    list_add_tail_rcu(&source->link, &whisky_whea_table.sources);
+    WRITE_ONCE(whisky_whea_table.count, whisky_whea_table.count + 1);
+    WRITE_ONCE(whisky_whea_table.next_id, (u32)whisky_whea_next_id);
+    return source;
+}
+
+/* WheapGetErrorSourceFunction +3ba5ac and removal +95f7cf. A negative
+ * count closes admission. Existing users finish before storage release. */
+static void whisky_whea_put_report(struct whisky_whea_source *source)
+{
+    if (atomic_dec_return(&source->users) == INT_MIN)
+        wake_up_all(&whisky_whea_drain);
+}
+
+static bool whisky_whea_get_report(struct whisky_whea_source *source)
+{
+    int n = atomic_read(&source->users);
+
+    do {
+        if (n < 0 || n == INT_MAX)
+            return false;
+    } while (!atomic_try_cmpxchg(&source->users, &n, n + 1));
+    if (smp_load_acquire(&source->excluded) ||
+        READ_ONCE(source->descriptor.state) != 2) {
+        whisky_whea_put_report(source);
+        return false;
+    }
+    return true;
+}
+
+extern u32 whisky_call_nt_extension(void *target, unsigned long first,
+    unsigned long second, unsigned long third, unsigned long fourth,
+    unsigned long fifth);
+#include "whisky_whea_reports.h"
+
+static void whisky_whea_close_reports(struct whisky_whea_source *source)
+{
+    WRITE_ONCE(source->excluded, 1);
+    atomic_or(INT_MIN, &source->users);
+    whisky_report_cancel(source);
+    wait_event(whisky_whea_drain, atomic_read(&source->users) == INT_MIN);
+}
+
+static void whisky_whea_retire_source(struct whisky_whea_source *source)
+{
+    lockdep_assert_held(&whisky_nt_whea_error_source_lock);
+    WRITE_ONCE(source->descriptor.state, 4);
+    whisky_whea_close_reports(source);
+    kfree(source->records);
+    source->records = NULL;
+    source->provider = NULL;
+    WRITE_ONCE(source->descriptor.state, 3);
+}
+
+static void whisky_whea_destroy_sources(void)
+{
+    struct whisky_whea_source *source;
+
+    mutex_lock(&whisky_nt_whea_error_source_lock);
+    while (!list_empty(&whisky_whea_table.sources)) {
+        source = list_first_entry(&whisky_whea_table.sources,
+                                  struct whisky_whea_source, link);
+        list_del(&source->link);
+        whisky_whea_retire_source(source);
+        kfree(source);
+    }
+    mutex_unlock(&whisky_nt_whea_error_source_lock);
+}
+
+/* +5b96a0 and +5ba084. New nodes are appended under the configuration
+ * mutex. The backing descriptors outlive RCU readers and driver callers. */
+static void *WHISKY_NT_MS_ABI whisky_nt_WheaGetErrorSource(u32 source_id)
+{
+    struct whisky_whea_source *source;
+    void *result = NULL;
+
+    rcu_read_lock();
+    list_for_each_entry_rcu(source, &whisky_whea_table.sources, link) {
+        if (READ_ONCE(source->descriptor.source_id) != source_id ||
+            !whisky_whea_get_report(source))
+            continue;
+        result = &source->descriptor;
+        whisky_whea_put_report(source);
+        break;
+    }
+    rcu_read_unlock();
+    return result;
+}
+
+/* WheapInitializeErrorRecordWrapper +3ba4c8. Validate both products
+ * before constructing the fixed CPER header and section descriptors. */
+static int whisky_whea_prepare_records(struct whisky_whea_source *source)
+{
+    static const u8 creator[16] = { 0xbd, 0xc4, 0x7, 0xcf, 0x89, 0xb7, 0x18, 0x4e, 0xb3, 0xc4, 0x1f, 0x73, 0x2c, 0xb5, 0x71, 0x31 };
+    const struct whisky_whea_descriptor *d = &source->descriptor;
+    size_t stride, size;
+    u32 i, j;
+
+    if (d->sections > U16_MAX ||
+        check_mul_overflow((size_t)source->section_length + 0x48,
+                           (size_t)d->sections, &size) || size > U32_MAX - 0xaf)
+        return -EINVAL;
+    stride = ALIGN(size + 0xa8, 8);
+    /* Freeze the allocation count independently of the writable PE
+     * descriptor. The last wrapper is an immutable construction template
+     * for both paths and is never part of the high-IRQL free pool. */
+    source->record_count = d->records;
+    if (check_mul_overflow(stride, (size_t)source->record_count, &size) ||
+        (size && check_add_overflow(size, stride, &size)) ||
+        size > KMALLOC_MAX_SIZE)
+        return -EINVAL;
+    source->stride = stride;
+    source->sections = d->sections;
+    if (!size)
+        return 0;
+    source->records = kzalloc(size, GFP_KERNEL | __GFP_NOWARN);
+    if (!source->records)
+        return -ENOMEM;
+    for (i = 0; i <= source->record_count; i++) {
+        u8 *record = (u8 *)source->records + i * stride;
+        u32 offset = 0x80 + 0x48 * d->sections;
+
+        put_unaligned_le32(stride, record + 0x10);
+        put_unaligned_le64((unsigned long)source, record + 0x20);
+        put_unaligned_le32(0x52455043, record + 0x28);
+        put_unaligned_le16(0x210, record + 0x2c);
+        put_unaligned_le32(U32_MAX, record + 0x2e);
+        put_unaligned_le16(d->sections, record + 0x32);
+        put_unaligned_le32(3, record + 0x34);
+        put_unaligned_le32(stride - 0x28, record + 0x3c);
+        memcpy(record + 0x68, creator, sizeof(creator));
+        for (j = 0; j < d->sections; j++) {
+            u8 *section = record + 0xa8 + j * 0x48;
+
+            put_unaligned_le32(offset, section);
+            put_unaligned_le32(source->section_length, section + 4);
+            put_unaligned_le16(0x300, section + 8);
+            offset += source->section_length;
+        }
+    }
+    return 0;
+}
+
+/* +5b93dc keeps deferred sources hidden until the phase-one callback
+ * succeeds. Hold the configuration claims throughout each invocation. */
+static s32 whisky_whea_activate_locked(struct whisky_whea_source *source, u32 phase)
+{
+    struct whisky_nt_whea_error_source *slot =
+        &whisky_nt_whea_error_sources[source->type];
+    struct whisky_whea_descriptor *d = &source->descriptor;
+    unsigned int depth;
+    s32 status;
+
+    lockdep_assert_held(&whisky_nt_whea_error_source_lock);
+    if (!slot->configured || !source->provider || !source->excluded ||
+        d->state != 1 || source->type == 16)
+        return 0;
+    source->section_length = 0;
+    WRITE_ONCE(whisky_whea_callback_task, current);
+    depth = whisky_nt_callback_enter();
+    status = whisky_call_nt_driver_entry(slot->configuration.callbacks[0],
+                                         d, &source->section_length);
+    whisky_nt_callback_leave(depth);
+    WRITE_ONCE(whisky_whea_callback_task, NULL);
+    /* +7a69d6 skips wrapper allocation after a negative correction. */
+    if (status >= 0 && whisky_whea_prepare_records(source)) {
+        pr_warn_ratelimited("whisky_ntmm: WHEA record preparation failed id=%u\n",
+                            d->source_id);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    WRITE_ONCE(d->state, 2);
+    WRITE_ONCE(whisky_whea_callback_task, current);
+    depth = whisky_nt_callback_enter();
+    status = whisky_call_nt_completion(slot->configuration.callbacks[1],
+                                       (void *)(unsigned long)phase, d, source->context);
+    whisky_nt_callback_leave(depth);
+    WRITE_ONCE(whisky_whea_callback_task, NULL);
+    if (status < 0) {
+        WRITE_ONCE(d->state, 1);
+        pr_info("whisky_ntmm: WHEA activation rejected id=%u status=%08x\n",
+                d->source_id, (u32)status);
+        kfree(source->records);
+        source->records = NULL;
+        return status;
+    }
+    atomic_set(&source->users, 0);
+    smp_store_release(&source->excluded, 0);
+    pr_info("whisky_ntmm: WHEA active id=%u type=%u records=%u stride=%u\n",
+            d->source_id, source->type, d->records, source->stride);
+    return 0;
+}
+
+static void whisky_whea_deactivate_locked(struct whisky_whea_source *source,
+                                         bool invoke)
+{
+    struct whisky_nt_whea_error_source *slot =
+        &whisky_nt_whea_error_sources[source->type];
+
+    if (source->excluded || !source->provider)
+        return;
+    WRITE_ONCE(source->descriptor.state, 4);
+    whisky_whea_close_reports(source);
+    if (invoke && slot->configured) {
+        unsigned int depth;
+
+        WRITE_ONCE(whisky_whea_callback_task, current);
+        depth = whisky_nt_callback_enter();
+        whisky_call_nt_ex_work_item(slot->configuration.callbacks[4],
+                                     source->context);
+        whisky_nt_callback_leave(depth);
+        WRITE_ONCE(whisky_whea_callback_task, NULL);
+    }
+    kfree(source->records);
+    source->records = NULL;
+    WRITE_ONCE(source->descriptor.state, 1);
+}
+
 static void whisky_nt_whea_reset_source_locked(
     struct whisky_nt_whea_error_source *source)
 {
@@ -37593,6 +39818,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_WheaConfigureErrorSource(
     if (source_index >= ARRAY_SIZE(whisky_nt_whea_error_sources))
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
 
+    if (READ_ONCE(whisky_whea_callback_task) == current || whisky_report_building())
+        return WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
     whisky_nt_xstate_suspend();
     mutex_lock(&whisky_nt_whea_error_source_lock);
     source = &whisky_nt_whea_error_sources[source_index];
@@ -37622,8 +39849,14 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_WheaConfigureErrorSource(
     source->configuration.source_type = captured.source_type;
     source->configuration.reserved = captured.reserved;
     source->configured = true;
-    /* The target publishes the slot before platform error-source activation.
-     * Its return value remains STATUS_UNSUCCESSFUL until that phase runs. */
+    if (whisky_whea_ready) {
+        struct whisky_whea_source *item;
+
+        list_for_each_entry(item, &whisky_whea_table.sources, link)
+            if (item->type == source_index)
+                whisky_whea_activate_locked(item, 1);
+        status = WHISKY_NT_STATUS_SUCCESS;
+    }
 out:
     mutex_unlock(&whisky_nt_whea_error_source_lock);
     whisky_nt_xstate_resume();
@@ -37635,13 +39868,187 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_WheaUnconfigureErrorSource(u32 source_inde
     if (source_index >= ARRAY_SIZE(whisky_nt_whea_error_sources))
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
 
+    if (READ_ONCE(whisky_whea_callback_task) == current || whisky_report_building())
+        return WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
     whisky_nt_xstate_suspend();
     mutex_lock(&whisky_nt_whea_error_source_lock);
+    struct whisky_whea_source *item;
+
+    list_for_each_entry(item, &whisky_whea_table.sources, link)
+        if (item->type == source_index)
+            whisky_whea_deactivate_locked(item, true);
     whisky_nt_whea_reset_source_locked(&whisky_nt_whea_error_sources[source_index]);
     mutex_unlock(&whisky_nt_whea_error_source_lock);
     whisky_nt_xstate_resume();
     /* Windows leaves this status unchanged after restoring the default slot. */
     return WHISKY_NT_STATUS_UNSUCCESSFUL;
+}
+
+#include "whisky_whea_early.h"
+static DEFINE_SPINLOCK(whisky_whea_early_lock);
+static struct whisky_whea_early whisky_whea_pending;
+
+/* This optional diagnostic observer is independent of the Windows
+ * security logger. Use the WHEA provider and EVENT_WHEA_LOG_ENTRY bytes
+ * from the reference image at RVAs d760 and d780. */
+static bool whisky_whea_observer;
+static DEFINE_MUTEX(whisky_whea_observer_lock);
+
+static void whisky_whea_etw(void *context, const u32 fields[5],
+                            const void *record, u32 length)
+{
+    static const u8 provider[16] = {
+        0x79,0x35,0x56,0x7b,0xc8,0x53,0xe7,0x44,
+        0x82,0x36,0x0f,0x87,0xb9,0xfe,0x65,0x94
+    };
+    static const u8 descriptor[16] = {
+        0x2a,0,0,0x11,4,0,0,0,0,4,0,0,0,0,0,0x20
+    };
+    struct whisky_etw_data items[6] = {};
+    unsigned int i;
+    u32 status;
+
+    if (!trace_whisky_etw_enabled())
+        return;
+    for (i = 0; i < 5; ++i) {
+        items[i].address = (u64)&fields[i];
+        items[i].size = sizeof(fields[i]);
+    }
+    items[5].address = (u64)record;
+    items[5].size = length;
+    status = whisky_etw_capture(provider, descriptor, NULL, NULL, 6, items);
+    if (status)
+        pr_warn_ratelimited("whisky_ntmm: WHEA capture status=%#x\n", status);
+}
+
+static void whisky_whea_power(void *context, const void *record, u32 length)
+{
+    struct {
+        u64 buffer, length, offset;
+        u32 slot, flags;
+    } request = { (u64)record, length, 0, 15, 0 };
+    u32 status;
+
+    if (in_atomic() || irqs_disabled() || whisky_nt_pool_current_irql() >= 2) {
+        pr_warn_ratelimited("whisky_ntmm: WHEA power request at elevated IRQL\n");
+        return;
+    }
+    status = whisky_nt_ZwPowerInformation(0x5e, &request, sizeof(request), NULL, 0);
+    if (status)
+        pr_warn_ratelimited("whisky_ntmm: WHEA power status=%#x\n", status);
+}
+
+static const struct whisky_whea_routes whisky_whea_sinks = {
+    .etw = whisky_whea_etw,
+    .power = whisky_whea_power,
+    /* No IPMI SEL handler is registered in this Executive. */
+};
+
+static void whisky_whea_dispatch(const void *record)
+{
+    int result = whisky_whea_route(&whisky_whea_sinks, record);
+
+    if (result)
+        pr_warn_ratelimited("whisky_ntmm: WHEA route status=%d\n", result);
+}
+
+static int whisky_whea_observer_set(const char *value, const struct kernel_param *kp)
+{
+    unsigned long flags;
+    bool enabled;
+    const u8 *record;
+    int result = kstrtobool(value, &enabled);
+
+    if (result)
+        return result;
+    mutex_lock(&whisky_whea_observer_lock);
+    if (enabled && !trace_whisky_etw_enabled()) {
+        result = -ENODEV;
+        goto out;
+    }
+    spin_lock_irqsave(&whisky_whea_early_lock, flags);
+    WRITE_ONCE(whisky_whea_observer, enabled);
+    whisky_report_enable(enabled);
+    while (enabled && (record = whisky_whea_take(&whisky_whea_pending))) {
+        spin_unlock_irqrestore(&whisky_whea_early_lock, flags);
+        whisky_whea_dispatch(record);
+        spin_lock_irqsave(&whisky_whea_early_lock, flags);
+    }
+    spin_unlock_irqrestore(&whisky_whea_early_lock, flags);
+out:
+    mutex_unlock(&whisky_whea_observer_lock);
+    return result;
+}
+
+static const struct kernel_param_ops whisky_whea_observer_ops = {
+    .set = whisky_whea_observer_set,
+    .get = param_get_bool,
+};
+module_param_cb(whea_observer, &whisky_whea_observer_ops, &whisky_whea_observer, 0600);
+MODULE_PARM_DESC(whea_observer, "Drain WHEA records to an active whisky_etw trace subscriber");
+
+static void WHISKY_NT_MS_ABI whisky_nt_WheaLogInternalEvent(const void *record)
+{
+    unsigned long flags;
+    u8 irql = whisky_nt_KeGetCurrentIrql();
+    struct whisky_whea_header h;
+    u8 *owned;
+
+    spin_lock_irqsave(&whisky_whea_early_lock, flags);
+    if (!whisky_whea_observer || !trace_whisky_etw_enabled()) {
+        whisky_whea_save(&whisky_whea_pending, record, irql);
+        spin_unlock_irqrestore(&whisky_whea_early_lock, flags);
+        return;
+    }
+    spin_unlock_irqrestore(&whisky_whea_early_lock, flags);
+    if (!record || copy_from_kernel_nofault(&h, record, sizeof(h)) ||
+        h.data_length > U16_MAX - sizeof(h))
+        return;
+    whisky_nt_xstate_suspend();
+    owned = whisky_etw_alloc(sizeof(h) + h.data_length);
+    if (owned) {
+        memcpy(owned, &h, sizeof(h));
+        if (!h.data_length || !copy_from_kernel_nofault(owned + sizeof(h),
+                              (const u8 *)record + sizeof(h), h.data_length))
+            whisky_whea_dispatch(owned);
+        kfree(owned);
+    }
+    whisky_nt_xstate_resume();
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_PoSetHiberRange(
+    void *base_address, u64 length, u32 flags)
+{
+    if (!base_address || !length || (flags & ~7U))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    return WHISKY_NT_STATUS_NOT_SUPPORTED;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalEnumerateEnvironmentVariablesEx(
+    void *buffer, u32 buffer_length, u32 *returned_length)
+{
+    (void)buffer;
+    (void)buffer_length;
+    if (returned_length) {
+        u32 required = 0;
+
+        if (whisky_copy_to_kernel_nofault(returned_length, &required,
+                                          sizeof(required)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_HalSetEnvironmentVariableEx(
+    const u16 *name, const efi_guid_t *vendor, const void *value,
+    u32 value_size, u32 attributes)
+{
+    (void)name;
+    (void)vendor;
+    (void)value;
+    (void)value_size;
+    (void)attributes;
+    return WHISKY_NT_STATUS_NOT_IMPLEMENTED;
 }
 
 static struct whisky_nt_run_once_state *whisky_nt_run_once_get_locked(
@@ -38441,6 +40848,21 @@ static void whisky_nt_whea_cleanup_image(struct whisky_nt_image *image)
     unsigned int source_index;
 
     mutex_lock(&whisky_nt_whea_error_source_lock);
+    if (whisky_whea_provider && (!image || image == whisky_whea_provider)) {
+        struct whisky_whea_source *item;
+        unsigned int retired = 0;
+
+        list_for_each_entry(item, &whisky_whea_table.sources, link) {
+            if (item->provider != whisky_whea_provider)
+                continue;
+            whisky_whea_retire_source(item);
+            ++retired;
+        }
+        whisky_whea_ready = false;
+        whisky_whea_provider = NULL;
+        whisky_whea_route_processors(false, false);
+        pr_info("whisky_ntmm: PSHED retired sources=%u\n", retired);
+    }
     for (source_index = 0;
          source_index < ARRAY_SIZE(whisky_nt_whea_error_sources);
          ++source_index) {
@@ -38452,6 +40874,11 @@ static void whisky_nt_whea_cleanup_image(struct whisky_nt_image *image)
             continue;
         for (index = 0; index < ARRAY_SIZE(source->callback_images); ++index)
             if (!image || source->callback_images[index] == image) {
+                struct whisky_whea_source *item;
+
+                list_for_each_entry(item, &whisky_whea_table.sources, link)
+                    if (item->type == source_index)
+                        whisky_whea_deactivate_locked(item, false);
                 whisky_nt_whea_reset_source_locked(source);
                 break;
             }
@@ -39685,6 +42112,40 @@ static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteDevicePowerNotRequired(void *
 {
     whisky_nt_xstate_suspend();
     whisky_nt_pofx_complete(handle, 0, 4);
+    whisky_nt_xstate_resume();
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_PoFxCompleteDirectedPowerDown(
+    void *handle)
+{
+    struct whisky_nt_pofx_device *device;
+    unsigned long flags;
+    s32 remaining;
+
+    whisky_nt_xstate_suspend();
+    device = whisky_nt_pofx_reference(handle);
+    spin_lock_irqsave(&device->lock, flags);
+    if (!(READ_ONCE(device->native.flags) & 0x20) ||
+        device->native.directed_transition_call_count <= 0) {
+        spin_unlock_irqrestore(&device->lock, flags);
+        whisky_nt_KeBugCheckEx(0xa0, 0x910, (unsigned long)handle, 2, 0);
+    }
+    WRITE_ONCE(device->native.flags, 0);
+    remaining = --device->native.directed_transition_call_count;
+    if (!remaining) {
+        struct whisky_nt_pop_fx_directed_transition *transition =
+            &device->native.directed_transition_state;
+
+        transition->completion_context = NULL;
+        transition->completion_status = WHISKY_NT_STATUS_SUCCESS;
+        transition->irp_completed = 0;
+    }
+    spin_unlock_irqrestore(&device->lock, flags);
+    if (!remaining) {
+        whisky_nt_KeSetEvent((void *)&device->native.irp_complete_event, 0, 0);
+        whisky_nt_pofx_process(device);
+    }
+    whisky_nt_pofx_put(device);
     whisky_nt_xstate_resume();
 }
 
@@ -42381,6 +44842,228 @@ out_raw:
     return result;
 }
 
+/* The first query supplies temporary phase-zero input. PSHED owns its
+ * internal tables and may replace the result buffer on the second call. */
+struct whisky_pshed_query {
+    void *fn[4];
+    struct whisky_whea_descriptor *list;
+    u32 count;
+    u32 bytes;
+};
+
+static int whisky_whea_query(struct whisky_pshed_query *q)
+{
+    u32 capacity;
+    s32 status;
+
+    q->count = 0;
+    q->bytes = 0;
+    q->list = NULL;
+    status = whisky_call_nt_completion(q->fn[1], &q->count, &q->list, &q->bytes);
+    if ((u32)status != 0xc0000023 || q->list || !q->bytes || q->bytes > SZ_1M) {
+        q->list = NULL;
+        return -EIO;
+    }
+    capacity = q->bytes;
+    q->list = (void *)whisky_call_nt_system_thread_start(q->fn[2],
+                                         (void *)(unsigned long)capacity);
+    if (!q->list)
+        return -ENOMEM;
+    status = whisky_call_nt_completion(q->fn[1], &q->count, &q->list, &q->bytes);
+    if (status < 0 || !q->list || q->bytes > capacity || !q->count ||
+        q->count > q->bytes / sizeof(*q->list))
+        return -EIO;
+    for (u32 i = 0; i < q->count; i++) {
+        struct whisky_whea_descriptor *d = &q->list[i];
+
+        if (d->length != sizeof(*d) || d->type >= 16 || d->state != 1)
+            return -EINVAL;
+    }
+    return 0;
+}
+
+static void whisky_whea_free_query(struct whisky_pshed_query *q)
+{
+    if (q->list)
+        whisky_call_nt_ex_work_item(q->fn[3], q->list);
+    q->list = NULL;
+}
+
+/* +a61b39: call slot one with the actual phase and no context. The
+ * phase-zero copy is freed before re-entering PSHED. */
+static int whisky_whea_early_sweep(struct whisky_pshed_query *q)
+{
+    int result = 0;
+
+    mutex_lock(&whisky_nt_whea_error_source_lock);
+    for (u32 i = 0; i < q->count; i++) {
+        struct whisky_whea_descriptor *d = &q->list[i];
+        struct whisky_nt_whea_error_source *slot = &whisky_nt_whea_error_sources[d->type];
+        unsigned int depth;
+        s32 status;
+
+        if (!slot->configuration.callbacks[0])
+            whisky_nt_whea_set_default_callbacks_locked(slot);
+        WRITE_ONCE(whisky_whea_callback_task, current);
+        depth = whisky_nt_callback_enter();
+        status = whisky_call_nt_completion(slot->configuration.callbacks[1],
+                                           NULL, d, NULL);
+        whisky_nt_callback_leave(depth);
+        WRITE_ONCE(whisky_whea_callback_task, NULL);
+        if (status < 0) {
+            pr_err("whisky_ntmm: WHEA phase=0 type=%u status=%08x\n",
+                   d->type, (u32)status);
+            result = -EIO;
+            break;
+        }
+        d->state = 2;
+    }
+    mutex_unlock(&whisky_nt_whea_error_source_lock);
+    return result;
+}
+
+/* +a61ddc and +a61e4d: initialize type 7 first, then remaining
+ * configured sources in descriptor order. Late registration remains
+ * retryable. A startup failure unwinds all records in this batch. */
+static int whisky_whea_install(struct whisky_nt_image *image,
+                               const struct whisky_pshed_query *q,
+                               u32 phase)
+{
+    struct whisky_whea_source *item, **batch;
+    unsigned int i, count = 0;
+    int result = 0;
+
+    batch = kcalloc(q->count, sizeof(*batch), GFP_KERNEL);
+    if (!batch)
+        return -ENOMEM;
+    mutex_lock(&whisky_nt_whea_error_source_lock);
+    if (whisky_whea_provider || READ_ONCE(image->unloading)) {
+        result = -EBUSY;
+        goto out;
+    }
+    whisky_whea_provider = image;
+    for (i = 0; i < q->count; ++i) {
+        if (q->list[i].type == 5)
+            continue;
+        item = whisky_whea_publish_source(&q->list[i]);
+        if (!item) {
+            result = -ENOMEM;
+            goto rollback;
+        }
+        batch[count++] = item;
+    }
+    whisky_whea_route_processors(true, true);
+    for (unsigned int pass = 0; pass < 2; ++pass) {
+        for (i = 0; i < count; i++) {
+            s32 status;
+
+            item = batch[i];
+            if ((item->type == 7) != (pass == 0))
+                continue;
+            status = whisky_whea_activate_locked(item, phase);
+            if (status < 0) {
+                pr_err("whisky_ntmm: WHEA startup phase=%u sweep=%u type=%u status=%08x\n",
+                       phase, pass, item->type, (u32)status);
+                result = -EIO;
+                goto rollback;
+            }
+        }
+    }
+    whisky_whea_ready = true;
+    pr_info("whisky_ntmm: PSHED discovered count=%u bytes=%u\n", count, q->bytes);
+    goto out;
+rollback:
+    while (count) {
+        item = batch[--count];
+        whisky_whea_deactivate_locked(item, true);
+        whisky_whea_retire_source(item);
+    }
+    whisky_whea_route_processors(false, false);
+    pr_info("whisky_ntmm: WHEA startup rollback complete\n");
+    whisky_whea_provider = NULL;
+out:
+    mutex_unlock(&whisky_nt_whea_error_source_lock);
+    kfree(batch);
+    return result;
+}
+
+static int whisky_whea_discover(struct whisky_task_context *context,
+                                struct whisky_nt_image *image)
+{
+    static const char *const names[] = {
+        "PshedInitialize", "PshedGetAllErrorSources",
+        "PshedAllocateMemory", "PshedFreeMemory",
+    };
+    struct whisky_nt_xstate_frame frame = {};
+    struct whisky_pshed_query q = {};
+    struct whisky_nt_image_export *entry;
+    void *cookie;
+    u8 *loader;
+    u32 i;
+    int result;
+
+    for (i = 0; i < ARRAY_SIZE(names); ++i) {
+        entry = whisky_image_find_export(image, (const u8 *)names[i],
+                                         strlen(names[i]), 0, false);
+        if (!entry || !entry->function || entry->forwarder ||
+            entry->rva >= image->image_size || !image->executable_pages ||
+            !test_bit(entry->rva >> PAGE_SHIFT, image->executable_pages))
+            return -ENOEXEC;
+        q.fn[i] = (u8 *)image->mapping + entry->rva;
+    }
+    loader = kzalloc(0x400, GFP_KERNEL);
+    if (!loader)
+        return -ENOMEM;
+    INIT_LIST_HEAD((struct list_head *)(loader + 0x20));
+    mutex_lock(&whisky_whea_discovery_lock);
+    if (READ_ONCE(whisky_whea_provider)) {
+        mutex_unlock(&whisky_whea_discovery_lock);
+        kfree(loader);
+        return -EBUSY;
+    }
+    result = whisky_nt_xstate_frame_begin(context, &frame);
+    if (result)
+        goto free_loader;
+    if (!whisky_nt_xstate_frame_set_image(&frame, image)) {
+        result = -ENOMEM;
+        goto end;
+    }
+    for (u32 phase = 0; phase < 2; ++phase) {
+        s32 status;
+
+        cookie = NULL;
+        status = whisky_call_nt_driver_entry(q.fn[0], loader, &cookie);
+        if (status < 0) {
+            result = -EIO;
+            break;
+        }
+        if (!phase)
+            whisky_whea_route_processors(true, false);
+        result = whisky_whea_query(&q);
+        if (!result) {
+            whisky_nt_xstate_suspend();
+            pr_info("whisky_ntmm: PSHED phase=%u count=%u bytes=%u\n",
+                    phase, q.count, q.bytes);
+            if (!phase)
+                result = whisky_whea_early_sweep(&q);
+            else
+                result = whisky_whea_install(image, &q, phase);
+            whisky_nt_xstate_resume();
+        }
+        whisky_whea_free_query(&q);
+        if (result)
+            break;
+    }
+end:
+    whisky_nt_xstate_frame_end(context, &frame);
+free_loader:
+    if (result)
+        whisky_whea_route_processors(false, false);
+    mutex_unlock(&whisky_whea_discovery_lock);
+    kfree(loader);
+    return result;
+}
+
 static int whisky_initialize_export_provider(struct whisky_task_context *context,
                                              struct whisky_nt_image *image)
 {
@@ -42392,6 +45075,8 @@ static int whisky_initialize_export_provider(struct whisky_task_context *context
         !image->executable || image->provider_initialized ||
         !strcmp(image->module_name, "ntoskrnl.exe"))
         return 0;
+    if (!strcasecmp(image->module_name, "PSHED.DLL"))
+        return whisky_whea_discover(context, image);
     entry = whisky_image_find_export(image, (const u8 *)"DllInitialize",
                                      sizeof("DllInitialize") - 1, 0, false);
     if (!entry || !entry->function)
@@ -42992,9 +45677,9 @@ static bool whisky_registry_bootstrap_mount_path(
     return false;
 }
 
-static struct whisky_nt_object *whisky_registry_namespace_key_from(
+static struct whisky_nt_object *whisky_registry_walk_key_locked(
     struct whisky_nt_object *root, const u16 *path, u16 path_length,
-    bool create, int *lookup_status)
+    bool create, int *lookup_status, struct list_head *staged)
 {
     struct whisky_nt_path_component *components;
     struct whisky_nt_object *cursor = root ? root : whisky_nt_root;
@@ -43019,15 +45704,17 @@ static struct whisky_nt_object *whisky_registry_namespace_key_from(
             *lookup_status = -EINVAL;
         return NULL;
     }
-    mutex_lock(&whisky_nt_namespace_lock);
+    lockdep_assert_held(&whisky_nt_namespace_lock);
     for (unsigned int index = 0; index < count; ++index) {
         struct whisky_nt_path_component component = components[index];
         struct whisky_nt_object *child = whisky_namespace_find_child_locked(
             cursor, component.data, component.length, true);
 
         if (child && child->type == WHISKY_NT_OBJECT_SYMBOLIC_LINK) {
-            child = whisky_lookup_path_locked(cursor, &components[index],
-                                              1, true, true, 0);
+            /* Allocation failure during link expansion must not look
+             * like an absent target to the registry transaction. */
+            child = whisky_lookup_path_status_locked(cursor, &components[index],
+                                                      1, true, true, 0, lookup_status);
             if (!child)
                 goto fail;
         }
@@ -43060,7 +45747,9 @@ static struct whisky_nt_object *whisky_registry_namespace_key_from(
             whisky_namespace_publish_locked(object, cursor, name,
                                              component.length, true);
             key->object = object;
-            list_add_tail(&key->node, &whisky_registry_key_objects);
+            list_add_tail(&key->node, staged ?: &whisky_registry_key_objects);
+            if (!staged)
+                whisky_registry_audit_key_created_locked(object);
             child = object;
         }
         if (!child)
@@ -43078,15 +45767,26 @@ static struct whisky_nt_object *whisky_registry_namespace_key_from(
         goto fail;
     }
     whisky_object_get(cursor);
-    mutex_unlock(&whisky_nt_namespace_lock);
     kfree(components);
     if (lookup_status)
         *lookup_status = 0;
     return cursor;
 fail:
-    mutex_unlock(&whisky_nt_namespace_lock);
     kfree(components);
     return NULL;
+}
+
+static struct whisky_nt_object *whisky_registry_namespace_key_from(
+    struct whisky_nt_object *root, const u16 *path, u16 path_length,
+    bool create, int *lookup_status)
+{
+    struct whisky_nt_object *key;
+
+    mutex_lock(&whisky_nt_namespace_lock);
+    key = whisky_registry_walk_key_locked(root, path, path_length, create,
+                                           lookup_status, NULL);
+    mutex_unlock(&whisky_nt_namespace_lock);
+    return key;
 }
 
 static struct whisky_nt_object *whisky_registry_namespace_key(
@@ -43096,6 +45796,294 @@ static struct whisky_nt_object *whisky_registry_namespace_key(
                                                NULL);
 }
 
+/* Snapshot import is a loader operation. Resolve prospective keys under
+ * the namespace mutex, preserving existing key objects and handles. Values
+ * and callbacks remain private until every operation can finish. */
+struct whisky_snapshot_row {
+    struct whisky_nt_object *key;
+    struct whisky_registry_value *value;
+    u16 *path;
+    u16 path_length;
+    u64 timestamp;
+};
+
+struct whisky_snapshot {
+    struct list_head created;
+    struct whisky_nt_object *link;
+    struct whisky_nt_object *selected;
+    u16 *original_target;
+    u16 original_length;
+};
+
+static int whisky_snapshot_select(struct whisky_snapshot *batch, unsigned int number)
+{
+    static const u16 system[] = u"\\Registry\\Machine\\System";
+    static const u16 current_name[] = u"CurrentControlSet";
+    struct whisky_nt_object *parent, *link, *selected;
+    char ascii[64];
+    u16 *target;
+    int length, error;
+
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    length = scnprintf(ascii, sizeof(ascii), "\\Registry\\Machine\\System\\ControlSet%03u",
+                       number);
+    target = kmalloc_array(length, sizeof(*target), GFP_KERNEL);
+    if (!target)
+        return -ENOMEM;
+    for (int i = 0; i < length; i++)
+        target[i] = ascii[i];
+    parent = whisky_registry_walk_key_locked(NULL, system, sizeof(system) - 2,
+                                              false, &error, NULL);
+    if (!parent)
+        goto fail;
+    link = whisky_namespace_find_child_locked(parent, current_name,
+                                              sizeof(current_name) - 2, true);
+    whisky_object_put(parent);
+    if (!link || link->type != WHISKY_NT_OBJECT_SYMBOLIC_LINK) {
+        error = link ? -EEXIST : -ENOENT;
+        goto fail;
+    }
+    selected = whisky_registry_walk_key_locked(NULL, target, length * sizeof(u16),
+                                               true, &error, &batch->created);
+    if (!selected)
+        goto fail;
+    if (!batch->link) {
+        batch->link = link;
+        batch->original_target = link->target;
+        batch->original_length = link->target_length;
+    } else {
+        kfree(link->target);
+    }
+    link->target = target;
+    link->target_length = length * sizeof(u16);
+    /* Namespace and registry membership keep this object live. */
+    batch->selected = selected;
+    whisky_object_put(selected);
+    return 0;
+fail:
+    kfree(target);
+    return error;
+}
+
+static void whisky_snapshot_abort(struct whisky_snapshot *batch)
+{
+    struct whisky_registry_key *key, *next;
+
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    if (batch->link) {
+        kfree(batch->link->target);
+        batch->link->target = batch->original_target;
+        batch->link->target_length = batch->original_length;
+    }
+    list_for_each_entry_safe_reverse(key, next, &batch->created, node) {
+        struct whisky_nt_object *object = key->object;
+        struct whisky_nt_object *parent = whisky_namespace_unpublish_locked(object);
+
+        list_del(&key->node);
+        if (whisky_object_set_permanent_locked(object, false))
+            whisky_object_put(object);
+        whisky_object_put(parent);
+        whisky_object_put(object); /* namespace */
+        whisky_object_put(object); /* registry */
+        kfree(key);
+    }
+}
+
+static int whisky_snapshot_prepare(struct whisky_snapshot *batch,
+                                    struct whisky_snapshot_row *row,
+                                    const u8 **cursor, size_t *remaining,
+                                    bool metadata)
+{
+    const u8 *p = *cursor;
+    size_t header = metadata ? 12 : 16;
+    u32 path_size, name_size = 0, data_size = 0, type = 0;
+    int error, selected;
+
+    if (*remaining < header)
+        return -EINVAL;
+    path_size = get_unaligned_le32(p);
+    if (!path_size || (path_size & 1) || path_size > 0xfffe)
+        return -EINVAL;
+    if (metadata) {
+        row->timestamp = get_unaligned_le64(p + 4);
+    } else {
+        name_size = get_unaligned_le32(p + 4);
+        type = get_unaligned_le32(p + 8);
+        data_size = get_unaligned_le32(p + 12);
+        if ((name_size & 1) || name_size > 0xfffe || data_size > SZ_16M)
+            return -EINVAL;
+    }
+    if (*remaining - header < path_size + name_size + data_size)
+        return -EINVAL;
+    p += header;
+    row->path = kmemdup(p, path_size, GFP_KERNEL);
+    if (!row->path)
+        return -ENOMEM;
+    row->path_length = path_size;
+    p += path_size;
+    row->key = whisky_registry_walk_key_locked(NULL, row->path, path_size,
+                                              true, &error, &batch->created);
+    if (!row->key)
+        return error;
+    if (!metadata) {
+        row->value = whisky_registry_new_value((const u16 *)p, name_size, type);
+        if (!row->value)
+            return -ENOMEM;
+        p += name_size;
+        row->value->data_length = data_size;
+        if (data_size) {
+            row->value->data = kvmalloc(data_size, GFP_KERNEL_ACCOUNT);
+            if (!row->value->data)
+                return -ENOMEM;
+            memcpy(row->value->data, p, data_size);
+        }
+        selected = whisky_registry_selected_number(row->path, path_size,
+            row->value->value_name, name_size, type, p, data_size);
+        if (selected < 0)
+            return selected;
+        if (selected) {
+            error = whisky_snapshot_select(batch, selected);
+            if (error)
+                return error;
+        }
+        p += data_size;
+    }
+    *remaining -= p - *cursor;
+    *cursor = p;
+    return 0;
+}
+
+/* All paths, including CurrentControlSet aliases, resolve to the same
+ * referenced key object. Defer publication until the last row for that
+ * object. The namespace lock prevents rename, deletion and re-selection.
+ * At most one value-table mutex is held at a time. */
+static void whisky_snapshot_commit(struct whisky_snapshot *batch,
+                                   struct whisky_snapshot_row *rows, size_t count)
+{
+    struct whisky_nt_object *policy;
+    struct whisky_registry_value_table *table;
+
+    lockdep_assert_held(&whisky_nt_namespace_lock);
+    list_splice_tail_init(&batch->created, &whisky_registry_key_objects);
+    if (batch->selected)
+        whisky_audit_control_set = batch->selected;
+    policy = whisky_registry_audit_lookup_locked();
+    if (whisky_audit_selected_key && whisky_audit_selected_key != policy) {
+        table = whisky_audit_selected_key->registry_values;
+        mutex_lock(&table->lock);
+        table->audit_policy_key = false;
+        mutex_unlock(&table->lock);
+    }
+    whisky_audit_selected_key = policy;
+
+    /* Capture service metadata in stream order. Existing handles to the
+     * policy key must see one coherent pair of bounds and crash flag. */
+    for (size_t i = 0; i < count; i++) {
+        struct whisky_snapshot_row *row = &rows[i];
+        struct whisky_registry_value *value = row->value;
+
+        if (value)
+            whisky_nt_io_error_log_capture_service_start(row->path, row->path_length,
+                value->value_name, value->value_name_length, value->type,
+                value->data, value->data_length);
+        if (row->key == policy)
+            continue;
+        table = row->key->registry_values;
+        mutex_lock(&table->lock);
+        if (value) {
+            ++table->value_generation;
+            table->last_write_time_100ns = whisky_registry_current_time_100ns();
+            row->value = whisky_registry_swap_locked(table, value);
+        } else {
+            table->last_write_time_100ns = row->timestamp;
+        }
+        mutex_unlock(&table->lock);
+        if (value)
+            whisky_nt_calendar_registry_changed(table);
+    }
+    if (!policy) {
+        whisky_nt_audit_configure(0, 0, 0);
+        return;
+    }
+    table = policy->registry_values;
+    mutex_lock(&table->lock);
+    table->audit_policy_key = true;
+    for (size_t i = 0; i < count; i++) {
+        struct whisky_snapshot_row *row = &rows[i];
+
+        if (row->key != policy)
+            continue;
+        if (row->value) {
+            ++table->value_generation;
+            table->last_write_time_100ns = whisky_registry_current_time_100ns();
+            row->value = whisky_registry_swap_locked(table, row->value);
+        } else {
+            table->last_write_time_100ns = row->timestamp;
+        }
+    }
+    whisky_registry_audit_changed_locked(table);
+    mutex_unlock(&table->lock);
+}
+
+static int whisky_registry_import_snapshot(const u8 *bytes, size_t length)
+{
+    struct whisky_snapshot batch = {};
+    struct whisky_snapshot_row *rows;
+    const u8 *cursor;
+    size_t count, remaining, i;
+    u32 values, metadata = 0;
+    int error = 0;
+
+    if (length < 8)
+        return -EINVAL;
+    values = get_unaligned_le32(bytes + 4);
+    if (!memcmp(bytes, "WHR2", 4)) {
+        if (length < 12)
+            return -EINVAL;
+        metadata = get_unaligned_le32(bytes + 8);
+        cursor = bytes + 12;
+    } else if (!memcmp(bytes, "WHRG", 4)) {
+        cursor = bytes + 8;
+    } else {
+        return -EINVAL;
+    }
+    count = (size_t)values + metadata;
+    remaining = length - (cursor - bytes);
+    if (count > remaining / 14)
+        return -EINVAL;
+    rows = kvcalloc(count, sizeof(*rows), GFP_KERNEL_ACCOUNT);
+    if (!rows)
+        return -ENOMEM;
+    INIT_LIST_HEAD(&batch.created);
+    mutex_lock(&whisky_nt_namespace_lock);
+    for (i = 0; i < count; i++) {
+        error = whisky_snapshot_prepare(&batch, &rows[i], &cursor,
+                                        &remaining, i >= values);
+        if (error)
+            break;
+        cond_resched();
+    }
+    if (error || remaining) {
+        whisky_snapshot_abort(&batch);
+        error = error ?: -EINVAL;
+        goto unlock;
+    }
+
+    /* No allocations or user accesses beyond this point. Deletion takes
+     * the namespace mutex, so no prepared key can become deleted. */
+    whisky_snapshot_commit(&batch, rows, count);
+    kfree(batch.original_target);
+unlock:
+    mutex_unlock(&whisky_nt_namespace_lock);
+    for (i = 0; i < count; ++i) {
+        whisky_registry_value_put(rows[i].value);
+        whisky_object_put(rows[i].key);
+        kfree(rows[i].path);
+    }
+    kvfree(rows);
+    return error;
+}
+
 static void whisky_registry_namespace_cleanup(void)
 {
     struct whisky_registry_key *key, *next;
@@ -43103,6 +46091,7 @@ static void whisky_registry_namespace_cleanup(void)
 
     whisky_nt_calendar_shutdown();
     mutex_lock(&whisky_nt_namespace_lock);
+    whisky_registry_select_audit_key_locked(NULL);
     list_for_each_entry_safe_reverse(key, next, &whisky_registry_key_objects,
                                      node) {
         struct whisky_nt_object *object = key->object;
@@ -46723,11 +49712,11 @@ static struct whisky_nt_object *whisky_registry_reference_key_handle(
 }
 
 /* Borrowed namespace pointers remain valid while the namespace lock is held. */
-static struct whisky_nt_object *whisky_lookup_path_locked(
+static struct whisky_nt_object *whisky_lookup_path_status_locked(
     struct whisky_nt_object *start,
     const struct whisky_nt_path_component *components,
     unsigned int count, bool case_insensitive, bool follow_final,
-    unsigned int depth)
+    unsigned int depth, int *error)
 {
     struct whisky_nt_object *cursor = start;
     unsigned int index;
@@ -46755,15 +49744,17 @@ static struct whisky_nt_object *whisky_lookup_path_locked(
             int result;
 
             if (!child->target_length)
-                return whisky_lookup_path_locked(whisky_nt_root,
+                return whisky_lookup_path_status_locked(whisky_nt_root,
                     components + index + 1, count - index - 1,
-                    case_insensitive, follow_final, depth + 1);
+                    case_insensitive, follow_final, depth + 1, error);
             target_components = kmalloc_array(WHISKY_NT_MAX_PATH_COMPONENTS,
                                                sizeof(*target_components),
                                                GFP_KERNEL);
             combined = kmalloc_array(WHISKY_NT_MAX_PATH_COMPONENTS,
                                      sizeof(*combined), GFP_KERNEL);
             if (!target_components || !combined) {
+                if (error)
+                    *error = -ENOMEM;
                 kfree(target_components);
                 kfree(combined);
                 return NULL;
@@ -46783,10 +49774,10 @@ static struct whisky_nt_object *whisky_lookup_path_locked(
             for (unsigned int rest = index + 1; rest < count; ++rest)
                 combined[combined_count++] = components[rest];
             target_start = target_absolute ? whisky_nt_root : cursor;
-            resolved = whisky_lookup_path_locked(target_start, combined,
+            resolved = whisky_lookup_path_status_locked(target_start, combined,
                                                   combined_count,
                                                   case_insensitive, follow_final,
-                                                  depth + 1);
+                                                  depth + 1, error);
             kfree(target_components);
             kfree(combined);
             return resolved;
@@ -46798,6 +49789,16 @@ static struct whisky_nt_object *whisky_lookup_path_locked(
         cursor = child;
     }
     return cursor;
+}
+
+static struct whisky_nt_object *whisky_lookup_path_locked(
+    struct whisky_nt_object *start,
+    const struct whisky_nt_path_component *components,
+    unsigned int count, bool case_insensitive, bool follow_final,
+    unsigned int depth)
+{
+    return whisky_lookup_path_status_locked(start, components, count, case_insensitive,
+                                            follow_final, depth, NULL);
 }
 
 static struct whisky_nt_object *whisky_resolve_path_locked(
@@ -46992,6 +49993,19 @@ static int whisky_resolve_named(
     return *object ? 0 : (result == -ENOTDIR ? -ENOTDIR : -ENOENT);
 }
 
+/* A table entry still pins the exact port after its removal. RM
+ * cancellation can sleep or wait for ALPC, so it must run outside both
+ * locks. Closing a duplicate or a non-owner handle leaves the port live. */
+static void whisky_alpc_notify_rm_close(struct whisky_nt_object *object)
+{
+    if (object->type == WHISKY_NT_OBJECT_ALPC_PORT) {
+        struct whisky_nt_alpc_port *port = object->native_body;
+
+        if (READ_ONCE(port->stopping))
+            whisky_nt_rm_port_exit(object);
+    }
+}
+
 static void whisky_destroy_handles(struct whisky_nt_handle_table *table)
 {
     LIST_HEAD(released);
@@ -47010,6 +50024,7 @@ static void whisky_destroy_handles(struct whisky_nt_handle_table *table)
     mutex_unlock(&table->lock);
     list_for_each_entry_safe(entry, next, &released, pending_node) {
         list_del_init(&entry->pending_node);
+        whisky_alpc_notify_rm_close(entry->object);
         whisky_release_object_handle(entry->object);
         kfree(entry);
     }
@@ -47035,6 +50050,51 @@ static void whisky_nt_initialize_affinity_ex(
     }
 }
 
+/* A registered host process has a Linux executable path. Capture that
+ * path once while the process mm is pinned. Never infer launch authority
+ * or a Windows volume name from it. Keep absent metadata on conversion
+ * failure instead of publishing a shortened or lossy audit name. */
+static void whisky_nt_capture_host_image(struct mm_struct *mm,
+                                        struct whisky_nt_eprocess_layout *process)
+{
+    struct whisky_nt_kernel_unicode_string *name = (void *)(process + 1);
+    u16 *buffer = (void *)(name + 1);
+    struct file *executable;
+    char *path, *scratch;
+    int bytes, units, encoded;
+
+    rcu_read_lock();
+    executable = get_file_rcu(&mm->exe_file);
+    rcu_read_unlock();
+    if (!executable)
+        return;
+    scratch = kmalloc(2 * PATH_MAX, GFP_KERNEL);
+    if (!scratch)
+        goto put;
+    path = d_path(&executable->f_path, scratch, PATH_MAX);
+    if (IS_ERR(path) || path[0] != '/')
+        goto free;
+    bytes = strlen(path);
+    units = utf8s_to_utf16s(path, bytes, UTF16_HOST_ENDIAN, buffer, PATH_MAX - 1);
+    if (units <= 0)
+        goto free;
+    encoded = utf16s_to_utf8s(buffer, units, UTF16_HOST_ENDIAN,
+                             scratch + PATH_MAX, PATH_MAX);
+    if (encoded != bytes || memcmp(path, scratch + PATH_MAX, bytes))
+        goto free;
+    buffer[units] = 0;
+    name->buffer = buffer;
+    name->length = units * sizeof(*buffer);
+    name->maximum_length = name->length + sizeof(*buffer);
+    process->se_audit_process_creation_info = name;
+free:
+    kfree(scratch);
+put:
+    fput(executable);
+}
+
+#include "whisky_nt_pool_quota.h"
+
 static struct whisky_nt_object *whisky_nt_create_process_object(
     struct task_struct *leader, struct whisky_nt_object *token_object)
 {
@@ -47045,8 +50105,9 @@ static struct whisky_nt_object *whisky_nt_create_process_object(
     struct mm_struct *process_mm;
     size_t allocation_size = sizeof(*eprocess);
 
-    if (leader == &init_task)
-        allocation_size += sizeof(struct whisky_nt_kernel_unicode_string);
+    allocation_size += sizeof(struct whisky_nt_kernel_unicode_string);
+    if (leader != &init_task)
+        allocation_size += PATH_MAX * sizeof(u16);
     eprocess = kzalloc(allocation_size, GFP_KERNEL);
     if (!eprocess)
         return NULL;
@@ -47094,9 +50155,16 @@ static struct whisky_nt_object *whisky_nt_create_process_object(
     /* The system process root can be the statically allocated init_mm PGD,
      * which is not a struct page. __pa handles both it and allocated user
      * process PGDs without dereferencing a fabricated page descriptor. */
+    /* A retained native body can outlive the host task. Keep its directory
+     * identity through final object deletion without retaining user VMAs. */
+    mmgrab(mm);
+    object->process_mm = mm;
     eprocess->pcb.directory_table_base = __pa(mm->pgd);
-    if (process_mm)
+    if (process_mm) {
+        if (leader != &init_task)
+            whisky_nt_capture_host_image(process_mm, eprocess);
         mmput(process_mm);
+    }
 
     INIT_LIST_HEAD((struct list_head *)&eprocess->active_process_links);
     INIT_LIST_HEAD((struct list_head *)&eprocess->session_process_links);
@@ -47118,6 +50186,11 @@ static struct whisky_nt_object *whisky_nt_create_process_object(
     memcpy(eprocess->image_file_name, leader->comm,
            min_t(size_t, sizeof(eprocess->image_file_name),
                  strnlen(leader->comm, sizeof(leader->comm))));
+    if (!whisky_nt_pool_quota_process_init(object, leader == &init_task)) {
+        whisky_object_put(object);
+        return NULL;
+    }
+    object->native_destroy = whisky_nt_pool_quota_process_destroy;
     return object;
 }
 
@@ -47187,7 +50260,11 @@ static void whisky_process_put(struct whisky_nt_process *process)
         process->active_linked = false;
         spin_unlock_irqrestore(&whisky_nt_active_process_lock, flags);
     }
+    /* Withdraw the ID before dropping the last process-owned references.
+     * An already pinned record retains only the accounting ancestry. */
+    whisky_account_detach(process->native_object->native_body, 0);
     whisky_destroy_handles(&process->handles);
+    whisky_nt_pool_quota_process_rundown(process->native_object);
     whisky_object_put(process->native_object);
     whisky_object_put(process->primary_token->object);
     put_task_struct(process->leader);
@@ -47259,6 +50336,7 @@ static struct whisky_nt_process *whisky_process_get_for_task(
         mutex_unlock(&whisky_nt_process_create_lock);
         return NULL;
     }
+    created->primary_token->modified_id = atomic64_inc_return(&whisky_token_change_id);
     created->primary_token->authentication_id = WHISKY_NT_SYSTEM_AUTHENTICATION_ID;
     token_object = whisky_alloc_native_object(
         WHISKY_NT_OBJECT_TOKEN, created->primary_token,
@@ -47409,6 +50487,8 @@ static struct whisky_nt_type_descriptor *whisky_type_descriptor(unsigned int typ
         return &whisky_type_ttm_event_queue;
     case WHISKY_NT_OBJECT_ALPC_PORT:
         return &whisky_type_alpc_port;
+    case WHISKY_NT_OBJECT_IO_COMPLETION:
+        return &whisky_type_io_completion;
     default: return NULL;
     }
 }
@@ -47701,6 +50781,71 @@ static void *WHISKY_NT_MS_ABI whisky_nt_IoGetRelatedDeviceObject(
     }
     spin_unlock_irqrestore(&whisky_nt_device_lock, flags);
     return device;
+}
+
+static void *WHISKY_NT_MS_ABI whisky_nt_IoGetInitiatorProcess(
+    struct whisky_nt_file_object_layout *file)
+{
+    struct whisky_nt_file_extension_layout *extension;
+    struct whisky_nt_file_open_extension_layout *open;
+    void *process;
+
+    if (!file)
+        return NULL;
+    extension = READ_ONCE(file->extension);
+    open = extension ? READ_ONCE(extension->open) : NULL;
+    process = open ? READ_ONCE(open->initiator_process) : NULL;
+    if (process)
+        whisky_nt_ObfReferenceObject(process);
+    return process;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoReplaceFileObjectName(
+    struct whisky_nt_file_object_layout *file, const u16 *name,
+    u16 name_length)
+{
+    u16 capacity = READ_ONCE(file->file_name.maximum_length);
+    u16 *buffer = READ_ONCE(file->file_name.buffer);
+    u16 *name_copy = NULL;
+
+    if (name_length && !name)
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (name_length) {
+        name_copy = kmalloc(name_length, GFP_KERNEL);
+        if (!name_copy)
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        if (copy_from_kernel_nofault(name_copy, name, name_length)) {
+            kfree(name_copy);
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        }
+    }
+    if (name_length > capacity) {
+        u16 new_capacity = whisky_file_name_capacity(name_length);
+        u16 *new_buffer = kzalloc(new_capacity, GFP_KERNEL);
+
+        if (!new_buffer) {
+            kfree(name_copy);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        memcpy(new_buffer, name_copy, name_length);
+        kfree(name_copy);
+        kfree(buffer);
+        WRITE_ONCE(file->file_name.buffer, new_buffer);
+        WRITE_ONCE(file->file_name.maximum_length, new_capacity);
+        WRITE_ONCE(file->file_name.length, name_length);
+        return WHISKY_NT_STATUS_SUCCESS;
+    }
+    if (capacity && !buffer) {
+        kfree(name_copy);
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    if (buffer && capacity)
+        memset(buffer, 0, capacity);
+    if (name_length)
+        memcpy(buffer, name_copy, name_length);
+    kfree(name_copy);
+    WRITE_ONCE(file->file_name.length, name_length);
+    return WHISKY_NT_STATUS_SUCCESS;
 }
 
 #define WHISKY_NT_FO_REMOTE_ORIGIN BIT(24)
@@ -48164,6 +51309,12 @@ static void whisky_destroy_native_file(struct whisky_nt_object *object)
 free_name:
     kfree(file->file_name.buffer);
     file->file_name.buffer = NULL;
+    kfree(file->extension);
+    file->extension = NULL;
+    if (object->file_initiator_ref) {
+        whisky_object_put(object->file_initiator_ref);
+        object->file_initiator_ref = NULL;
+    }
     if (object->native_module_ref)
         module_put(THIS_MODULE);
 }
@@ -48309,7 +51460,10 @@ static u32 whisky_open_native_device_file(
 {
     struct whisky_nt_object *device_object;
     struct whisky_nt_object *file_object;
+    struct whisky_nt_object *initiator_reference = NULL;
     struct whisky_nt_file_object_layout *file;
+    struct whisky_nt_file_extension_layout *extension;
+    struct whisky_nt_file_open_extension_layout *open_extension;
     struct whisky_nt_device_object_layout *device;
     struct whisky_nt_object *start;
     u16 *path = NULL;
@@ -48386,6 +51540,38 @@ static u32 whisky_open_native_device_file(
         kfree(path);
         return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
     }
+    extension = kzalloc(sizeof(*extension) + sizeof(*open_extension),
+                        GFP_KERNEL);
+    if (process) {
+        initiator_reference = whisky_object_get(process->native_object);
+    } else {
+        struct whisky_nt_process *current_process =
+            whisky_process_get_current();
+
+        if (current_process) {
+            initiator_reference =
+                whisky_object_get(current_process->native_object);
+            whisky_process_put(current_process);
+        }
+    }
+    if (!extension) {
+        if (initiator_reference)
+            whisky_object_put(initiator_reference);
+        kfree(file);
+        whisky_object_put(file_object);
+        whisky_device_close_io_reference(device_object);
+        whisky_object_put(device_object);
+        kfree(path);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    open_extension = (void *)(extension + 1);
+    extension->open = open_extension;
+    open_extension->target_device = device_object->native_body;
+    open_extension->initiator_process = initiator_reference ?
+        initiator_reference->native_body : NULL;
+    file->extension = extension;
+    file_object->native_destroy = whisky_destroy_native_file;
+    file_object->file_initiator_ref = initiator_reference;
     if (!try_module_get(THIS_MODULE)) {
         whisky_object_put(file_object);
         whisky_device_close_io_reference(device_object);
@@ -48405,7 +51591,6 @@ static u32 whisky_open_native_device_file(
     file->file_name.maximum_length = whisky_file_name_capacity(path_length);
     whisky_nt_KeInitializeEvent(
         (struct whisky_nt_dispatch_event *)file->event, 0, 0);
-    file_object->native_destroy = whisky_destroy_native_file;
     file_object->file_device_ref = device_object;
     mutex_lock(&whisky_nt_native_lock);
     whisky_publish_native_object_locked(file_object);
@@ -49439,8 +52624,10 @@ static void *whisky_nt_map_mdl_pin(struct whisky_nt_mdl_meta *meta, u32 priority
         if (range_result) {
             for (unsigned long i = 0; i < count; ++i)
                 set_pte(whisky_nt_system_ptes[index + i], __pte(0));
+            /* Do not recycle PTE slots or release pinned pages until
+             * all CPUs have invalidated the failed mapping. */
             whisky_nt_flush_kernel_tlb(NULL);
-            whisky_mdl_release_mapping(&alias->release_work);
+            queue_work(whisky_nt_object_wq, &alias->release_work);
             return ERR_PTR(range_result);
         }
     }
@@ -50163,6 +53350,86 @@ static u32 whisky_nt_arc_query(void *device, u32 ioctl, void *output,
     if (information)
         *information = READ_ONCE(iosb.information);
     whisky_nt_IoFreeIrp_impl(irp);
+    return status;
+}
+
+/* SC_ENV::Allocate uses nonpaged NX with the IoPT pool tag. */
+#define WHISKY_DISK_TAG 0x54506f49U
+static void *whisky_disk_alloc(size_t size)
+{
+    return whisky_nt_pool_allocate(WHISKY_NT_POOL_NX, size, WHISKY_DISK_TAG);
+}
+
+static void whisky_disk_free(void *p)
+{
+    whisky_nt_pool_free(p, WHISKY_DISK_TAG, true, 0);
+}
+
+static u32 whisky_disk_crc(const u8 *p, u32 size)
+{
+    return ~crc32_le(~0U, p, size);
+}
+
+static u32 whisky_disk_control(void *device, u32 code, void *out, u32 size, u64 *done)
+{
+    return whisky_nt_arc_query(device, code, out, size, done);
+}
+
+static u32 whisky_disk_transfer(void *device, u64 position, void *out, u32 size, u64 *done)
+{
+    struct whisky_nt_io_status_block iosb = {};
+    struct whisky_nt_irp_meta *meta;
+    s64 offset = position;
+    void *irp, *mdl;
+    u32 status;
+
+    irp = whisky_nt_IoBuildAsynchronousFsdRequest_impl(3, device, out, size, &offset, &iosb);
+    if (!irp)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    meta = whisky_irp_meta_get(irp);
+    ((u8 *)whisky_nt_irp_next_stack(irp))[2] |= 2; /* SL_OVERRIDE_VERIFY_VOLUME */
+    status = whisky_nt_send_synchronous_irp(device, irp, NULL);
+    *done = READ_ONCE(*(u64 *)((u8 *)irp + 0x38));
+    /* The synchronous completion stops unwinding and returns ownership
+     * to us. Buffered transfers still need the system buffer copied out. */
+    if (!whisky_irp_release_buffer(meta, irp, !status && *done == size, *done))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    mdl = xchg((void **)((u8 *)irp + WHISKY_NT_IRP_MDL_ADDRESS_OFFSET), NULL);
+    while (mdl) {
+        void *next = READ_ONCE(*(void **)mdl);
+
+        whisky_nt_MmUnlockPages(mdl);
+        whisky_nt_IoFreeMdl(mdl);
+        mdl = next;
+    }
+    whisky_irp_meta_put(meta);
+    whisky_nt_IoFreeIrp_impl(irp);
+    return status;
+}
+
+#include "whisky_nt_partition.h"
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoReadPartitionTableEx(void *device, void **output)
+{
+    struct whisky_nt_object *object;
+    struct whisky_drive_layout *layout = NULL;
+    u32 status;
+
+    if (whisky_nt_KeGetCurrentIrql())
+        return WHISKY_NT_STATUS_INVALID_DEVICE_STATE;
+    whisky_nt_xstate_suspend();
+    object = whisky_reference_native_body(device, WHISKY_NT_OBJECT_DEVICE);
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (object) {
+        status = whisky_read_layout(device, &layout);
+        if (!output || whisky_copy_to_kernel_nofault(output, &layout, sizeof(layout))) {
+            if (layout)
+                whisky_disk_free(layout);
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        }
+        whisky_object_put(object);
+    }
+    whisky_nt_xstate_resume();
     return status;
 }
 
@@ -54389,6 +57656,11 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeGetCurrentIrql(void)
     return whisky_nt_read_cr8();
 }
 
+static u8 WHISKY_NT_MS_ABI whisky_nt_KeGetEffectiveIrql(void)
+{
+    return irqs_disabled() ? 0xf : whisky_nt_read_cr8();
+}
+
 static u8 whisky_nt_pool_current_irql(void)
 {
     struct whisky_task_context *context;
@@ -54569,6 +57841,25 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeRaiseIrqlToDpcLevel(void)
     whisky_nt_write_cr8(2);
     return previous;
 }
+
+static void whisky_packet_callback(void *routine, void *device, void *irp, bool cancel)
+{
+    struct whisky_nt_image *image = NULL;
+    unsigned int depth;
+    void *target;
+
+    if (!routine || !whisky_image_claim_callback(routine, &image))
+        whisky_nt_bugcheck(0x139, (unsigned long)routine);
+    target = whisky_nt_require_callback_target(routine);
+    depth = whisky_nt_callback_enter();
+    whisky_call_nt_work_item(target, device, irp);
+    if (cancel && this_cpu_read(whisky_nt_cancel_lock_held))
+        whisky_nt_bugcheck(0x11b, (unsigned long)irp);
+    whisky_nt_callback_leave(depth);
+    whisky_image_release_callback(image);
+}
+
+#include "whisky_nt_packet.h"
 
 static u8 whisky_irp_cancel(void *irp, struct whisky_nt_irp_meta *meta,
                             struct whisky_task_context *requestor)
@@ -55124,8 +58415,12 @@ static void *WHISKY_NT_MS_ABI whisky_nt_MmGetSystemAddressForMdlSafe_impl(
     if (!meta->pin)
         goto out;
     mapped = whisky_mdl_publish_system_mapping(meta, priority);
-    if (IS_ERR(mapped))
+    if (IS_ERR(mapped)) {
+        if (READ_ONCE(whisky_mdl_diagnostics))
+            pr_info("whisky_ntmm: MDL mapping refused priority=%08x pages=%lu error=%ld\n",
+                    priority, meta->page_count, PTR_ERR(mapped));
         mapped = NULL;
+    }
 out:
     spin_unlock_irqrestore(&meta->lock, flags);
     whisky_mdl_meta_put(meta);
@@ -57017,27 +60312,41 @@ static void *WHISKY_NT_MS_ABI whisky_nt_AlpcGetMessageAttribute(
     return (void *)(unsigned long)((unsigned long)buffer + offset);
 }
 
-static u32 whisky_nt_alpc_validate_attributes(
-    const struct whisky_nt_alpc_port_attributes *attributes)
+/* AlpcpValidateAndSetPortAttributes normalizes public flags by port type.
+ * The internal LPC bit is never supplied by native ALPC callers. */
+static u32 whisky_alpc_prepare_attributes(
+    struct whisky_nt_alpc_port_attributes *a, enum whisky_alpc_port_type role,
+    bool supplied)
 {
-    if ((attributes->flags & ~WHISKY_NT_ALPC_PORT_FLAGS_VALID) ||
-        attributes->reserved ||
-        (attributes->duplicate_object_types & ~0x0ffeU) ||
-        (attributes->max_message_length &&
-         (attributes->max_message_length < 0x28 ||
-          attributes->max_message_length > U16_MAX)))
+    if (!supplied) {
+        a->security_qos.length = sizeof(a->security_qos);
+        a->security_qos.context_tracking_mode = 1;
+        a->security_qos.effective_only = 1;
+        a->max_message_length = 512;
+        a->max_pool_usage = 0x4000;
+        a->max_section_size = 0x4000;
+        a->max_total_section_size = 0x20000;
+        if (role == WHISKY_ALPC_CLIENT)
+            a->flags = BIT(16);
+    } else if (a->max_message_length < sizeof(struct whisky_nt_port_message) ||
+               a->max_message_length > U16_MAX) {
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (attributes->security_qos.length &&
-        (attributes->security_qos.length !=
-             sizeof(attributes->security_qos) ||
-         attributes->security_qos.impersonation_level > 3 ||
-         attributes->security_qos.context_tracking_mode > 1 ||
-         attributes->security_qos.effective_only > 1 ||
-         attributes->security_qos.reserved[0] ||
-         attributes->security_qos.reserved[1]))
+    }
+    a->flags &= WHISKY_NT_ALPC_PORT_FLAGS_VALID;
+    a->duplicate_object_types &= 0xffd;
+    if (role == WHISKY_ALPC_LISTENER)
+        a->flags |= WHISKY_NT_ALPC_PORT_ALLOW_REQUESTS;
+    else if (role == WHISKY_ALPC_SERVER)
+        a->flags &= ~WHISKY_NT_ALPC_PORT_ALLOW_REQUESTS;
+    if (a->security_qos.context_tracking_mode > 1)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    return WHISKY_NT_STATUS_SUCCESS;
+    if (a->security_qos.impersonation_level > 3)
+        return WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+    return 0;
 }
+
+static void whisky_alpc_shutdown(struct whisky_nt_alpc_port *p,
+                                 const struct whisky_nt_eprocess_layout *closing);
 
 /* The handle reference remains held and table->lock prevents a concurrent
  * handle installation in this process. Target AlpcpClosePort cleans up on
@@ -57064,47 +60373,554 @@ static void whisky_nt_alpc_close_handle_locked(
     else
         owner = port->owner_process ==
             container_of(table, struct whisky_nt_process, handles)->native_object;
-    if (!port->disconnected &&
+    if (!port->stopping &&
         (owner || (port->attributes.flags & WHISKY_NT_ALPC_PORT_FLAG_SYSTEM_PROCESS))) {
+        port->stopping = true;
         port->disconnected = true;
         owner_process = port->owner_process;
         port->owner_process = NULL;
         disconnect = true;
     }
     spin_unlock_irqrestore(&port->lock, flags);
-    if (disconnect)
-        wake_up_all(&port->message_wait);
+    if (disconnect) {
+        /* NtClose selects System for a kernel handle. ObCloseHandleTableEntry
+         * attaches to the table process before invoking AlpcpClosePort. */
+        const struct whisky_nt_object *closing = table == &whisky_kernel_handles ?
+            owner_process : container_of(table, struct whisky_nt_process, handles)->native_object;
+
+        whisky_alpc_shutdown(port, closing ? closing->native_body : NULL);
+    }
     whisky_object_put(owner_process);
+}
+
+/* Each mapping gets a distinct open file description of the same shmem
+ * inode. Splitting and moving VMAs preserves this identity and the section
+ * page cache. A second mapping at the old address has a different identity.
+ * Install ViewUnmap before the VMA is visible to fork. */
+static int whisky_alpc_map_file(struct file *setup, struct vm_area_struct *vma)
+{
+    struct whisky_nt_alpc_view *view = setup->private_data;
+    int error;
+
+    if (vma->vm_pgoff != view->offset >> PAGE_SHIFT ||
+        vma->vm_end - vma->vm_start != view->size ||
+        !(vma->vm_flags & VM_SHARED) || (vma->vm_flags & VM_EXEC))
+        return -EINVAL;
+    vma_set_file(vma, view->mapping);
+    error = vfs_mmap(view->mapping, vma);
+    if (!error) {
+        vm_flags_set(vma, VM_DONTCOPY | VM_DONTEXPAND);
+        vm_flags_clear(vma, VM_MAYEXEC);
+    }
+    return error;
+}
+
+static const struct file_operations whisky_alpc_setup_ops = {
+    .owner = THIS_MODULE,
+    .mmap = whisky_alpc_map_file,
+};
+
+struct whisky_view_removal {
+    struct file *mapping;
+    unsigned long start;
+};
+
+/* vm_munmap takes mmap_lock internally, so checking ownership before
+ * calling it would race MAP_FIXED. Use the file selector inside do_mmap's
+ * write lock. The input address is deliberately outside user space so a
+ * path skipping the selector cannot overwrite a user mapping. */
+static unsigned long whisky_view_select(struct file *file, unsigned long addr,
+                                        unsigned long len, unsigned long off,
+                                        unsigned long flags)
+{
+    struct whisky_view_removal *request = file->private_data;
+    struct vm_area_struct *vma;
+
+    mmap_assert_write_locked(current->mm);
+    if (addr != TASK_SIZE || !(flags & MAP_FIXED) || off)
+        return -EINVAL;
+    vma = find_vma(current->mm, request->start);
+    if (!vma || vma->vm_file != request->mapping ||
+        vma->vm_start != request->start || vma->vm_end - vma->vm_start != len)
+        return -ESTALE;
+    return vma->vm_start;
+}
+
+/* Stock 6.18 __mmap_setup closes overlapping VMAs before asking the new
+ * file to map. This private file has no pages to install. After close,
+ * vms_abort_munmap_vmas completes the removal and leaves a hole. Verify
+ * disappearance by identity below, including on other kernel versions. */
+static int whisky_view_leave_hole(struct file *file, struct vm_area_struct *vma)
+{
+    return -ENXIO;
+}
+
+static const struct file_operations whisky_view_removal_ops = {
+    /* Private synchronous file. Unload also needs this after MODULE_STATE_GOING. */
+    .get_unmapped_area = whisky_view_select,
+    .mmap = whisky_view_leave_hole,
+};
+
+static int whisky_remove_current_views(struct file *mapping)
+{
+    struct whisky_view_removal request = { .mapping = mapping };
+    struct file *remove;
+    unsigned long cursor = 0;
+    unsigned int retries = 0;
+    int result = 0;
+
+    remove = anon_inode_getfile("whisky_view_remove", &whisky_view_removal_ops,
+                                &request, O_RDONLY);
+    if (IS_ERR(remove))
+        return PTR_ERR(remove);
+    for (;;) {
+        struct vm_area_struct *vma;
+        unsigned long len, ret;
+
+        mmap_read_lock(current->mm);
+        vma = find_vma(current->mm, cursor);
+        while (vma && vma->vm_file != mapping)
+            vma = find_vma(current->mm, vma->vm_end);
+        if (!vma) {
+            mmap_read_unlock(current->mm);
+            if (!cursor)
+                break;
+            /* Recheck for moves behind the cursor and kernels that
+             * retained a VMA when the replacement declined to map. */
+            cursor = 0;
+            if (++retries > 32) {
+                result = -EBUSY;
+                break;
+            }
+            continue;
+        }
+        request.start = vma->vm_start;
+        len = vma->vm_end - request.start;
+        mmap_read_unlock(current->mm);
+        ret = vm_mmap(remove, TASK_SIZE, len, PROT_NONE, MAP_FIXED | MAP_PRIVATE, 0);
+        if (ret == -ESTALE && ++retries <= 32) {
+            cursor = 0;
+            continue;
+        }
+        if (ret != -ENXIO) {
+            result = IS_ERR_VALUE(ret) ? (int)ret : -EIO;
+            break;
+        }
+        cursor = request.start + len;
+        cond_resched();
+    }
+    /* Neither callback installs this file in a VMA. Complete its final
+     * release here while the private operations table is still live. */
+    __fput_sync(remove);
+    return result;
+}
+
+struct whisky_view_work {
+    struct work_struct work;
+    struct mm_struct *mm;
+    struct file *mapping;
+    int result;
+};
+
+/* mmgrab preserves identity only. A dying mm owns its exit_mmap. */
+static int whisky_remove_borrowed_views(struct mm_struct *mm, struct file *mapping)
+{
+    int result;
+
+    if (!mmget_not_zero(mm))
+        return 0;
+    kthread_use_mm(mm);
+    result = whisky_remove_current_views(mapping);
+    kthread_unuse_mm(mm);
+    mmput(mm);
+    return result;
+}
+
+static void whisky_remove_remote_views(struct work_struct *work)
+{
+    struct whisky_view_work *job = container_of(work, struct whisky_view_work, work);
+
+    job->result = whisky_remove_borrowed_views(job->mm, job->mapping);
+}
+
+static int whisky_remove_views(struct mm_struct *mm, struct file *mapping)
+{
+    struct whisky_view_work job = { .mm = mm, .mapping = mapping };
+
+    if (mm == current->mm)
+        return whisky_remove_current_views(mapping);
+    /* In particular, object destruction runs on a reclaim workqueue.
+     * Borrow directly so its forward progress never depends on events. */
+    if (!current->mm && (current->flags & PF_KTHREAD))
+        return whisky_remove_borrowed_views(mm, mapping);
+    /* A kernel handle can be deleted from a different user process. Never
+     * replace its active mm. The worker borrows the live owner instead. */
+    INIT_WORK_ONSTACK(&job.work, whisky_remove_remote_views);
+    schedule_work(&job.work);
+    flush_work(&job.work);
+    destroy_work_on_stack(&job.work);
+    return job.result;
+}
+
+struct whisky_alpc_map_work {
+    struct work_struct work;
+    struct whisky_nt_alpc_view *view;
+    struct mm_struct *mm;
+    struct file *setup;
+    const struct cred *cred;
+    u32 status;
+};
+
+static u32 whisky_alpc_map_current(struct whisky_alpc_map_work *job)
+{
+    struct whisky_nt_alpc_view *view = job->view;
+    unsigned long base;
+
+    base = vm_mmap(job->setup, 0, view->size, PROT_READ | PROT_WRITE,
+                   MAP_SHARED, view->offset);
+    if (IS_ERR_VALUE(base))
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    view->base = (void *)base;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 whisky_alpc_map_borrowed(struct whisky_alpc_map_work *job)
+{
+    const struct cred *previous;
+    u32 status;
+
+    /* MiMapViewOfDataSection +6231c8 tests AddressSpaceDeleted before
+     * installing the VAD and returns c000010a at +6231d3. */
+    if (!mmget_not_zero(job->mm))
+        return 0xc000010aU;
+    previous = override_creds(job->cred);
+    kthread_use_mm(job->mm);
+    status = whisky_alpc_map_current(job);
+    kthread_unuse_mm(job->mm);
+    revert_creds(previous);
+    mmput(job->mm);
+    return status;
+}
+
+static void whisky_alpc_map_remote(struct work_struct *work)
+{
+    struct whisky_alpc_map_work *job =
+        container_of(work, struct whisky_alpc_map_work, work);
+
+    job->status = whisky_alpc_map_borrowed(job);
+}
+
+/* AlpcpCreateView +5f4e56 selects the port's process, independently of
+ * the section creator checked by AlpcpCreateRegion +70cf9e. */
+static u32 whisky_alpc_map_user(struct whisky_nt_alpc_view *view,
+                                struct mm_struct *owner_mm)
+{
+    struct whisky_alpc_map_work job = { .view = view, .mm = owner_mm };
+    u32 status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+
+    view->mapping = dentry_open(&view->section->file->f_path, O_RDWR, current_cred());
+    if (IS_ERR(view->mapping))
+        return status;
+    job.setup = anon_inode_getfile("whisky_alpc_setup", &whisky_alpc_setup_ops, view, O_RDWR);
+    if (IS_ERR(job.setup))
+        goto fail;
+    job.cred = get_current_cred();
+    if (owner_mm == current->mm) {
+        status = whisky_alpc_map_current(&job);
+    } else if (!current->mm && (current->flags & PF_KTHREAD)) {
+        status = whisky_alpc_map_borrowed(&job);
+    } else {
+        INIT_WORK_ONSTACK(&job.work, whisky_alpc_map_remote);
+        schedule_work(&job.work);
+        flush_work(&job.work);
+        destroy_work_on_stack(&job.work);
+        status = job.status;
+    }
+    put_cred(job.cred);
+    fput(job.setup);
+    if (status)
+        goto fail;
+    view->mm = owner_mm;
+    mmgrab(view->mm);
+    return WHISKY_NT_STATUS_SUCCESS;
+fail:
+    fput(view->mapping);
+    return status;
+}
+
+/* AlpcpCreateView +5f4f01 maps the region in system space for a System
+ * port. Hold every page until MmUnmapViewInSystemSpace (+80aa5c). */
+static bool whisky_alpc_map_system(struct whisky_nt_alpc_view *view)
+{
+    struct address_space *mapping = view->section->file->f_mapping;
+    size_t count = view->size >> PAGE_SHIFT;
+    unsigned int i;
+
+    if (count > UINT_MAX)
+        return false;
+    view->pages = kvmalloc_array(count, sizeof(*view->pages), GFP_KERNEL_ACCOUNT);
+    if (!view->pages)
+        return false;
+    for (i = 0; i < count; ++i) {
+        struct page *page = shmem_read_mapping_page(mapping, (view->offset >> PAGE_SHIFT) + i);
+
+        if (IS_ERR(page))
+            goto fail;
+        view->pages[i] = page;
+    }
+    view->base = vmap(view->pages, count, VM_MAP, PAGE_KERNEL);
+    if (view->base)
+        return true;
+fail:
+    while (i)
+        put_page(view->pages[--i]);
+    kvfree(view->pages);
+    return false;
+}
+
+static void whisky_alpc_section_put(struct whisky_nt_alpc_section *section)
+{
+    if (!refcount_dec_and_test(&section->refs))
+        return;
+    WARN_ON_ONCE(!list_empty(&section->regions));
+    fput(section->file);
+    whisky_object_put(section->resource.creator);
+    kfree(section);
+}
+
+static bool whisky_views_stopping;
+static LIST_HEAD(whisky_retired_views);
+
+/* Allocated before publishing an independent recipient mapping. The file
+ * and mm identities survive channel retirement and failed host removal. */
+struct whisky_user_mapping {
+    struct list_head link;
+    struct file *file;
+    struct mm_struct *mm;
+};
+
+static LIST_HEAD(whisky_retired_mappings);
+static DEFINE_SPINLOCK(whisky_retired_lock);
+static atomic_t whisky_pending_views = ATOMIC_INIT(0);
+
+static void whisky_alpc_release_view(struct whisky_nt_alpc_view *view)
+{
+    if (view->mm) {
+        fput(view->mapping);
+        mmdrop(view->mm);
+    } else {
+        vunmap(view->base);
+        for (size_t i = 0; i < view->size >> PAGE_SHIFT; i++)
+            put_page(view->pages[i]);
+        kvfree(view->pages);
+    }
+    list_del(&view->link);
+    list_del(&view->region);
+    whisky_alpc_section_put(view->section);
+    kfree(view);
+}
+
+/* Only destroyed ports transfer views here. No allocator can walk their
+ * regions again. A single worker serializes releases sharing a section. */
+static void whisky_alpc_retry_views(struct work_struct *work);
+static DECLARE_DELAYED_WORK(whisky_view_retry, whisky_alpc_retry_views);
+
+static void whisky_release_user_mapping(struct whisky_user_mapping *mapping)
+{
+    fput(mapping->file);
+    mmdrop(mapping->mm);
+    kfree(mapping);
+}
+
+static int whisky_retire_user_mapping(struct whisky_user_mapping *mapping)
+{
+    int error = whisky_remove_views(mapping->mm, mapping->file);
+
+    if (!error) {
+        whisky_release_user_mapping(mapping);
+        return 0;
+    }
+    spin_lock(&whisky_retired_lock);
+    atomic_inc(&whisky_pending_views);
+    list_add_tail(&mapping->link, &whisky_retired_mappings);
+    if (!whisky_views_stopping)
+        queue_delayed_work(whisky_nt_object_wq, &whisky_view_retry, HZ);
+    spin_unlock(&whisky_retired_lock);
+    return error;
+}
+
+static void whisky_drain_views(void)
+{
+    struct whisky_nt_alpc_view *view, *next;
+    struct whisky_user_mapping *mapping, *mapping_next;
+    LIST_HEAD(batch);
+    LIST_HEAD(mappings);
+
+    spin_lock(&whisky_retired_lock);
+    list_splice_init(&whisky_retired_views, &batch);
+    list_splice_init(&whisky_retired_mappings, &mappings);
+    spin_unlock(&whisky_retired_lock);
+    list_for_each_entry_safe(view, next, &batch, link) {
+        int error = whisky_remove_views(view->mm, view->mapping);
+
+        if (error)
+            continue;
+        whisky_alpc_release_view(view);
+        atomic_dec(&whisky_pending_views);
+    }
+    list_for_each_entry_safe(mapping, mapping_next, &mappings, link) {
+        int error = whisky_remove_views(mapping->mm, mapping->file);
+
+        if (error)
+            continue;
+        list_del(&mapping->link);
+        whisky_release_user_mapping(mapping);
+        atomic_dec(&whisky_pending_views);
+    }
+    if (!list_empty(&batch) || !list_empty(&mappings)) {
+        spin_lock(&whisky_retired_lock);
+        list_splice_tail_init(&batch, &whisky_retired_views);
+        list_splice_tail_init(&mappings, &whisky_retired_mappings);
+        if (!whisky_views_stopping)
+            queue_delayed_work(whisky_nt_object_wq, &whisky_view_retry, HZ);
+        spin_unlock(&whisky_retired_lock);
+    }
+}
+
+static void whisky_alpc_retry_views(struct work_struct *work)
+{
+    whisky_drain_views();
+}
+
+/* +64a766 reports deletion of the blob. +685664 ignores the later
+ * unmap result. Keep failed extents reserved even after port destruction. */
+static void whisky_alpc_delete_view(struct whisky_nt_alpc_view *view, bool final)
+{
+    view->deleted = true;
+    if (view->mm) {
+        int error = whisky_remove_views(view->mm, view->mapping);
+
+        if (error) {
+            pr_warn_ratelimited("whisky_ntmm: ALPC view retirement failed error=%d final=%d\n",
+                                error, final);
+            return;
+        }
+    }
+    whisky_alpc_release_view(view);
+}
+
+/* AlpcpChargePagedPoolQuota consumes cached credit before charging the
+ * process. Return caches only amounts below one page. The system process
+ * is exempt from process pool charges. Backing is also host-accounted. */
+static_assert(offsetof(struct whisky_nt_eprocess_layout, alpc_context) + 0x18 == 0x818);
+
+static bool whisky_alpc_quota(struct whisky_alpc_resource *resource, size_t bytes,
+                              bool release)
+{
+    struct whisky_nt_eprocess_layout *process = resource->creator->native_body;
+    u64 *cache = (u64 *)(process->alpc_context + 0x18);
+    unsigned long flags;
+    bool ok = true;
+
+    spin_lock_irqsave(&whisky_nt_pool_quota_lock, flags);
+    if (release && bytes < PAGE_SIZE && *cache < PAGE_SIZE - bytes)
+        *cache += bytes;
+    else if (!release && *cache >= bytes)
+        *cache -= bytes;
+    else {
+        if (release) {
+            whisky_nt_pool_quota_return_locked(process, resource->system, 1, bytes);
+        } else {
+            ok = whisky_nt_pool_quota_charge_locked(process, resource->system, 1, bytes);
+        }
+    }
+    spin_unlock_irqrestore(&whisky_nt_pool_quota_lock, flags);
+    return ok;
+}
+
+static void whisky_alpc_resource_put(struct whisky_alpc_resource *resource)
+{
+    struct whisky_alpc_reserve *reserve;
+
+    if (resource->kind == WHISKY_ALPC_SECTION) {
+        whisky_alpc_section_put(container_of(resource,
+            struct whisky_nt_alpc_section, resource));
+        return;
+    }
+    if (resource->kind == WHISKY_ALPC_SECURITY) {
+        struct whisky_alpc_security *security =
+            container_of(resource, struct whisky_alpc_security, resource);
+
+        whisky_alpc_quota(resource, 0xa0, true);
+        whisky_object_put(security->token);
+        whisky_object_put(resource->creator);
+        kfree(security);
+        return;
+    }
+    reserve = container_of(resource, struct whisky_alpc_reserve, resource);
+    if (reserve->charge)
+        whisky_alpc_quota(resource, reserve->charge, true);
+    kvfree(reserve->extension);
+    kvfree(reserve->message);
+    whisky_object_put(resource->creator);
+    kfree(reserve);
 }
 
 static void whisky_nt_alpc_port_destroy(struct whisky_nt_object *object)
 {
     struct whisky_nt_alpc_port *port = object->native_body;
-    struct whisky_nt_alpc_message *message, *next;
+    unsigned long index;
+    struct whisky_alpc_resource *resource;
+    struct whisky_nt_alpc_view *view, *view_next;
+    struct whisky_nt_object *callback_object;
+    struct whisky_nt_object *owner_process;
     unsigned long flags;
 
+    /* Serialize teardown with section/view operations, then perform all
+     * potentially sleeping cleanup after releasing the port lock. */
     spin_lock_irqsave(&port->lock, flags);
     port->stopping = true;
     port->disconnected = true;
-    spin_unlock_irqrestore(&port->lock, flags);
-    wake_up_all(&port->message_wait);
-    list_for_each_entry_safe(message, next, &port->queued_messages, link) {
-        list_del(&message->link);
-        kfree(message->bytes);
-        kfree(message);
-    }
-    if (port->callback_object) {
-        whisky_object_put(port->callback_object);
-        port->callback_object = NULL;
-    }
-    whisky_object_put(port->owner_process);
+    callback_object = port->callback_object;
+    port->callback_object = NULL;
+    owner_process = port->owner_process;
     port->owner_process = NULL;
+    spin_unlock_irqrestore(&port->lock, flags);
+
+    /* Native ALPC sends only in the close callback. Deletion can run later
+     * on an unrelated worker, including for a non-owner kernel handle. */
+    whisky_alpc_shutdown(port, NULL);
+    whisky_object_put(port->client_token);
+    /* All operations retain the port object through resource unlock. */
+    list_for_each_entry_safe(view, view_next, &port->views, link)
+        whisky_alpc_delete_view(view, true);
+    /* Publish the whole batch after the last region mutation on this
+     * port. The resource table still owns its independent references. */
+    if (!list_empty(&port->views)) {
+        spin_lock(&whisky_retired_lock);
+        list_for_each_entry(view, &port->views, link)
+            atomic_inc(&whisky_pending_views);
+        list_splice_tail_init(&port->views, &whisky_retired_views);
+        if (!whisky_views_stopping)
+            queue_delayed_work(whisky_nt_object_wq, &whisky_view_retry, HZ);
+        spin_unlock(&whisky_retired_lock);
+    }
+    xa_for_each(&port->resources, index, resource) {
+        xa_erase(&port->resources, index);
+        whisky_alpc_resource_put(resource);
+    }
+    xa_destroy(&port->resources);
+    whisky_object_put(callback_object);
+    whisky_object_put(owner_process);
+    if (port->owner_mm)
+        mmdrop(port->owner_mm);
 }
 
 static u32 whisky_nt_ZwAlpcCreatePort_impl(
     unsigned long *port_handle,
     const struct whisky_nt_object_attributes_header *object_attributes,
-    const struct whisky_nt_alpc_port_attributes *port_attributes)
+    const struct whisky_nt_alpc_port_attributes *port_attributes,
+    enum whisky_alpc_port_type role)
 {
     struct whisky_nt_object_attributes_header attributes = {};
     struct whisky_nt_alpc_port_attributes captured_port_attributes = {};
@@ -57136,7 +60952,8 @@ static u32 whisky_nt_ZwAlpcCreatePort_impl(
             &captured_port_attributes, port_attributes,
             sizeof(captured_port_attributes)))
         return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    status = whisky_nt_alpc_validate_attributes(&captured_port_attributes);
+    status = whisky_alpc_prepare_attributes(&captured_port_attributes, role,
+                                           port_attributes != NULL);
     if (status != WHISKY_NT_STATUS_SUCCESS)
         return status;
 
@@ -57203,10 +61020,14 @@ static u32 whisky_nt_ZwAlpcCreatePort_impl(
         goto out;
     }
     spin_lock_init(&port->lock);
-    init_waitqueue_head(&port->message_wait);
-    INIT_LIST_HEAD(&port->queued_messages);
+    INIT_LIST_HEAD(&port->connections);
+    INIT_LIST_HEAD(&port->connection_link);
+    mutex_init(&port->resource_lock);
+    xa_init_flags(&port->resources, XA_FLAGS_ALLOC);
+    INIT_LIST_HEAD(&port->views);
+    port->role = role;
+    port->connecting = role == WHISKY_ALPC_CLIENT;
     port->attributes = captured_port_attributes;
-    port->next_message_id = 1;
     object = whisky_alloc_native_object(WHISKY_NT_OBJECT_ALPC_PORT,
                                         port, sizeof(*port), NULL);
     if (!object) {
@@ -57228,6 +61049,10 @@ static u32 whisky_nt_ZwAlpcCreatePort_impl(
     if (owner_process) {
         port->owner_process = whisky_object_get(owner_process->native_object);
         port->owner_system = owner_process->leader == &init_task;
+        if (!port->owner_system && current->mm) {
+            port->owner_mm = current->mm;
+            mmgrab(port->owner_mm);
+        }
     }
     object->security_descriptor = security_descriptor;
     object->security_descriptor_length = security_descriptor_length;
@@ -57348,8 +61173,1787 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreatePort(
 
     whisky_nt_xstate_suspend();
     status = whisky_nt_ZwAlpcCreatePort_impl(port_handle, object_attributes,
-                                              port_attributes);
+                                              port_attributes, WHISKY_ALPC_LISTENER);
     whisky_nt_xstate_resume();
+    return status;
+}
+
+/* A driver holds kernel FPU state. Release it before any faultable
+ * access, blocking allocation, mutex or wait, including error paths. */
+static void whisky_nt_end_host_scope(bool *suspended)
+{
+    if (*suspended)
+        whisky_nt_xstate_resume();
+}
+
+#define WHISKY_NT_HOST_SCOPE \
+    bool host_suspended __attribute__((cleanup(whisky_nt_end_host_scope))) = \
+        (whisky_nt_xstate_suspend(), true)
+
+/* All Zw ALPC resource operations run in KernelMode. Keep the referenced
+ * port through unlock and serialize output publication with table lookup. */
+struct whisky_alpc_scope {
+    struct whisky_task_context *context;
+    struct whisky_nt_object *object;
+    struct whisky_nt_alpc_port *port;
+};
+
+static u32 whisky_alpc_enter(struct whisky_alpc_scope *scope, unsigned long handle)
+{
+    u32 status;
+
+    whisky_nt_KeEnterCriticalRegion();
+    whisky_nt_xstate_suspend();
+    scope->context = whisky_find_task_context_get(current);
+    scope->object = whisky_reference_handle(
+        scope->context ? scope->context->process : NULL, handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true, &status);
+    if (!scope->object)
+        return status;
+    scope->port = scope->object->native_body;
+    mutex_lock(&scope->port->resource_lock);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static void whisky_alpc_leave(struct whisky_alpc_scope *scope)
+{
+    if (scope->port)
+        mutex_unlock(&scope->port->resource_lock);
+    whisky_object_put(scope->object);
+    if (scope->context)
+        whisky_context_put(scope->context);
+    whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
+}
+
+#define WHISKY_ALPC_SCOPE \
+    WHISKY_NT_SERVICE_MODE_SCOPE; \
+    struct whisky_alpc_scope scope __attribute__((cleanup(whisky_alpc_leave))) = {}
+
+static bool whisky_alpc_disconnected(struct whisky_nt_alpc_port *port)
+{
+    unsigned long flags;
+    bool disconnected;
+
+    spin_lock_irqsave(&port->lock, flags);
+    disconnected = port->stopping || port->disconnected;
+    spin_unlock_irqrestore(&port->lock, flags);
+    return disconnected;
+}
+
+static u32 whisky_alpc_publish(struct whisky_nt_alpc_port *port,
+                              struct whisky_alpc_resource *resource)
+{
+    lockdep_assert_held(&port->resource_lock);
+    if (whisky_alpc_disconnected(port))
+        return WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    /* AlpcAddHandleTableEntry returns the first free index plus 0x10. */
+    if (xa_alloc(&port->resources, &resource->id, resource,
+                 XA_LIMIT(0x10, INT_MAX), GFP_KERNEL))
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 whisky_alpc_delete_resource(unsigned long handle, u32 id,
+                                      enum whisky_alpc_kind kind)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_alpc_resource *resource;
+    u32 status = whisky_alpc_enter(&scope, handle);
+
+    if (status)
+        return status;
+    resource = xa_load(&scope.port->resources, id);
+    if (!resource || resource->kind != kind)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    xa_erase(&scope.port->resources, id);
+    whisky_alpc_resource_put(resource);
+    return WHISKY_NT_STATUS_SUCCESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateResourceReserve(
+    unsigned long port_handle, u32 flags, size_t size, u32 *id)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_alpc_reserve *reserve;
+    struct whisky_alpc_resource *resource;
+    u32 tagged;
+    u32 status = whisky_alpc_enter(&scope, port_handle);
+
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (status)
+        return status;
+    if (size > 0xffd7)
+        return WHISKY_NT_STATUS_BUFFER_OVERFLOW;
+    if (size < sizeof(struct whisky_nt_port_message))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!scope.context)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    reserve = kzalloc(sizeof(*reserve), GFP_KERNEL_ACCOUNT);
+    if (!reserve)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    resource = &reserve->resource;
+    resource->kind = WHISKY_ALPC_RESERVE;
+    resource->creator = whisky_object_get(scope.context->process->native_object);
+    resource->system = scope.context->process->leader == &init_task;
+    /* AlpcpAvailableBufferSize reports size - sizeof(PORT_MESSAGE).
+     * Capture reserves the remaining header-sized extension separately. */
+    if (!whisky_alpc_quota(resource, 0x318, false)) {
+        status = WHISKY_ALPC_QUOTA_EXCEEDED;
+        goto fail;
+    }
+    reserve->charge = 0x318;
+    reserve->size = size;
+    reserve->message = kvzalloc(size, GFP_KERNEL_ACCOUNT);
+    reserve->extension = kvzalloc(sizeof(*reserve->message), GFP_KERNEL_ACCOUNT);
+    if (!reserve->message || !reserve->extension) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+    reserve->message->total_length = sizeof(*reserve->message);
+    if (!whisky_alpc_quota(resource, sizeof(*reserve->message), false)) {
+        status = WHISKY_ALPC_QUOTA_EXCEEDED;
+        goto fail;
+    }
+    reserve->charge += sizeof(*reserve->message);
+    status = whisky_alpc_publish(scope.port, resource);
+    if (status)
+        goto fail;
+    tagged = resource->id | WHISKY_ALPC_RESERVE_TAG;
+    if (whisky_copy_to_kernel_nofault(id, &tagged, sizeof(tagged))) {
+        xa_erase(&scope.port->resources, resource->id);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto fail;
+    }
+    return WHISKY_NT_STATUS_SUCCESS;
+fail:
+    whisky_alpc_resource_put(resource);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteResourceReserve(
+    unsigned long port_handle, u32 flags, u32 id)
+{
+    if (flags || !(id & WHISKY_ALPC_RESERVE_TAG))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    return whisky_alpc_delete_resource(port_handle, id & ~WHISKY_ALPC_RESERVE_TAG,
+                                       WHISKY_ALPC_RESERVE);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreatePortSection(
+    unsigned long port_handle, u32 flags, unsigned long section_handle,
+    size_t section_size, u64 *alpc_section_handle, size_t *actual_size)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_nt_alpc_section *section;
+    struct whisky_nt_object *backing;
+    u64 id;
+    size_t rounded;
+    u32 status = whisky_alpc_enter(&scope, port_handle);
+
+    if ((flags & ~0x40000U) || (flags && section_handle))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (status)
+        return status;
+    if (!section_size || check_add_overflow(section_size,
+            (size_t)SZ_64K - 1, &rounded))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    rounded = round_down(rounded, SZ_64K);
+    if (rounded > MAX_LFS_FILESIZE)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (READ_ONCE(scope.port->attributes.flags) & 0x1000000)
+        return 0xc0000706U;
+    if (flags || !scope.context)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    section = kzalloc(sizeof(*section), GFP_KERNEL);
+    if (!section)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    if (section_handle) {
+        backing = whisky_reference_handle(scope.context->process, section_handle,
+            WHISKY_NT_OBJECT_SECTION, 6, true, &status);
+        if (!backing) {
+            kfree(section);
+            return status;
+        }
+        if (!backing->section_file || section_size > backing->section_size ||
+            !(backing->section_protection & PROT_WRITE)) {
+            whisky_object_put(backing);
+            kfree(section);
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        }
+        section->file = get_file(backing->section_file);
+        whisky_object_put(backing);
+    } else {
+        section->file = shmem_file_setup("whisky_alpc_section", rounded, 0);
+        if (IS_ERR(section->file)) {
+            kfree(section);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    section->resource.kind = WHISKY_ALPC_SECTION;
+    section->resource.creator = whisky_object_get(scope.context->process->native_object);
+    section->size = rounded;
+    INIT_LIST_HEAD(&section->regions);
+    refcount_set(&section->refs, 1);
+    status = whisky_alpc_publish(scope.port, &section->resource);
+    if (status)
+        goto fail;
+    id = section->resource.id;
+    if (whisky_copy_to_kernel_nofault(alpc_section_handle, &id, sizeof(id)) ||
+        whisky_copy_to_kernel_nofault(actual_size, &rounded, sizeof(rounded))) {
+        xa_erase(&scope.port->resources, id);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto fail;
+    }
+    return WHISKY_NT_STATUS_SUCCESS;
+fail:
+    whisky_alpc_section_put(section);
+    return status;
+}
+
+/* AlpcpCreateRegion chooses the smallest fitting internal gap before
+ * trying the unused space beyond the final region. */
+static bool whisky_alpc_place_region(struct whisky_nt_alpc_section *section,
+                                    struct whisky_nt_alpc_view *view)
+{
+    struct list_head *before = &section->regions;
+    struct whisky_nt_alpc_view *entry;
+    size_t cursor = 0, best = SIZE_MAX;
+
+    list_for_each_entry(entry, &section->regions, region) {
+        size_t gap = entry->offset - cursor;
+
+        if (gap >= view->extent && gap < best) {
+            best = gap;
+            view->offset = cursor;
+            before = &entry->region;
+            if (gap == view->extent)
+                break;
+        }
+        cursor = entry->offset + entry->extent;
+    }
+    if (best == SIZE_MAX) {
+        if (view->extent > section->size - cursor)
+            return false;
+        view->offset = cursor;
+    }
+    list_add_tail(&view->region, before);
+    return true;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateSectionView(
+    unsigned long port_handle, u32 flags,
+    struct whisky_nt_alpc_data_view_attributes *view_attributes)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_nt_alpc_data_view_attributes attributes;
+    struct whisky_nt_alpc_section *section;
+    struct whisky_alpc_resource *resource;
+    struct whisky_nt_alpc_view *view, *next;
+    unsigned long irq_flags;
+    bool system;
+    size_t extent, limit;
+    u32 status = whisky_alpc_enter(&scope, port_handle);
+
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (copy_from_kernel_nofault(&attributes, view_attributes, sizeof(attributes)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (attributes.flags || attributes.view_base || !attributes.view_size ||
+        check_add_overflow((size_t)attributes.view_size, (size_t)SZ_64K - 1, &extent))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (status)
+        return status;
+    resource = xa_load(&scope.port->resources, (u32)attributes.section_handle);
+    if (!resource || resource->kind != WHISKY_ALPC_SECTION)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    if (!scope.context || resource->creator != scope.context->process->native_object)
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    system = READ_ONCE(scope.port->attributes.flags) & WHISKY_NT_ALPC_PORT_FLAG_SYSTEM_PROCESS;
+    if (!system && !scope.port->owner_mm)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    list_for_each_entry_safe(view, next, &scope.port->views, link)
+        if (view->deleted)
+            whisky_alpc_delete_view(view, false);
+    section = container_of(resource, struct whisky_nt_alpc_section, resource);
+    view = kzalloc(sizeof(*view), GFP_KERNEL);
+    if (!view)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    view->section = section;
+    view->size = PAGE_ALIGN(attributes.view_size);
+    view->extent = round_down(extent, SZ_64K);
+    if (!whisky_alpc_place_region(section, view)) {
+        kfree(view);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    spin_lock_irqsave(&scope.port->lock, irq_flags);
+    limit = scope.port->attributes.max_view_size;
+    spin_unlock_irqrestore(&scope.port->lock, irq_flags);
+    status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    if (whisky_alpc_disconnected(scope.port))
+        goto fail;
+    status = WHISKY_ALPC_QUOTA_EXCEEDED;
+    if (limit && view->size > limit)
+        goto fail;
+    status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (view->offset + view->size > i_size_read(file_inode(section->file)))
+        goto fail;
+    status = system ?
+        (whisky_alpc_map_system(view) ? WHISKY_NT_STATUS_SUCCESS :
+                                      WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES) :
+        whisky_alpc_map_user(view, scope.port->owner_mm);
+    if (status)
+        goto fail;
+    refcount_inc(&section->refs);
+    list_add_tail(&view->link, &scope.port->views);
+    if (whisky_copy_to_kernel_nofault(&view_attributes->view_base, &view->base,
+                                      sizeof(view->base)) ||
+        whisky_copy_to_kernel_nofault(&view_attributes->view_size, &view->size,
+                                      sizeof(view->size))) {
+        whisky_alpc_delete_view(view, false);
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    return WHISKY_NT_STATUS_SUCCESS;
+fail:
+    list_del(&view->region);
+    kfree(view);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteSectionView(
+    unsigned long port_handle, u32 flags, void *view_base)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_nt_alpc_view *view;
+    u32 status = whisky_alpc_enter(&scope, port_handle);
+
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (status)
+        return status;
+    list_for_each_entry(view, &scope.port->views, link) {
+        if (view->deleted || view->base != view_base)
+            continue;
+        whisky_alpc_delete_view(view, false);
+        return WHISKY_NT_STATUS_SUCCESS;
+    }
+    return WHISKY_ALPC_INVALID_ADDRESS;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeletePortSection(
+    unsigned long port_handle, u32 flags, u64 section_handle)
+{
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    return whisky_alpc_delete_resource(port_handle, (u32)section_handle,
+                                       WHISKY_ALPC_SECTION);
+}
+
+/* A listener, client and accepted port are separate object-manager
+ * objects. Endpoint links are weak and are only followed under this
+ * mutex. Final deletion takes the same mutex before freeing a body.
+ * No handle table operation may run with this mutex held. */
+#define ALPC_CONNECTION 10
+#define ALPC_REQUEST 1
+#define ALPC_REPLY 2
+#define ALPC_DATAGRAM 3
+#define ALPC_CONTEXT BIT(29)
+#define ALPC_REFUSED 0xc0000041U
+#define ALPC_NO_MESSAGE 0xc0000702U
+#define ALPC_MISMATCH 0xc000021fU
+#define ALPC_CANCELLED 0xc0000703U
+
+struct whisky_alpc_context_attr {
+    void *port_context;
+    void *message_context;
+    u32 sequence;
+    u32 id;
+    u32 callback;
+    u32 padding;
+};
+
+struct whisky_alpc_transfer {
+    struct list_head link;
+    struct whisky_nt_alpc_port *sender;
+    struct whisky_nt_alpc_port *receiver;
+    struct whisky_nt_alpc_port *inbox;
+    struct whisky_nt_port_message *data;
+    struct whisky_alpc_context_attr attr;
+    void *sender_context;
+    struct whisky_nt_object *security_token;
+    /* Only a synchronous transfer retains the originating thread's
+     * process. Asynchronous lookup checks the owner of the sending port. */
+    struct whisky_nt_object *waiting_process;
+    struct whisky_nt_object *rm_receiver;
+    struct whisky_rm_transport *rm_transport;
+    const struct whisky_nt_audit_parameters *rm_record;
+    struct whisky_rm_view *rm_view;
+    u64 security_handle;
+    u32 security_level;
+    bool synchronous;
+    bool received;
+    bool finished;
+    bool canceled;
+    u32 status;
+};
+
+static DEFINE_MUTEX(whisky_alpc_transport);
+static LIST_HEAD(whisky_alpc_transfers);
+static LIST_HEAD(whisky_alpc_reserved);
+static DECLARE_WAIT_QUEUE_HEAD(whisky_alpc_changed);
+static u32 whisky_alpc_sequence;
+
+static void whisky_rm_clear_locked(struct whisky_alpc_transfer *t);
+static u32 whisky_rm_copy_locked(struct whisky_alpc_transfer *t, void *out);
+
+static void whisky_alpc_free_transfer(struct whisky_alpc_transfer *t)
+{
+    if (t) {
+        whisky_object_put(t->waiting_process);
+        whisky_object_put(t->security_token);
+        kvfree(t->data);
+        kfree(t);
+    }
+}
+
+static void whisky_alpc_finish_locked(struct whisky_alpc_transfer *t, u32 status)
+{
+    lockdep_assert_held(&whisky_alpc_transport);
+    whisky_rm_clear_locked(t);
+    list_del_init(&t->link);
+    t->status = status;
+    WRITE_ONCE(t->finished, true);
+    if (!t->synchronous)
+        whisky_alpc_free_transfer(t);
+    wake_up_all(&whisky_alpc_changed);
+}
+
+static u32 whisky_alpc_assign_id(struct whisky_alpc_transfer *t);
+
+static u32 whisky_alpc_reserve_close(struct whisky_nt_alpc_port *client,
+                                     struct whisky_nt_process *process)
+{
+    struct whisky_alpc_transfer *notice;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    notice = kzalloc(sizeof(*notice), GFP_KERNEL_ACCOUNT);
+    if (!notice)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    notice->data = kzalloc(sizeof(*notice->data) + sizeof(u64), GFP_KERNEL_ACCOUNT);
+    if (!notice->data || whisky_alpc_assign_id(notice)) {
+        whisky_alpc_free_transfer(notice);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    client->connecting_process = whisky_object_get(process->native_object);
+    if (!client->connecting_process) {
+        whisky_alpc_free_transfer(notice);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    /* Reserve the ID and callback now, outside lookup and receive queues. */
+    list_add_tail(&notice->link, &whisky_alpc_reserved);
+    client->close_notice = notice;
+    return 0;
+}
+
+static bool whisky_alpc_accepts_requests(struct whisky_nt_alpc_port *target)
+{
+    return READ_ONCE(target->attributes.flags) & WHISKY_NT_ALPC_PORT_ALLOW_REQUESTS;
+}
+
+#define ALPC_PORT_CLOSED 5
+
+/* Communication info owns one cached close. Only the live destination
+ * queue is needed after dispatch. Snapshot the receiving endpoint context
+ * so closing its handle cannot invalidate a notice on the listener. */
+static void whisky_alpc_retire_connection(struct whisky_nt_alpc_port *client,
+    struct whisky_nt_alpc_port *peer, const struct whisky_nt_eprocess_layout *closing)
+{
+    struct whisky_alpc_transfer *t = client->close_notice;
+    struct whisky_nt_alpc_port *target;
+    u64 created;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    whisky_object_put(client->connecting_process);
+    client->connecting_process = NULL;
+    if (!t)
+        return;
+    client->close_notice = NULL;
+    list_del_init(&t->link);
+    target = peer ? (peer->listener ?: peer) : NULL;
+    if (!closing || !target || READ_ONCE(peer->disconnected) ||
+        READ_ONCE(target->disconnected) || !whisky_alpc_accepts_requests(target)) {
+        whisky_alpc_free_transfer(t);
+        return;
+    }
+    created = READ_ONCE(closing->create_time);
+    t->inbox = target;
+    t->attr.port_context = peer->port_context;
+    t->attr.sequence = ++peer->receive_sequence;
+    t->data->type = ALPC_PORT_CLOSED;
+    t->data->data_length = sizeof(created);
+    t->data->total_length = sizeof(*t->data) + sizeof(created);
+    memcpy(t->data + 1, &created, sizeof(created));
+    list_add_tail(&t->link, &whisky_alpc_transfers);
+}
+
+static void whisky_alpc_cancel_transfers_locked(struct whisky_nt_alpc_port *p,
+                                                 bool cleanup)
+{
+    struct whisky_alpc_transfer *t, *next;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    list_for_each_entry_safe(t, next, &whisky_alpc_transfers, link) {
+        if (t->sender != p && t->receiver != p && t->inbox != p)
+            continue;
+        /* A server's received requests are pending on the listener.
+         * Disconnect bit 0 excludes that queue from server cleanup.
+         * Keep its identity and token until listener or client rundown. */
+        if (p->role == WHISKY_ALPC_SERVER && t->received &&
+            !t->synchronous && t->receiver == p && t->inbox == p->listener &&
+            t->data->type == ALPC_REQUEST) {
+            if (!cleanup)
+                continue;
+            if (p->no_flush_on_close) {
+                t->receiver = t->inbox;
+                continue;
+            }
+        }
+        whisky_alpc_finish_locked(t, WHISKY_NT_STATUS_PORT_DISCONNECTED);
+    }
+}
+
+static void whisky_alpc_break_locked(struct whisky_nt_alpc_port *p,
+                                     const struct whisky_nt_eprocess_layout *closing)
+{
+    struct whisky_nt_alpc_port *peer = p->peer;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    whisky_alpc_cancel_transfers_locked(p, true);
+    if (p->role == WHISKY_ALPC_CLIENT || peer) {
+        struct whisky_nt_alpc_port *client =
+            p->role == WHISKY_ALPC_CLIENT ? p : peer;
+
+        whisky_alpc_retire_connection(client, peer, closing);
+    }
+    if (peer) {
+        peer->peer = NULL;
+        p->peer = NULL;
+    }
+    if (p->listener) {
+        list_del_init(&p->connection_link);
+        p->listener = NULL;
+    }
+}
+
+static void whisky_alpc_shutdown(struct whisky_nt_alpc_port *p,
+                                 const struct whisky_nt_eprocess_layout *closing)
+{
+    mutex_lock(&whisky_alpc_transport);
+    while (!list_empty(&p->connections)) {
+        struct whisky_nt_alpc_port *server = list_first_entry(
+            &p->connections, struct whisky_nt_alpc_port, connection_link);
+
+        whisky_alpc_break_locked(server, NULL);
+    }
+    whisky_alpc_break_locked(p, closing);
+    mutex_unlock(&whisky_alpc_transport);
+    wake_up_all(&whisky_alpc_changed);
+}
+
+static u32 whisky_alpc_capture(const void *input, struct whisky_nt_port_message **out)
+{
+    struct whisky_nt_port_message h, *data;
+
+    if (!input) {
+        memset(&h, 0, sizeof(h));
+        h.total_length = sizeof(h);
+    } else if (copy_from_kernel_nofault(&h, input, sizeof(h))) {
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    if (h.total_length != sizeof(h) + h.data_length || h.data_info_offset)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    data = kvmalloc(h.total_length, GFP_KERNEL_ACCOUNT);
+    if (!data)
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    *data = h;
+    if (h.data_length && copy_from_kernel_nofault(data + 1,
+            (const u8 *)input + sizeof(h), h.data_length)) {
+        kvfree(data);
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    *out = data;
+    return 0;
+}
+
+static u32 whisky_alpc_copy_message(struct whisky_alpc_transfer *t, void *out,
+                                    size_t *length, void *attrs)
+{
+    struct whisky_nt_alpc_message_attributes a;
+    size_t size = t->data->total_length, capacity = U16_MAX;
+    u32 valid = 0;
+
+    if (length && copy_from_kernel_nofault(&capacity, length, sizeof(capacity)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!length && out) {
+        struct whisky_nt_port_message h;
+        if (copy_from_kernel_nofault(&h, out, sizeof(h)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        capacity = h.total_length;
+    }
+    if (length && whisky_copy_to_kernel_nofault(length, &size, sizeof(size)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (attrs) {
+        if (copy_from_kernel_nofault(&a, attrs, sizeof(a)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        if ((!out || capacity >= size) && (a.allocated_attributes & BIT(31)) &&
+            t->security_handle) {
+            u32 flags = 0;
+
+            if (whisky_copy_to_kernel_nofault((u8 *)attrs + 8, &flags, sizeof(flags)) ||
+                whisky_copy_to_kernel_nofault((u8 *)attrs + 24, &t->security_handle,
+                                              sizeof(t->security_handle)))
+                return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            valid |= BIT(31);
+        }
+        if (a.allocated_attributes & ALPC_CONTEXT) {
+            size_t offset = whisky_nt_alpc_header_size(a.allocated_attributes &
+                                                        (BIT(31) | BIT(30)));
+            if (whisky_copy_to_kernel_nofault((u8 *)attrs + offset, &t->attr,
+                                              sizeof(t->attr)))
+                return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            if (t->attr.port_context)
+                valid |= ALPC_CONTEXT;
+        }
+        if (whisky_copy_to_kernel_nofault((u8 *)attrs + 4, &valid, sizeof(valid)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    /* AlpcpReturnMessageOnInsufficientBuffer exposes context and leaves
+     * payload and security attributes for the retry. */
+    if (out && capacity < size)
+        return WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+    if (out && t->rm_transport)
+        return whisky_rm_copy_locked(t, out);
+    if (out && whisky_copy_to_kernel_nofault(out, t->data, size))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    return 0;
+}
+
+static u32 whisky_alpc_validate_send_attrs(const void *ptr)
+{
+    struct whisky_nt_alpc_message_attributes attrs;
+
+    if (!ptr)
+        return 0;
+    if (copy_from_kernel_nofault(&attrs, ptr, sizeof(attrs)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (attrs.valid_attributes & ~attrs.allocated_attributes)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    return attrs.valid_attributes ? WHISKY_NT_STATUS_NOT_SUPPORTED : 0;
+}
+
+static struct whisky_nt_object *whisky_alpc_effective_token(struct whisky_task_context *ctx)
+{
+    struct whisky_nt_token *token;
+    struct whisky_nt_object *object;
+    unsigned long flags;
+
+    spin_lock_irqsave(&whisky_task_context_lock, flags);
+    token = ctx->impersonation_token ?: ctx->process->primary_token;
+    object = token ? whisky_object_get(token->object) : NULL;
+    spin_unlock_irqrestore(&whisky_task_context_lock, flags);
+    return object;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCreateSecurityContext(
+    unsigned long handle, u32 flags, struct whisky_alpc_security_attr *attr)
+{
+    WHISKY_ALPC_SCOPE;
+    struct whisky_nt_security_quality_of_service qos;
+    struct whisky_alpc_security_attr input;
+    struct whisky_alpc_security *security;
+    struct whisky_nt_object *object;
+    struct whisky_nt_token *token;
+    unsigned long irq;
+    u64 id;
+    u32 status;
+
+    /* whisky_alpc_enter pairs the critical region with scope cleanup. */
+    status = whisky_alpc_enter(&scope, handle);
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!attr || copy_from_kernel_nofault(&input, attr, sizeof(input)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (status)
+        return status;
+    if (!scope.context)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    if (input.qos) {
+        if (copy_from_kernel_nofault(&qos, input.qos, sizeof(qos)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    } else {
+        spin_lock_irqsave(&scope.port->lock, irq);
+        qos = scope.port->attributes.security_qos;
+        spin_unlock_irqrestore(&scope.port->lock, irq);
+    }
+    if ((qos.length && qos.length != sizeof(qos)) ||
+        qos.context_tracking_mode > 1 || qos.effective_only > 1)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (qos.impersonation_level > 3)
+        return WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+    object = whisky_alpc_effective_token(scope.context);
+    if (!object)
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    token = object->native_body;
+    if (!token->primary && (token->impersonation_level < 2 ||
+        qos.impersonation_level > token->impersonation_level)) {
+        whisky_object_put(object);
+        return WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+    }
+    security = kzalloc(sizeof(*security), GFP_KERNEL_ACCOUNT);
+    if (!security) {
+        whisky_object_put(object);
+        return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    }
+    security->resource.kind = WHISKY_ALPC_SECURITY;
+    security->resource.creator = whisky_object_get(scope.context->process->native_object);
+    security->resource.system = scope.context->process->leader == &init_task;
+    security->token = object;
+    security->qos = qos;
+    if (!whisky_alpc_quota(&security->resource, 0xa0, false)) {
+        whisky_object_put(object);
+        whisky_object_put(security->resource.creator);
+        kfree(security);
+        return WHISKY_ALPC_QUOTA_EXCEEDED;
+    }
+    status = whisky_alpc_publish(scope.port, &security->resource);
+    if (!status) {
+        id = security->resource.id;
+        if (!whisky_copy_to_kernel_nofault(&attr->handle, &id, sizeof(id)))
+            return 0;
+        xa_erase(&scope.port->resources, id);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    whisky_alpc_resource_put(&security->resource);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDeleteSecurityContext(
+    unsigned long handle, u32 flags, u64 id)
+{
+    if (flags)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (id > INT_MAX)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    return whisky_alpc_delete_resource(handle, id, WHISKY_ALPC_SECURITY);
+}
+
+/* Take an independent token reference before releasing the handle table.
+ * Deleting the security context cannot invalidate an in-flight request. */
+static u32 whisky_alpc_capture_security(struct whisky_alpc_transfer *t, const void *address)
+{
+    struct whisky_nt_alpc_port *port = t->sender;
+    struct whisky_alpc_resource *resource;
+    struct whisky_alpc_security_attr attr;
+    struct whisky_alpc_security *security;
+    u32 status = WHISKY_NT_STATUS_INVALID_HANDLE;
+
+    if (copy_from_kernel_nofault(&attr, address, sizeof(attr)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if ((attr.flags & ~0x30000U) || attr.flags == 0x30000U)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (attr.handle == (u64)-2 && attr.flags != 0x10000U)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (attr.handle > INT_MAX)
+        return status;
+    mutex_lock(&port->resource_lock);
+    resource = xa_load(&port->resources, attr.handle);
+    if (resource && resource->kind == WHISKY_ALPC_SECURITY) {
+        security = container_of(resource, struct whisky_alpc_security, resource);
+        if (attr.flags & 0x10000U) {
+            xa_erase(&port->resources, attr.handle);
+            whisky_alpc_resource_put(resource);
+        } else {
+            t->security_handle = attr.handle;
+            t->security_level = security->qos.impersonation_level;
+            t->security_token = whisky_object_get(security->token);
+        }
+        status = 0;
+    }
+    mutex_unlock(&port->resource_lock);
+    return status;
+}
+
+static struct whisky_alpc_transfer *whisky_alpc_find_locked(u32 id, u32 callback)
+{
+    struct whisky_alpc_transfer *t;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    list_for_each_entry(t, &whisky_alpc_transfers, link)
+        if (t->attr.id == id && (!callback || t->attr.callback == callback))
+            return t;
+    return NULL;
+}
+
+static bool whisky_alpc_owns(struct whisky_nt_alpc_port *port,
+                             struct whisky_alpc_transfer *t)
+{
+    return port == t->sender || port == t->inbox || port == t->receiver ||
+           (t->sender && t->sender->listener == port);
+}
+
+static struct whisky_alpc_transfer *whisky_alpc_lookup(
+    struct whisky_nt_alpc_port *port, u32 id, u32 callback)
+{
+    struct whisky_alpc_transfer *t = whisky_alpc_find_locked(id, callback);
+
+    return t && whisky_alpc_owns(port, t) ? t : NULL;
+}
+
+/* Normal message handles use 26 bits. Skip the reserved slot at the
+ * start of each table page. A separate generation survives ID reuse. */
+static u32 whisky_alpc_assign_id(struct whisky_alpc_transfer *t)
+{
+    static u32 cursor;
+    u32 attempts;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    for (attempts = 0; attempts < BIT(24); ++attempts) {
+        struct whisky_alpc_transfer *reserved;
+        bool busy = false;
+
+        cursor = (cursor + 4) & 0x3ffffffU;
+        if ((cursor & 0x3fcU) && !whisky_alpc_find_locked(cursor, 0)) {
+            list_for_each_entry(reserved, &whisky_alpc_reserved, link) {
+                if (reserved->attr.id == cursor) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (busy)
+                continue;
+            if (!++whisky_alpc_sequence)
+                ++whisky_alpc_sequence;
+            t->attr.id = t->data->message_id = cursor;
+            t->attr.callback = whisky_alpc_sequence;
+            t->data->client_view_size = t->attr.callback;
+            return 0;
+        }
+    }
+    return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+}
+
+static u32 whisky_alpc_send_context(struct whisky_alpc_transfer *t, const void *ptr)
+{
+    struct whisky_nt_alpc_message_attributes a;
+    struct whisky_alpc_context_attr attr = {};
+    void *address;
+
+    if (!ptr)
+        return 0;
+    if (copy_from_kernel_nofault(&a, ptr, sizeof(a)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (a.valid_attributes & ~a.allocated_attributes)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (a.valid_attributes & ~(ALPC_CONTEXT | BIT(31)))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (a.valid_attributes & BIT(31)) {
+        u32 status = whisky_alpc_capture_security(t, (const u8 *)ptr + 8);
+
+        if (status)
+            return status;
+    }
+    if (!(a.valid_attributes & ALPC_CONTEXT))
+        return 0;
+    address = (u8 *)ptr + whisky_nt_alpc_header_size(a.allocated_attributes &
+                                                       (BIT(31) | BIT(30)));
+    if (copy_from_kernel_nofault(&attr.message_context, (u8 *)address + 8,
+                                sizeof(attr.message_context)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    t->sender_context = attr.message_context;
+    attr.port_context = t->sender->port_context;
+    attr.id = t->attr.id;
+    attr.callback = t->attr.callback;
+    if (whisky_copy_to_kernel_nofault(address, &attr,
+            offsetof(struct whisky_alpc_context_attr, padding)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    return 0;
+}
+
+static void whisky_alpc_stamp(struct whisky_alpc_transfer *t, u16 type)
+{
+    struct whisky_nt_port_message *h = t->data;
+
+    t->inbox = t->receiver->listener ?: t->receiver;
+    t->attr.port_context = t->receiver->port_context;
+    t->attr.sequence = ++t->receiver->receive_sequence;
+    h->client_process_id = (unsigned long)whisky_nt_PsGetCurrentProcessId();
+    h->client_thread_id = (unsigned long)whisky_nt_PsGetCurrentThreadId();
+    h->type = type;
+    h->reserved = 0;
+    h->message_id = t->attr.id;
+    h->client_view_size = t->attr.callback;
+}
+
+static u32 whisky_alpc_enqueue(struct whisky_alpc_transfer *t,
+                               struct whisky_nt_alpc_port *sender,
+                               struct whisky_nt_alpc_port *receiver,
+                               struct whisky_task_context *ctx, u16 type,
+                               const void *attrs)
+{
+    u32 status;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    if (READ_ONCE(sender->disconnected) || READ_ONCE(receiver->disconnected) ||
+        (receiver->listener && READ_ONCE(receiver->listener->disconnected)))
+        return WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    if (!whisky_alpc_accepts_requests(receiver->listener ?: receiver))
+        return WHISKY_NT_STATUS_LPC_REQUESTS_NOT_ALLOWED;
+    t->sender = sender;
+    t->receiver = receiver;
+    status = whisky_alpc_assign_id(t);
+    if (status)
+        return status;
+    status = whisky_alpc_send_context(t, attrs);
+    if (status)
+        return status;
+    if (!t->security_handle) {
+        if (sender->client_token)
+            t->security_token = whisky_object_get(sender->client_token);
+        else if (!sender->listener && t->synchronous)
+            t->security_token = whisky_alpc_effective_token(ctx);
+    }
+    whisky_alpc_stamp(t, type);
+    if (t->synchronous) {
+        struct whisky_nt_process *process;
+        unsigned long flags;
+        unsigned int bucket;
+
+        /* The originating CID stays with the thread across an address
+         * space attachment. Capture the corresponding Executive object. */
+        spin_lock_irqsave(&whisky_nt_process_lock, flags);
+        hash_for_each(whisky_nt_processes, bucket, process, node) {
+            if (process->id == t->data->client_process_id) {
+                t->waiting_process = whisky_object_get(process->native_object);
+                break;
+            }
+        }
+        spin_unlock_irqrestore(&whisky_nt_process_lock, flags);
+        if (!t->waiting_process)
+            return WHISKY_NT_STATUS_INVALID_CID;
+    }
+    list_add_tail(&t->link, &whisky_alpc_transfers);
+    wake_up_all(&whisky_alpc_changed);
+    return 0;
+}
+
+static void whisky_alpc_reply_locked(struct whisky_alpc_transfer *t,
+                                     struct whisky_nt_alpc_port *sender,
+                                     struct whisky_nt_port_message **reply)
+{
+    lockdep_assert_held(&whisky_alpc_transport);
+    swap(t->data, *reply);
+    t->receiver = t->sender;
+    t->sender = sender;
+    t->attr.message_context = t->sender_context;
+    t->sender_context = NULL;
+    whisky_object_put(t->security_token);
+    t->security_token = NULL;
+    t->security_handle = 0;
+    whisky_alpc_stamp(t, ALPC_REPLY);
+    if (t->synchronous) {
+        whisky_alpc_finish_locked(t, 0);
+    } else {
+        t->received = false;
+        list_move_tail(&t->link, &whisky_alpc_transfers);
+        wake_up_all(&whisky_alpc_changed);
+    }
+}
+
+static bool whisky_completion_apc_pending(struct whisky_task_context *context);
+
+/* Called with the transport mutex held. A sender owns its synchronous
+ * transfer through the final copy. A datagram is owned by its queue. */
+static u32 whisky_alpc_wait(struct whisky_task_context *ctx,
+                            struct whisky_nt_alpc_port *port,
+                            struct whisky_alpc_transfer *request, u32 flags,
+                            void *out, size_t *length, void *attrs,
+                            const s64 *interval)
+{
+    wait_queue_entry_t entry;
+    clockid_t clock = CLOCK_MONOTONIC;
+    ktime_t until = interval ? whisky_nt_wait_deadline(*interval, &clock) : 0;
+    u32 status;
+    bool user = flags & WHISKY_NT_ALPC_MSGFLG_WAIT_USER_MODE;
+    bool alertable = flags & WHISKY_NT_ALPC_MSGFLG_WAIT_ALERTABLE;
+
+    init_waitqueue_entry(&entry, current);
+    add_wait_queue(&whisky_alpc_changed, &entry);
+    for (;;) {
+        struct whisky_alpc_transfer *t;
+
+        if (request && request->finished) {
+            status = request->status;
+            if (!status && (out || attrs))
+                status = whisky_alpc_copy_message(request, out, length, attrs);
+            break;
+        }
+        if (!request && READ_ONCE(port->stopping)) {
+            status = WHISKY_NT_STATUS_PORT_CLOSED;
+            break;
+        }
+        if (!request && port->refused) {
+            status = ALPC_REFUSED;
+            break;
+        }
+        if (!request) {
+            list_for_each_entry(t, &whisky_alpc_transfers, link) {
+                if (t->received || (t->inbox != port && t->receiver != port))
+                    continue;
+                if (t->rm_receiver && (t->rm_receiver != ctx->process->native_object ||
+                    ctx->process->leader != current->group_leader ||
+                    t->receiver != port || whisky_nt_PsGetCurrentServerSilo())) {
+                    status = WHISKY_NT_STATUS_ACCESS_DENIED;
+                    goto done;
+                }
+                status = whisky_alpc_copy_message(t, out, length, attrs);
+                if (!status) {
+                    if (t->data->type == ALPC_CONNECTION ||
+                        t->data->type == ALPC_REQUEST)
+                        t->received = true;
+                    else
+                        whisky_alpc_finish_locked(t, 0);
+                }
+                goto done;
+            }
+        }
+        if (request && READ_ONCE(port->disconnected)) {
+            status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+            break;
+        }
+        if (interval && whisky_nt_wait_expired(until, clock)) {
+            status = WHISKY_NT_STATUS_TIMEOUT;
+            break;
+        }
+        /* Publish the wait and check both alert bits under the same lock
+         * used by KeAlertThread. Deliver callbacks only after unregistering. */
+        spin_lock_irq(&ctx->alert_lock);
+        if (alertable && (ctx->alert_kernel || (user && ctx->alert_user))) {
+            if (user && ctx->alert_user)
+                ctx->alert_user = false;
+            else
+                ctx->alert_kernel = false;
+            spin_unlock_irq(&ctx->alert_lock);
+            status = WHISKY_NT_STATUS_ALERTED;
+            break;
+        }
+        ctx->alpc_alert_modes = alertable ? BIT(0) | BIT(user) : 0;
+        set_current_state(TASK_UNINTERRUPTIBLE);
+        spin_unlock_irq(&ctx->alert_lock);
+        mutex_unlock(&whisky_alpc_transport);
+        if (alertable && user && whisky_nt_user_apc_pending(ctx)) {
+            status = WHISKY_NT_STATUS_USER_APC;
+        } else {
+            status = WHISKY_NT_STATUS_PENDING;
+            if (!whisky_completion_apc_pending(ctx)) {
+                bool released = whisky_completion_wait_begin(ctx);
+
+                if (interval)
+                    schedule_hrtimeout_range_clock(&until, 0, HRTIMER_MODE_ABS, clock);
+                else
+                    schedule();
+                whisky_completion_wait_end(ctx, released);
+            }
+        }
+        __set_current_state(TASK_RUNNING);
+        spin_lock_irq(&ctx->alert_lock);
+        ctx->alpc_alert_modes = 0;
+        spin_unlock_irq(&ctx->alert_lock);
+        if (status == WHISKY_NT_STATUS_PENDING)
+            whisky_nt_deliver_apc(ctx, 0);
+        mutex_lock(&whisky_alpc_transport);
+        if (status == WHISKY_NT_STATUS_USER_APC && !(request && request->finished))
+            break;
+    }
+done:
+    __set_current_state(TASK_RUNNING);
+    remove_wait_queue(&whisky_alpc_changed, &entry);
+    if (request && !request->finished)
+        whisky_alpc_finish_locked(request, status);
+    return status;
+}
+
+static u32 whisky_alpc_make_endpoint(struct whisky_task_context *ctx,
+    const struct whisky_nt_object_attributes_header *oa,
+    const struct whisky_nt_alpc_port_attributes *attrs,
+    enum whisky_alpc_port_type role, unsigned long *handle, struct whisky_nt_object **object)
+{
+    u32 status = whisky_nt_ZwAlpcCreatePort_impl(handle, oa, attrs, role);
+    bool kernel = oa && (oa->attributes & WHISKY_NT_OBJ_KERNEL_HANDLE);
+
+    if (status)
+        return status;
+    *object = whisky_reference_handle(ctx->process, *handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true, &status);
+    if (!*object) {
+        whisky_close_handle(ctx->process, *handle, kernel);
+        return status;
+    }
+    return 0;
+}
+
+static u32 whisky_alpc_connect(unsigned long *out,
+    const struct whisky_nt_kernel_unicode_string *name,
+    const struct whisky_nt_object_attributes_header *connection,
+    const struct whisky_nt_object_attributes_header *client,
+    const struct whisky_nt_alpc_port_attributes *attributes, u32 flags,
+    const void *sid, const void *descriptor, void *message, size_t *length,
+    const void *send_attrs, void *receive_attrs, const s64 *timeout)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object_attributes_header remote = {}, local = {};
+    struct whisky_nt_alpc_port_attributes settings = {};
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *listener = NULL, *endpoint = NULL, *owner = NULL;
+    struct whisky_nt_alpc_port *port;
+    struct whisky_alpc_transfer *t = NULL;
+    unsigned long handle = 0, access = WHISKY_NT_ALPC_PORT_CONNECT, irq;
+    u16 *path = NULL, path_length = 0;
+    u32 status, granted = 0;
+    s64 interval;
+    int error;
+
+    if (!out || (!name && !connection))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (flags & ~(WHISKY_NT_ALPC_MSGFLG_SYNC_REQUEST |
+                  WHISKY_NT_ALPC_MSGFLG_WAIT_ALERTABLE |
+                  WHISKY_NT_ALPC_MSGFLG_WAIT_USER_MODE))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if ((connection && copy_from_kernel_nofault(&remote, connection, sizeof(remote))) ||
+        (client && copy_from_kernel_nofault(&local, client, sizeof(local))) ||
+        (attributes && copy_from_kernel_nofault(&settings, attributes, sizeof(settings))) ||
+        (timeout && copy_from_kernel_nofault(&interval, timeout, sizeof(interval))))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if ((client && local.length != sizeof(local)) ||
+        (connection && remote.length != sizeof(remote)))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (local.object_name || local.root_directory || local.security_quality_of_service ||
+        remote.security_descriptor || remote.security_quality_of_service)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (name) {
+        remote.length = sizeof(remote);
+        remote.object_name = (unsigned long)name;
+    }
+    status = whisky_alpc_validate_send_attrs(send_attrs);
+    if (status)
+        return status;
+    error = whisky_nt_copy_kernel_unicode_name(&remote, &path, &path_length);
+    if (error || !path)
+        return error == -EFAULT ? WHISKY_NT_STATUS_ACCESS_VIOLATION :
+               error == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
+                                  WHISKY_NT_STATUS_OBJECT_NAME_INVALID;
+    ctx = whisky_find_task_context_get(current);
+    status = WHISKY_NT_STATUS_INVALID_HANDLE;
+    if (!ctx)
+        goto done;
+    error = whisky_resolve_named(ctx->process, &remote, path, path_length,
+        remote.attributes & WHISKY_NT_OBJ_CASE_INSENSITIVE, &listener);
+    if (error) {
+        status = error == -ENOTDIR ? WHISKY_NT_STATUS_OBJECT_PATH_NOT_FOUND :
+                 error == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
+                                    WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
+        goto done;
+    }
+    if (listener->type != WHISKY_NT_OBJECT_ALPC_PORT) {
+        status = WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+        goto done;
+    }
+    status = whisky_nt_grant_existing_object_access(listener, &access,
+        !!(remote.attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK));
+    if (status)
+        goto done;
+    port = listener->native_body;
+    status = whisky_alpc_prepare_attributes(&settings, WHISKY_ALPC_CLIENT, attributes != NULL);
+    if (status)
+        goto done;
+    spin_lock_irqsave(&port->lock, irq);
+    owner = whisky_object_get(port->owner_process);
+    if (!attributes || (port->attributes.max_message_length &&
+        settings.max_message_length > port->attributes.max_message_length))
+        settings.max_message_length = port->attributes.max_message_length;
+    spin_unlock_irqrestore(&port->lock, irq);
+    if (sid || descriptor) {
+        struct whisky_nt_token *token = owner && owner->process_token_ref ?
+            owner->process_token_ref->native_body : NULL;
+
+        status = 0xc00002a0U;
+        if (!token)
+            goto done;
+        if (sid && !whisky_nt_RtlEqualSid(sid, &token->user))
+            goto done;
+        if (descriptor) {
+            void *sd = NULL;
+            u32 len = 0;
+            error = whisky_nt_capture_security_descriptor_kernel(descriptor, &sd, &len);
+            if (error || !sd) {
+                status = WHISKY_NT_STATUS_INVALID_SECURITY_DESCR;
+                goto done;
+            }
+            if (!whisky_nt_security_access_check(sd, len, token, access,
+                    WHISKY_NT_ALPC_PORT_ALL_ACCESS, 0, &granted, NULL)) {
+                kfree(sd);
+                goto done;
+            }
+            kfree(sd);
+        }
+    }
+    t = kzalloc(sizeof(*t), GFP_KERNEL_ACCOUNT);
+    if (!t) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+    status = whisky_alpc_capture(message, &t->data);
+    if (status)
+        goto done;
+    if (message && length) {
+        size_t capacity;
+        if (copy_from_kernel_nofault(&capacity, length, sizeof(capacity))) {
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            goto done;
+        }
+        if (capacity < t->data->total_length) {
+            status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+            goto done;
+        }
+    }
+    if (settings.max_message_length && t->data->total_length > settings.max_message_length) {
+        status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+        goto done;
+    }
+    status = whisky_alpc_make_endpoint(ctx, client ? &local : NULL, &settings,
+                                       WHISKY_ALPC_CLIENT, &handle, &endpoint);
+    if (status)
+        goto done;
+    mutex_lock(&whisky_alpc_transport);
+    if (READ_ONCE(port->disconnected) ||
+        READ_ONCE(((struct whisky_nt_alpc_port *)endpoint->native_body)->disconnected)) {
+        status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    } else {
+        struct whisky_nt_alpc_port *client_port = endpoint->native_body;
+
+        client_port->port_context = (void *)handle;
+        if (!settings.security_qos.context_tracking_mode)
+            client_port->client_token = whisky_alpc_effective_token(ctx);
+        t->synchronous = !!(flags & WHISKY_NT_ALPC_MSGFLG_SYNC_REQUEST);
+        status = whisky_alpc_reserve_close(client_port, ctx->process);
+        if (!status)
+            status = whisky_alpc_enqueue(t, client_port, port, ctx, ALPC_CONNECTION, NULL);
+        if (!status && t->synchronous)
+            status = whisky_alpc_wait(ctx, port, t, flags, message, length,
+                                      receive_attrs, timeout ? &interval : NULL);
+        else if (!status)
+            t = NULL; /* pending acceptance belongs to the listener queue */
+    }
+    mutex_unlock(&whisky_alpc_transport);
+    if (!status && whisky_copy_to_kernel_nofault(out, &handle, sizeof(handle)))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (status)
+        whisky_close_handle(ctx->process, handle, !!(local.attributes & WHISKY_NT_OBJ_KERNEL_HANDLE));
+done:
+    whisky_alpc_free_transfer(t);
+    whisky_object_put(owner);
+    whisky_object_put(endpoint);
+    whisky_object_put(listener);
+    kfree(path);
+    if (ctx)
+        whisky_context_put(ctx);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcConnectPort(
+    unsigned long *out, const struct whisky_nt_kernel_unicode_string *name,
+    const struct whisky_nt_object_attributes_header *client,
+    const struct whisky_nt_alpc_port_attributes *attrs, u32 flags,
+    const void *sid, void *message, size_t *length, const void *send,
+    void *receive, const s64 *timeout)
+{
+    return whisky_alpc_connect(out, name, NULL, client, attrs, flags, sid,
+                               NULL, message, length, send, receive, timeout);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcConnectPortEx(
+    unsigned long *out, const struct whisky_nt_object_attributes_header *remote,
+    const struct whisky_nt_object_attributes_header *client,
+    const struct whisky_nt_alpc_port_attributes *attrs, u32 flags,
+    const void *sd, void *message, size_t *length, const void *send,
+    void *receive, const s64 *timeout)
+{
+    return whisky_alpc_connect(out, NULL, remote, client, attrs, flags, NULL,
+                               sd, message, length, send, receive, timeout);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcAcceptConnectPort(
+    unsigned long *out, unsigned long listener_handle, u32 flags,
+    const struct whisky_nt_object_attributes_header *attributes,
+    const struct whisky_nt_alpc_port_attributes *settings,
+    void *port_context, const void *request, const void *attrs, u8 accept)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object_attributes_header local = {};
+    struct whisky_nt_port_message *data = NULL;
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *listener, *endpoint = NULL;
+    struct whisky_nt_alpc_port *server;
+    struct whisky_alpc_transfer *t;
+    unsigned long handle = 0;
+    u32 status;
+
+    if (!request || (accept && !out))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (flags & 0xc0000000)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (attributes && copy_from_kernel_nofault(&local, attributes, sizeof(local)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (local.object_name || local.root_directory || local.security_quality_of_service)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    status = whisky_alpc_validate_send_attrs(attrs);
+    if (status)
+        return status;
+    status = whisky_alpc_capture(request, &data);
+    if (status)
+        return status;
+    ctx = whisky_find_task_context_get(current);
+    listener = whisky_reference_handle(ctx ? ctx->process : NULL, listener_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true, &status);
+    if (!listener || !ctx) {
+        if (!ctx)
+            status = WHISKY_NT_STATUS_INVALID_HANDLE;
+        goto done;
+    }
+    if (accept) {
+        status = whisky_alpc_make_endpoint(ctx, attributes ? &local : NULL,
+                                            settings, WHISKY_ALPC_SERVER,
+                                            &handle, &endpoint);
+        if (status)
+            goto done;
+    }
+    mutex_lock(&whisky_alpc_transport);
+    t = whisky_alpc_lookup(listener->native_body, data->message_id,
+                           (u32)data->client_view_size);
+    if (!t || !t->received || t->receiver != listener->native_body ||
+        t->data->type != ALPC_CONNECTION ||
+        t->data->client_process_id != data->client_process_id ||
+        t->data->client_thread_id != data->client_thread_id) {
+        status = ALPC_MISMATCH;
+    } else if (!t->sender->connecting_process ||
+               t->sender->connecting_process->native_body == NULL ||
+               (unsigned long)((struct whisky_nt_eprocess_layout *)
+                   t->sender->connecting_process->native_body)->unique_process_id !=
+                   data->client_process_id) {
+        status = ALPC_MISMATCH;
+    } else if (READ_ONCE(t->sender->disconnected) ||
+               READ_ONCE(t->receiver->disconnected)) {
+        status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    } else if (!(READ_ONCE(t->receiver->attributes.flags) &
+                 WHISKY_NT_ALPC_PORT_FLAG_SYSTEM_PROCESS) &&
+               READ_ONCE(t->receiver->owner_process) != ctx->process->native_object) {
+        status = ALPC_MISMATCH;
+    } else if (!accept) {
+        t->sender->refused = true;
+        t->sender->connecting = false;
+        whisky_alpc_finish_locked(t, ALPC_REFUSED);
+        status = 0;
+    } else if (whisky_copy_to_kernel_nofault(out, &handle, sizeof(handle))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    } else {
+        server = endpoint->native_body;
+        server->port_context = port_context ?: (void *)handle;
+        server->listener = listener->native_body;
+        list_add_tail(&server->connection_link, &server->listener->connections);
+        t->sender->connecting = false;
+        server->peer = t->sender;
+        t->sender->peer = server;
+        whisky_alpc_reply_locked(t, server, &data);
+        status = 0;
+    }
+    mutex_unlock(&whisky_alpc_transport);
+    if (status && handle)
+        whisky_close_handle(ctx->process, handle, !!(local.attributes & WHISKY_NT_OBJ_KERNEL_HANDLE));
+done:
+    whisky_object_put(endpoint);
+    whisky_object_put(listener);
+    if (ctx)
+        whisky_context_put(ctx);
+    kvfree(data);
+    return status;
+}
+
+/* The queue holds the token reference until the final reply, cancellation
+ * or teardown. Plain client tokens are visible through the listener only. */
+static u32 whisky_alpc_query_locked(struct whisky_nt_alpc_port *port,
+    struct whisky_alpc_transfer *t, u32 info, void *out, u32 size, u32 *length)
+{
+    struct whisky_nt_token *token;
+    u32 required, index;
+    u64 modified;
+    const void *result;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    if (!t)
+        return ALPC_NO_MESSAGE;
+    if (!whisky_alpc_owns(port, t))
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    if (t->canceled)
+        return ALPC_CANCELLED;
+    switch (info) {
+    case 0: /* effective token user SID */
+    case 1: /* TOKEN_CONTROL.ModifiedId */
+        if (info && size < sizeof(modified)) {
+            required = sizeof(modified);
+            result = NULL;
+            break;
+        }
+        if (!t->security_token || (t->security_handle ? t->security_level < 1 :
+            (port != t->inbox || port->listener || t->sender->listener)))
+            return WHISKY_NT_STATUS_ACCESS_DENIED;
+        token = t->security_token->native_body;
+        if (info) {
+            modified = READ_ONCE(token->modified_id);
+            required = sizeof(modified);
+            result = &modified;
+        } else {
+            required = whisky_nt_RtlLengthSid(&token->user);
+            result = &token->user;
+        }
+        break;
+    case 2:
+        if (out || size || length)
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        /* Only a direct delivery (queue state 4) completes this query.
+         * Ordinary inbound and received requests are queued or pending. */
+        return WHISKY_NT_STATUS_PENDING;
+    case 3:
+        if (size != 0x14)
+            return WHISKY_NT_STATUS_INFO_LENGTH_MISMATCH;
+        if (copy_from_kernel_nofault(&index, out, sizeof(index)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        /* Handle attributes are rejected on send, so no index is valid. */
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    default:
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    }
+    if (length && whisky_copy_to_kernel_nofault(length, &required, sizeof(required)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (size < required)
+        return WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+    return whisky_copy_to_kernel_nofault(out, result, required) ?
+        WHISKY_NT_STATUS_ACCESS_VIOLATION : WHISKY_NT_STATUS_SUCCESS;
+}
+
+/* PsGetProcessServerSilo, RVA 23f1b0. The process identity is independent
+ * of a temporary silo override on the receiving thread. */
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetProcessServerSilo(
+    const struct whisky_nt_eprocess_layout *process)
+{
+    return READ_ONCE(process->server_silo);
+}
+
+/* NtAlpcOpenSenderProcess, RVAs 5e70a2 and 5e7186. Return a referenced
+ * process while the message still owns its sender. Handle creation may
+ * acquire a handle table mutex and must follow transport unlock. */
+static u32 whisky_alpc_sender_process_locked(struct whisky_nt_alpc_port *port,
+    const struct whisky_nt_port_message *header, struct whisky_nt_object **result)
+{
+    struct whisky_alpc_transfer *t;
+    struct whisky_nt_alpc_port *sender;
+    struct whisky_nt_object *process;
+    unsigned long flags;
+    u32 status = WHISKY_NT_STATUS_ACCESS_DENIED;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    t = whisky_alpc_find_locked(header->message_id, (u32)header->client_view_size);
+    if (!t)
+        return ALPC_NO_MESSAGE;
+    if (!whisky_alpc_owns(port, t))
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    if (t->canceled)
+        return ALPC_CANCELLED;
+    if (t->waiting_process) {
+        if (header->client_process_id != t->data->client_process_id ||
+            header->client_thread_id != t->data->client_thread_id)
+            return WHISKY_NT_STATUS_INVALID_CID;
+        *result = whisky_object_get(t->waiting_process);
+        return *result ? 0 : WHISKY_NT_STATUS_INVALID_CID;
+    }
+    sender = t->sender;
+    if (!sender)
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    spin_lock_irqsave(&sender->lock, flags);
+    process = sender->owner_process;
+    if (sender->stopping || !process) {
+        status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    } else {
+        const struct whisky_nt_eprocess_layout *body = process->native_body;
+
+        if ((unsigned long)READ_ONCE(body->unique_process_id) == header->client_process_id) {
+            *result = whisky_object_get(process);
+            status = *result ? 0 : WHISKY_NT_STATUS_PORT_DISCONNECTED;
+        }
+    }
+    spin_unlock_irqrestore(&sender->lock, flags);
+    return status;
+}
+
+#include "whisky_rm_transport.inc"
+
+/* PsOpenProcess (60254f) resolves a non-null thread CID even after
+ * ALPC validated the port owner. The process table protects the owning
+ * process and thread_list_lock serializes ETHREAD insertion and removal.
+ * The global native object list can still contain retired object headers.
+ * Never walk their bodies to resolve a CID. */
+static bool whisky_alpc_sender_cid_matches(struct whisky_nt_object *process,
+                                           const struct whisky_nt_port_message *header)
+{
+    struct whisky_nt_process *owner;
+    struct whisky_nt_object *thread_ref = NULL;
+    unsigned long flags;
+    unsigned int bucket;
+    bool match = false;
+
+    spin_lock_irqsave(&whisky_nt_process_lock, flags);
+    hash_for_each(whisky_nt_processes, bucket, owner, node) {
+        struct whisky_nt_eprocess_layout *body;
+        struct whisky_nt_list_entry_layout *head, *link;
+
+        if (owner->native_object != process || owner->id != header->client_process_id)
+            continue;
+        if (!header->client_thread_id) {
+            match = true;
+            break;
+        }
+        body = process->native_body;
+        head = &body->thread_list_head;
+        spin_lock(&owner->thread_list_lock);
+        for (link = head->flink; link != head; link = link->flink) {
+            struct whisky_nt_ethread_layout *target = container_of(
+                link, struct whisky_nt_ethread_layout, thread_list_entry);
+            struct whisky_nt_system_thread *thread = container_of(
+                target, struct whisky_nt_system_thread, target);
+
+            if ((unsigned long)READ_ONCE(target->cid.unique_thread) !=
+                (header->client_thread_id & ~3ULL))
+                continue;
+            if (thread->owning_process == owner &&
+                (unsigned long)READ_ONCE(target->cid.unique_process) == owner->id)
+                thread_ref = whisky_object_get(thread->object);
+            match = thread_ref != NULL;
+            break;
+        }
+        spin_unlock(&owner->thread_list_lock);
+        break;
+    }
+    spin_unlock_irqrestore(&whisky_nt_process_lock, flags);
+    whisky_object_put(thread_ref);
+    return match;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcOpenSenderProcess(
+    unsigned long *out, unsigned long handle, const struct whisky_nt_port_message *message,
+    u32 flags, u32 access, const struct whisky_nt_object_attributes_header *attributes)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object_attributes_header oa;
+    struct whisky_nt_port_message header;
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *object, *process = NULL;
+    unsigned long opened = 0, open_status;
+    bool kernel;
+    u32 status;
+
+    /* Zw enters in KernelMode. RVA 5e71f8 captures native headers for
+     * every flag value. The WOW64 layout is confined to user probing. */
+    (void)flags;
+    ctx = whisky_find_task_context_get(current);
+    if (!ctx)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    object = whisky_reference_handle(ctx->process, handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, 0x20000U, true, &status);
+    if (!object)
+        goto done;
+    if (copy_from_kernel_nofault(&header, message, sizeof(header)) ||
+        copy_from_kernel_nofault(&oa, attributes, sizeof(oa))) {
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto done;
+    }
+    mutex_lock(&whisky_alpc_transport);
+    status = whisky_alpc_sender_process_locked(object->native_body, &header, &process);
+    mutex_unlock(&whisky_alpc_transport);
+    if (status)
+        goto done;
+    if (oa.object_name) {
+        status = 0xc0000030U; /* STATUS_INVALID_PARAMETER_MIX */
+        goto done;
+    }
+    if (!whisky_alpc_sender_cid_matches(process, &header)) {
+        status = WHISKY_NT_STATUS_INVALID_CID;
+        goto done;
+    }
+    /* PsOpenProcess RVA 602502 masks captured kernel handle attributes. */
+    oa.attributes &= 0x11ff2U;
+    if (oa.attributes & process->type_descriptor->type_info.invalid_attributes) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto done;
+    }
+    kernel = oa.attributes & WHISKY_NT_OBJ_KERNEL_HANDLE;
+    opened = whisky_open_object_handle(kernel ? &whisky_kernel_handles : &ctx->process->handles,
+        process, access, false, !!(oa.attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK),
+        oa.attributes, &open_status);
+    status = open_status;
+    if (opened && whisky_copy_to_kernel_nofault(out, &opened, sizeof(opened))) {
+        whisky_close_handle(ctx->process, opened, kernel);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+done:
+    whisky_object_put(process);
+    whisky_object_put(object);
+    whisky_context_put(ctx);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcQueryInformationMessage(
+    unsigned long port_handle, const struct whisky_nt_port_message *message,
+    u32 information_class, void *information, u32 information_length, u32 *returned_length)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *object;
+    struct whisky_nt_port_message h = {};
+    u32 status;
+
+    if (!message || copy_from_kernel_nofault(&h.type, &message->type, sizeof(h.type)) ||
+        copy_from_kernel_nofault(&h.message_id, &message->message_id, sizeof(u32)) ||
+        copy_from_kernel_nofault(&h.client_view_size, &message->client_view_size, sizeof(u32)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (h.type & 0x1000)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!h.message_id)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    ctx = whisky_find_task_context_get(current);
+    object = whisky_reference_handle(ctx ? ctx->process : NULL, port_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, 0x20000U, true, &status);
+    if (object) {
+        mutex_lock(&whisky_alpc_transport);
+        status = whisky_alpc_query_locked(object->native_body,
+            whisky_alpc_find_locked(h.message_id, (u32)h.client_view_size),
+            information_class, information, information_length, returned_length);
+        mutex_unlock(&whisky_alpc_transport);
+        whisky_object_put(object);
+    }
+    if (ctx)
+        whisky_context_put(ctx);
+    return status;
+}
+
+static u32 whisky_alpc_cancel_locked(struct whisky_nt_alpc_port *port,
+    u32 flags, const struct whisky_alpc_context_attr *attr)
+{
+    struct whisky_alpc_transfer *t;
+    bool sender;
+    u32 status;
+
+    lockdep_assert_held(&whisky_alpc_transport);
+    t = whisky_alpc_find_locked(attr->id, attr->callback);
+    if (!t)
+        return ALPC_NO_MESSAGE;
+    if (!whisky_alpc_owns(port, t))
+        return WHISKY_NT_STATUS_ACCESS_DENIED;
+    if (!t->sender)
+        return ALPC_NO_MESSAGE;
+    sender = port == t->sender || port == t->sender->listener;
+    if (t->rm_receiver && !sender) {
+        struct whisky_task_context *caller = whisky_find_task_context_get(current);
+        bool owner = caller && caller->process->native_object == t->rm_receiver &&
+                     caller->process->leader == current->group_leader &&
+                     current->mm == t->rm_transport->mm;
+
+        if (caller)
+            whisky_context_put(caller);
+        if (!owner || t->receiver != port || whisky_nt_PsGetCurrentServerSilo())
+            return WHISKY_NT_STATUS_ACCESS_DENIED;
+    }
+    if ((flags & 8) && attr->message_context !=
+        (sender ? t->sender_context : t->attr.message_context))
+        return 0xc0000719U;
+    if (t->canceled)
+        return ALPC_CANCELLED;
+    if (t->data->type != ALPC_REQUEST)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+
+    /* A recipient cancel targets the outstanding sender. Notify the
+     * recipient of sender cancellation only when flag 2 requests it. */
+    status = sender ? (t->received ? 0x4000002eU : WHISKY_NT_STATUS_SUCCESS) :
+                      WHISKY_NT_STATUS_PENDING;
+    if ((flags & 1) && sender && t->received)
+        return status;
+    if ((flags & 1) && !sender && !t->received)
+        return status;
+    if (t->synchronous || (sender && !(flags & 2))) {
+        whisky_alpc_finish_locked(t, 0xc0000701U);
+        return status;
+    }
+    if (!sender) {
+        swap(t->sender, t->receiver);
+        t->inbox = t->receiver->listener ?: t->receiver;
+        t->attr.port_context = t->receiver->port_context;
+        swap(t->attr.message_context, t->sender_context);
+    }
+    t->attr.sequence = ++t->receiver->receive_sequence;
+    whisky_object_put(t->security_token);
+    t->security_token = NULL;
+    t->security_handle = 0;
+    t->data->type = 12; /* LPC_CANCELED */
+    t->data->data_length = 0;
+    t->data->total_length = sizeof(*t->data);
+    t->received = false;
+    t->canceled = true;
+    list_move_tail(&t->link, &whisky_alpc_transfers);
+    wake_up_all(&whisky_alpc_changed);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcCancelMessage(
+    unsigned long port_handle, u32 flags, const void *message)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *object;
+    struct whisky_alpc_context_attr attr = {};
+    u32 status;
+
+    if (flags & ~0xfU)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (!message || copy_from_kernel_nofault(&attr.message_context,
+            (const u8 *)message + 8, sizeof(attr.message_context)) ||
+        copy_from_kernel_nofault(&attr.id, (const u8 *)message + 0x14, 2 * sizeof(u32)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!attr.id)
+        return 0xc0000109U;
+    ctx = whisky_find_task_context_get(current);
+    object = whisky_reference_handle(ctx ? ctx->process : NULL, port_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true, &status);
+    if (object) {
+        mutex_lock(&whisky_alpc_transport);
+        status = whisky_alpc_cancel_locked(object->native_body, flags, &attr);
+        mutex_unlock(&whisky_alpc_transport);
+        whisky_object_put(object);
+    }
+    if (ctx)
+        whisky_context_put(ctx);
     return status;
 }
 
@@ -57360,191 +62964,150 @@ static u32 whisky_nt_ZwAlpcSendWaitReceivePort_impl(
     struct whisky_nt_alpc_message_attributes *receive_attributes,
     const s64 *timeout)
 {
-    struct whisky_task_context *context;
-    struct whisky_nt_object *port_object;
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *object;
     struct whisky_nt_alpc_port *port;
-    struct whisky_nt_alpc_message *message = NULL;
-    struct whisky_nt_port_message send_header;
-    wait_queue_entry_t wait_entry;
-    size_t receive_capacity = 0;
-    size_t required_length;
-    s64 timeout_value = 0;
-    ktime_t deadline = 0;
-    clockid_t clock = CLOCK_MONOTONIC;
-    bool has_timeout = timeout != NULL;
-    bool wait_alertable = !!(flags & WHISKY_NT_ALPC_MSGFLG_WAIT_ALERTABLE);
-    bool wait_user_mode = !!(flags & WHISKY_NT_ALPC_MSGFLG_WAIT_USER_MODE);
-    bool disconnected;
-    u32 status = WHISKY_NT_STATUS_SUCCESS;
+    struct whisky_alpc_transfer *t = NULL, *original;
+    s64 interval;
+    u32 status;
+    bool sync = flags & WHISKY_NT_ALPC_MSGFLG_SYNC_REQUEST;
+    bool release = flags & WHISKY_NT_ALPC_MSGFLG_RELEASE_MESSAGE;
 
     if ((flags & ~WHISKY_NT_ALPC_MSGFLG_VALID_MASK) ||
-        (!send_message && !receive_message) ||
-        (send_attributes && !send_message) ||
-        (receive_attributes && !receive_message))
+        (!send_message && !receive_message) || (send_attributes && !send_message) ||
+        (receive_attributes && !receive_message) ||
+        (sync && (!send_message || !receive_message)))
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (send_message) {
-        if (copy_from_kernel_nofault(&send_header, send_message,
-                                     sizeof(send_header)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        if (send_header.total_length < sizeof(send_header) ||
-            send_header.data_length >
-                send_header.total_length - sizeof(send_header) ||
-            send_header.total_length !=
-                send_header.data_length + sizeof(send_header))
-            return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    }
-    if (receive_message) {
-        if (buffer_length) {
-            if (copy_from_kernel_nofault(&receive_capacity, buffer_length,
-                                         sizeof(receive_capacity)))
-                return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        } else {
-            struct whisky_nt_port_message receive_header;
+    if (flags & (WHISKY_NT_ALPC_MSGFLG_WOW64_CALL | WHISKY_NT_ALPC_MSGFLG_LPC_MODE |
+                 WHISKY_NT_ALPC_MSGFLG_TRACK_PORT_REFERENCES))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (timeout && copy_from_kernel_nofault(&interval, timeout, sizeof(interval)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
 
-            if (copy_from_kernel_nofault(&receive_header, receive_message,
-                                         sizeof(receive_header)))
-                return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-            receive_capacity = receive_header.total_length;
-        }
-        if (receive_capacity < sizeof(struct whisky_nt_port_message)) {
-            required_length = sizeof(struct whisky_nt_port_message);
-            if (buffer_length && whisky_copy_to_kernel_nofault(
-                    buffer_length, &required_length, sizeof(required_length)))
-                return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-            return WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
-        }
-    }
-    if (timeout) {
-        if (copy_from_kernel_nofault(&timeout_value, timeout,
-                                     sizeof(timeout_value)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        deadline = whisky_nt_wait_deadline(timeout_value, &clock);
-    }
-    context = whisky_find_task_context_get(current);
-    if (wait_alertable && !context) {
-        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    ctx = whisky_find_task_context_get(current);
+    if (!ctx)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    object = whisky_reference_handle(ctx->process, port_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true, &status);
+    if (!object)
         goto done;
-    }
-    port_object = whisky_reference_handle(
-        context ? context->process : NULL, port_handle,
-        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true,
-        &status);
-    if (!port_object)
-        goto done;
-    port = port_object->native_body;
-
+    port = object->native_body;
     if (send_message) {
-        /* ZwAlpcCreatePort creates a connection port. Only
-         * ZwAlpcAcceptConnectPort can create a connected communication port. */
+        t = kzalloc(sizeof(*t), GFP_KERNEL_ACCOUNT);
+        if (!t) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+        status = whisky_alpc_capture(send_message, &t->data);
+        if (status)
+            goto done;
+    }
+    mutex_lock(&whisky_alpc_transport);
+    status = WHISKY_NT_STATUS_SUCCESS;
+    if (t && (port->refused || port->connecting)) {
+        status = port->refused ? ALPC_REFUSED : WHISKY_NT_STATUS_LPC_REQUESTS_NOT_ALLOWED;
+        goto unlock;
+    }
+    if (t && READ_ONCE(port->disconnected)) {
         status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
-        whisky_object_put(port_object);
-        goto done;
+        goto unlock;
     }
+    if (t) {
+        struct whisky_nt_port_message *h = t->data;
+        u64 maximum;
 
-    init_waitqueue_entry(&wait_entry, current);
-    add_wait_queue(&port->message_wait, &wait_entry);
-    for (;;) {
-        unsigned long irq_flags;
-        bool expired;
-
-        set_current_state(TASK_UNINTERRUPTIBLE);
-        spin_lock_irqsave(&port->lock, irq_flags);
-        disconnected = port->stopping || port->disconnected;
-        if (!list_empty(&port->queued_messages)) {
-            message = list_first_entry(&port->queued_messages,
-                                       struct whisky_nt_alpc_message, link);
-            if (message->size < sizeof(struct whisky_nt_port_message)) {
-                message = NULL;
-                status = WHISKY_NT_STATUS_INVALID_PARAMETER;
-            } else if (message->size <= receive_capacity) {
-                required_length = message->size;
-                list_del_init(&message->link);
-            } else {
-                required_length = message->size;
-                message = NULL;
-                status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
-            }
-        } else if (disconnected) {
-            status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+        maximum = READ_ONCE(port->attributes.max_message_length);
+        if (maximum && h->total_length > maximum) {
+            status = 0xc000002fU; /* STATUS_PORT_MESSAGE_TOO_LONG */
+            goto unlock;
         }
-        spin_unlock_irqrestore(&port->lock, irq_flags);
-        if (message || disconnected ||
-            status == WHISKY_NT_STATUS_BUFFER_TOO_SMALL ||
-            status == WHISKY_NT_STATUS_INVALID_PARAMETER)
-            break;
-
-        if (context)
-            while (whisky_nt_deliver_apc(context, 0))
-                set_current_state(TASK_UNINTERRUPTIBLE);
-        if (wait_alertable && context) {
-            if (wait_user_mode && whisky_nt_deliver_apc(context, 1)) {
-                status = WHISKY_NT_STATUS_USER_APC;
-                break;
+        if (h->message_id && !(h->message_id & BIT(31))) {
+            if (sync || !release) {
+                /* Nested callbacks require a separate waiting-thread transition. */
+                status = WHISKY_NT_STATUS_NOT_SUPPORTED;
+                goto unlock;
             }
-            if (whisky_nt_dispatch_alert_pending(context, wait_user_mode, true)) {
-                status = WHISKY_NT_STATUS_ALERTED;
-                break;
+            status = whisky_alpc_validate_send_attrs(send_attributes);
+            if (status)
+                goto unlock;
+            original = whisky_alpc_lookup(port, h->message_id, (u32)h->client_view_size);
+            if (!original || !original->received || original->data->type != ALPC_REQUEST ||
+                (original->receiver != port && original->inbox != port)) {
+                status = ALPC_NO_MESSAGE;
+                goto unlock;
             }
-        }
-        expired = has_timeout && whisky_nt_wait_expired(deadline, clock);
-        if (expired) {
-            status = WHISKY_NT_STATUS_TIMEOUT;
-            break;
-        }
-        if (has_timeout) {
-            whisky_nt_report_wait_schedule("ZwAlpcSendWaitReceivePort/timeout");
-            schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS,
-                                            clock);
+            if (original->rm_receiver &&
+                (original->rm_receiver != ctx->process->native_object ||
+                 ctx->process->leader != current->group_leader ||
+                 current->mm != original->rm_transport->mm ||
+                 original->receiver != port || whisky_nt_PsGetCurrentServerSilo() ||
+                 h->client_view_size != original->attr.callback)) {
+                status = WHISKY_NT_STATUS_ACCESS_DENIED;
+                goto unlock;
+            }
+            whisky_alpc_reply_locked(original, original->receiver, &t->data);
         } else {
-            whisky_nt_report_wait_schedule("ZwAlpcSendWaitReceivePort");
-            schedule();
+            if (!port->peer) {
+                status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+                goto unlock;
+            }
+            if (h->message_id || (flags & WHISKY_NT_ALPC_MSGFLG_REPLY_MESSAGE)) {
+                status = WHISKY_NT_STATUS_NOT_SUPPORTED;
+                goto unlock;
+            }
+            if (h->client_process_id || h->client_thread_id) {
+                status = ALPC_NO_MESSAGE;
+                goto unlock;
+            }
+            maximum = READ_ONCE(port->peer->attributes.max_message_length);
+            if (maximum && h->total_length > maximum) {
+                status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+                goto unlock;
+            }
+            if (port->rm_channel) {
+                struct whisky_nt_rm_session session = port->rm_session;
+                struct whisky_nt_object *sender = ctx->process->native_object;
+                int rc;
+
+                if (flags || send_attributes || receive_message ||
+                    ctx->process->leader != current->group_leader ||
+                    port->rm_channel->mm != current->mm ||
+                    READ_ONCE(port->owner_process) != sender ||
+                    whisky_nt_PsGetCurrentServerSilo()) {
+                    status = WHISKY_NT_STATUS_ACCESS_DENIED;
+                    goto unlock;
+                }
+                /* The captured input belongs to t. Take the issued value
+                 * under transport serialization, then drop the transport
+                 * lock before RM can wait on a cancelled delivery. */
+                h->type = ALPC_REQUEST;
+                mutex_unlock(&whisky_alpc_transport);
+                rc = whisky_nt_rm_command(session, sender, NULL, object,
+                                          h, h->total_length);
+                status = !rc ? 0 : rc == -EACCES ? WHISKY_NT_STATUS_ACCESS_DENIED :
+                         rc == -ENOTCONN ? WHISKY_NT_STATUS_PORT_DISCONNECTED :
+                         WHISKY_NT_STATUS_INVALID_PARAMETER;
+                goto done;
+            }
+            t->synchronous = sync;
+            status = whisky_alpc_enqueue(t, port, port->peer, ctx,
+                release && !sync ? ALPC_DATAGRAM : ALPC_REQUEST, send_attributes);
+            if (status)
+                goto unlock;
+            if (!sync)
+                t = NULL;
         }
     }
-    __set_current_state(TASK_RUNNING);
-    remove_wait_queue(&port->message_wait, &wait_entry);
-
-    if (status == WHISKY_NT_STATUS_BUFFER_TOO_SMALL) {
-        if (buffer_length && whisky_copy_to_kernel_nofault(
-                buffer_length, &required_length, sizeof(required_length)))
-            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-    } else if (message) {
-        status = WHISKY_NT_STATUS_SUCCESS;
-        if (whisky_copy_to_kernel_nofault(receive_message, message->bytes,
-                                          message->size)) {
-            unsigned long irq_flags;
-
-            spin_lock_irqsave(&port->lock, irq_flags);
-            list_add(&message->link, &port->queued_messages);
-            spin_unlock_irqrestore(&port->lock, irq_flags);
-            wake_up_all(&port->message_wait);
-            message = NULL;
-            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        } else if (buffer_length && whisky_copy_to_kernel_nofault(
-                       buffer_length, &required_length,
-                       sizeof(required_length))) {
-            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        } else if (receive_attributes) {
-            u32 zero = 0;
-
-            if (whisky_copy_to_kernel_nofault(
-                    &receive_attributes->valid_attributes, &zero,
-                    sizeof(zero)))
-                status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        }
-        if (message) {
-            kfree(message->bytes);
-            kfree(message);
-        }
-    } else if (status != WHISKY_NT_STATUS_PORT_DISCONNECTED &&
-               status != WHISKY_NT_STATUS_USER_APC &&
-               status != WHISKY_NT_STATUS_ALERTED &&
-               status != WHISKY_NT_STATUS_INVALID_PARAMETER) {
-        status = WHISKY_NT_STATUS_TIMEOUT;
-    }
-    whisky_object_put(port_object);
+    if (receive_message)
+        status = whisky_alpc_wait(ctx, port, sync ? t : NULL, flags,
+                                  receive_message, buffer_length, receive_attributes,
+                                  timeout ? &interval : NULL);
+unlock:
+    mutex_unlock(&whisky_alpc_transport);
 done:
-    if (context)
-        whisky_context_put(context);
+    whisky_alpc_free_transfer(t);
+    whisky_object_put(object);
+    whisky_context_put(ctx);
     return status;
 }
 
@@ -57566,6 +63129,477 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSendWaitReceivePort(
     return status;
 }
 
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateIoCompletion(
+    unsigned long *completion_handle, u32 desired_access,
+    const struct whisky_nt_object_attributes_header *object_attributes,
+    u32 concurrent_threads)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object_attributes_header attributes = {};
+    struct whisky_task_context *context = NULL;
+    struct whisky_nt_handle_table *table;
+    struct whisky_nt_object *object = NULL;
+    struct whisky_nt_io_completion *completion;
+    unsigned long handle = 0, handle_status = 0;
+    bool kernel_handle = false;
+    bool kernel_mode = service_mode.previous_mode == 0;
+    u32 status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+
+    if (!completion_handle)
+        return status;
+    if (whisky_copy_to_kernel_nofault(completion_handle, &handle,
+                                      sizeof(handle)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (object_attributes) {
+        if (kernel_mode ?
+            copy_from_kernel_nofault(&attributes, object_attributes,
+                                     sizeof(attributes)) :
+            copy_from_user(&attributes,
+                           (const void __user *)object_attributes,
+                           sizeof(attributes)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        if (attributes.length != sizeof(attributes))
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        if (attributes.root_directory || attributes.object_name ||
+            attributes.security_descriptor ||
+            attributes.security_quality_of_service)
+            return WHISKY_NT_STATUS_NOT_SUPPORTED;
+        kernel_handle = !!(attributes.attributes & WHISKY_NT_OBJ_KERNEL_HANDLE);
+    }
+    context = whisky_find_task_context_get(current);
+    table = kernel_handle ? &whisky_kernel_handles :
+            (context ? &context->process->handles : NULL);
+    if (!table) {
+        status = WHISKY_NT_STATUS_INVALID_HANDLE;
+        goto out;
+    }
+    object = whisky_alloc_native_object(WHISKY_NT_OBJECT_IO_COMPLETION,
+                                        NULL, 0, NULL);
+    if (!object) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+    completion = object->native_body;
+    completion->limit = concurrent_threads ? concurrent_threads :
+                        whisky_nt_KeQueryActiveProcessorCountEx(0xffff);
+    object->native_destroy = whisky_nt_io_completion_destroy;
+    mutex_lock(&whisky_nt_native_lock);
+    whisky_publish_native_object_locked(object);
+    mutex_unlock(&whisky_nt_native_lock);
+    handle = whisky_open_object_handle(
+        table, object, desired_access, false,
+        !!(attributes.attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK),
+        attributes.attributes, &handle_status);
+    if (!handle) {
+        status = handle_status;
+        goto out;
+    }
+    if (kernel_mode ?
+        whisky_copy_to_kernel_nofault(completion_handle, &handle,
+                                      sizeof(handle)) :
+        copy_to_user((void __user *)completion_handle, &handle,
+                     sizeof(handle))) {
+        whisky_close_handle(context ? context->process : NULL, handle,
+                            kernel_handle);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto out;
+    }
+    status = WHISKY_NT_STATUS_SUCCESS;
+out:
+    whisky_object_put(object);
+    if (context)
+        whisky_context_put(context);
+    return status;
+}
+
+static bool whisky_nt_apc_can_deliver(struct whisky_task_context *context,
+                                       u8 *apc, u8 mode)
+{
+    lockdep_assert_held(&context->apc_lock);
+    return READ_ONCE(apc[0x51]) == mode &&
+           (!READ_ONCE(*(void **)(apc + 0x30)) ||
+            (!whisky_nt_context_apcs_disabled(context, false) &&
+             !context->normal_apc_in_progress));
+}
+
+/* Check after publishing TASK_UNINTERRUPTIBLE. Earlier insertions are
+ * visible under apc_lock, later ones call wake_up_process. Never execute
+ * a guest APC with the stack wait block linked into a completion queue. */
+static bool whisky_completion_apc_pending(struct whisky_task_context *context)
+{
+    struct whisky_nt_apc_entry *entry;
+    unsigned long flags;
+    bool pending = false;
+
+    if (READ_ONCE(context->nt_irql) ||
+        whisky_nt_context_apcs_disabled(context, true))
+        return false;
+    spin_lock_irqsave(&context->apc_lock, flags);
+    list_for_each_entry(entry, &context->apc_entries, node) {
+        if (whisky_nt_apc_can_deliver(context, entry->apc, 0)) {
+            pending = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&context->apc_lock, flags);
+    return pending;
+}
+
+/* nt!KeRemoveQueueEx inserts a type-3 KWAIT_BLOCK at the front of
+ * Header.WaitListHead. A blocked remover owns both its task context and
+ * the referenced object through unlink. Only the queue lock publishes or
+ * detaches a waiter, including timeout, alert and APC interruption. */
+struct whisky_completion_waiter {
+    struct whisky_nt_kwait_block_layout block;
+    struct whisky_task_context *context;
+    struct whisky_nt_io_completion_packet *assigned;
+};
+
+static_assert(offsetof(struct whisky_completion_waiter, block.wait_list_entry) == 0);
+static_assert(offsetof(struct whisky_completion_waiter, block.thread) == 0x18);
+static_assert(offsetof(struct whisky_completion_waiter, block.object) == 0x20);
+
+static struct list_head *whisky_completion_waiters(struct whisky_nt_io_completion *port)
+{
+    return (struct list_head *)&port->header.wait_list_head;
+}
+
+/* KiActivateWaiterKQueue and KiWakeQueueWaiter pair the oldest packet
+ * with the newest eligible wait block. Reserve its slot before waking it.
+ * Merely waking a task lets a later caller steal the signalled packet. */
+static void whisky_completion_handoff_locked(struct whisky_nt_io_completion *port)
+{
+    struct list_head *head = whisky_completion_waiters(port);
+
+    lockdep_assert_held(&port->lock);
+    while (port->active < port->limit && !list_empty(head) &&
+           !list_empty(&port->packets)) {
+        struct whisky_completion_waiter *waiter = container_of(
+            (struct whisky_nt_list_entry_layout *)head->next,
+            struct whisky_completion_waiter, block.wait_list_entry);
+        struct whisky_nt_io_completion_packet *packet =
+            list_first_entry(&port->packets, struct whisky_nt_io_completion_packet, link);
+
+        list_del_init(head->next);
+        list_del_init(&packet->link);
+        --port->header.signal_state;
+        ++port->active;
+        waiter->assigned = packet;
+        waiter->block.block_state = 5;
+        wake_up_process(waiter->context->task);
+    }
+}
+
+static bool whisky_completion_wait_begin(struct whisky_task_context *context)
+{
+    struct whisky_nt_io_completion *port;
+    unsigned long flags;
+
+    if (!context || !context->completion_active)
+        return false;
+    port = context->completion_port->native_body;
+    spin_lock_irqsave(&port->lock, flags);
+    context->completion_active = false;
+    --port->active;
+    whisky_completion_handoff_locked(port);
+    spin_unlock_irqrestore(&port->lock, flags);
+    return true;
+}
+
+static void whisky_completion_wait_end(struct whisky_task_context *context, bool released)
+{
+    struct whisky_nt_io_completion *port;
+    unsigned long flags;
+
+    if (!released || !context->completion_port || context->completion_active)
+        return;
+    port = context->completion_port->native_body;
+    spin_lock_irqsave(&port->lock, flags);
+    ++port->active;
+    context->completion_active = true;
+    spin_unlock_irqrestore(&port->lock, flags);
+}
+
+static void whisky_completion_disassociate(struct whisky_task_context *context)
+{
+    struct whisky_nt_object *object = context->completion_port;
+    struct whisky_nt_io_completion *port;
+    struct whisky_nt_ethread_layout *thread;
+    unsigned long flags;
+
+    if (!object)
+        return;
+    thread = context->thread_object->native_body;
+    port = object->native_body;
+    spin_lock_irqsave(&port->lock, flags);
+    if (context->completion_active) {
+        --port->active;
+        context->completion_active = false;
+    }
+    list_del_init((struct list_head *)&thread->tcb.queue_list_entry);
+    WRITE_ONCE(thread->tcb.queue, NULL);
+    context->completion_port = NULL;
+    whisky_completion_handoff_locked(port);
+    spin_unlock_irqrestore(&port->lock, flags);
+    whisky_object_put(object);
+}
+
+static void whisky_completion_associate(struct whisky_task_context *context,
+                                        struct whisky_nt_object *object)
+{
+    struct whisky_nt_ethread_layout *thread = context->thread_object->native_body;
+    struct whisky_nt_io_completion *port = object->native_body;
+    unsigned long flags;
+
+    if (context->completion_port == object)
+        return;
+    whisky_completion_disassociate(context);
+    context->completion_port = whisky_object_get(object);
+    spin_lock_irqsave(&port->lock, flags);
+    WRITE_ONCE(thread->tcb.queue, &port->header);
+    list_add_tail((struct list_head *)&thread->tcb.queue_list_entry, &port->threads);
+    spin_unlock_irqrestore(&port->lock, flags);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_IoSetIoCompletionEx(
+    void *completion_object, void *key_context, void *apc_context,
+    u32 io_status, unsigned long information, u8 charge_quota,
+    struct whisky_nt_io_completion_packet *packet)
+{
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object *object;
+    struct whisky_nt_io_completion *port;
+    bool owned = !packet;
+    struct whisky_mini_packet_owner *owner = NULL;
+    unsigned long flags;
+    u32 status = WHISKY_NT_STATUS_SUCCESS;
+
+    object = whisky_reference_native_body_state(
+        completion_object, WHISKY_NT_OBJECT_IO_COMPLETION, true);
+    if (!object)
+        return WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
+    if (owned) {
+        gfp_t gfp = (in_atomic() || irqs_disabled() ||
+                     whisky_nt_KeGetCurrentIrql() >= 2) ? GFP_ATOMIC : GFP_KERNEL;
+
+        /* nt!IopAllocateMiniCompletionPacket charges on the allocation
+         * path only. Type 3 owns a quota charge until packet retirement. */
+        packet = kzalloc(sizeof(*packet), gfp | (charge_quota ? __GFP_ACCOUNT : 0));
+        if (!packet) {
+            whisky_object_put(object);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        packet->packet_type = charge_quota ? 3 : 1;
+    } else {
+        struct whisky_nt_mini_packet *mini =
+            container_of(packet, struct whisky_nt_mini_packet, packet);
+
+        if (packet->packet_type != 4) {
+            whisky_object_put(object);
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        }
+        owner = kzalloc(sizeof(*owner), GFP_ATOMIC);
+        if (!owner) {
+            whisky_object_put(object);
+            return WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        owner->packet = packet;
+        owner->callback = READ_ONCE(mini->callback);
+        owner->context = READ_ONCE(mini->context);
+        if (owner->callback &&
+            !whisky_image_claim_callback(owner->callback, &owner->image)) {
+            kfree(owner);
+            whisky_object_put(object);
+            return WHISKY_NT_STATUS_PROCEDURE_NOT_FOUND;
+        }
+    }
+    port = object->native_body;
+    spin_lock_irqsave(&port->lock, flags);
+    if (port->header.signal_state == INT_MAX) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+    } else if (!owned && cmpxchg(&packet->link.next, NULL, &packet->link)) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+    } else {
+        packet->key_context = key_context;
+        packet->apc_context = apc_context;
+        packet->status = io_status;
+        packet->information = information;
+        if (owner)
+            list_add_tail(&owner->link, &port->mini_owners);
+        list_add_tail(&packet->link, &port->packets);
+        ++port->header.signal_state;
+        whisky_completion_handoff_locked(port);
+    }
+    spin_unlock_irqrestore(&port->lock, flags);
+    if (status && owned)
+        kfree(packet);
+    else if (status) {
+        if (owner->image)
+            whisky_image_release_callback(owner->image);
+        kfree(owner);
+    }
+    whisky_object_put(object);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwRemoveIoCompletionEx(
+    unsigned long completion_handle,
+    struct whisky_nt_file_io_completion_information *information,
+    u32 count, u32 *removed, const s64 *timeout, u8 alertable)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_task_context *context;
+    struct whisky_nt_object *object;
+    struct whisky_nt_io_completion *port;
+    struct whisky_nt_io_completion_packet *packet, *next;
+    struct whisky_nt_file_io_completion_information result;
+    LIST_HEAD(batch);
+    struct whisky_completion_waiter waiter = {};
+    struct list_head *link = (struct list_head *)&waiter.block.wait_list_entry;
+    ktime_t deadline = 0;
+    clockid_t clock = CLOCK_MONOTONIC;
+    s64 interval;
+    u32 amount = 0, status, index = 0;
+    unsigned long flags;
+    bool acquired;
+
+    if (!count || count > 0x7ffffff)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (timeout) {
+        if (copy_from_kernel_nofault(&interval, timeout, sizeof(interval)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        deadline = whisky_nt_wait_deadline(interval, &clock);
+    }
+    context = whisky_find_task_context_get(current);
+    if (!context || !context->thread_object) {
+        if (context)
+            whisky_context_put(context);
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    }
+    /* This is a Zw import. The caller mode saved by the scope is restored
+     * on return. The service itself executes in KernelMode. */
+    object = whisky_reference_handle(context->process, completion_handle,
+        WHISKY_NT_OBJECT_IO_COMPLETION, WHISKY_NT_IO_COMPLETION_MODIFY_STATE,
+        true, &status);
+    if (!object)
+        goto out;
+    port = object->native_body;
+    INIT_LIST_HEAD(link);
+    waiter.context = context;
+    waiter.block.wait_type = 3;
+    waiter.block.wait_key = 0x80;
+    waiter.block.thread = context->thread_object->native_body;
+    waiter.block.object = port;
+    for (;;) {
+        whisky_completion_associate(context, object);
+        spin_lock_irqsave(&port->lock, flags);
+        if (context->completion_active) {
+            --port->active;
+            context->completion_active = false;
+        }
+        acquired = waiter.assigned ||
+                   (port->active < port->limit && !list_empty(&port->packets));
+        if (waiter.assigned) {
+            /* Handoff has already accounted for the first packet. */
+            list_add_tail(&waiter.assigned->link, &batch);
+            amount = 1;
+        } else if (acquired) {
+            ++port->active;
+        }
+        if (acquired) {
+            while (amount < count && !list_empty(&port->packets)) {
+                packet = list_first_entry(&port->packets,
+                    struct whisky_nt_io_completion_packet, link);
+                list_move_tail(&packet->link, &batch);
+                --port->header.signal_state;
+                ++amount;
+            }
+        }
+        if (amount) {
+            context->completion_active = true;
+            status = WHISKY_NT_STATUS_SUCCESS;
+            whisky_completion_handoff_locked(port);
+            spin_unlock_irqrestore(&port->lock, flags);
+            break;
+        }
+
+        spin_lock(&context->alert_lock);
+        if (alertable && context->alert_kernel) {
+            context->alert_kernel = false;
+            status = WHISKY_NT_STATUS_ALERTED;
+        } else if (timeout && whisky_nt_wait_expired(deadline, clock)) {
+            status = WHISKY_NT_STATUS_TIMEOUT;
+        } else {
+            status = WHISKY_NT_STATUS_PENDING;
+            context->completion_alertable = !!alertable;
+            set_current_state(TASK_UNINTERRUPTIBLE);
+            waiter.block.block_state = 4;
+            list_add(link, whisky_completion_waiters(port));
+        }
+        spin_unlock(&context->alert_lock);
+        if (status != WHISKY_NT_STATUS_PENDING) {
+            ++port->active;
+            context->completion_active = true;
+            spin_unlock_irqrestore(&port->lock, flags);
+            break;
+        }
+        spin_unlock_irqrestore(&port->lock, flags);
+        if (!whisky_completion_apc_pending(context)) {
+            if (timeout)
+                schedule_hrtimeout_range_clock(&deadline, 0, HRTIMER_MODE_ABS, clock);
+            else
+                schedule();
+        }
+        __set_current_state(TASK_RUNNING);
+        spin_lock_irqsave(&port->lock, flags);
+        if (!list_empty(link))
+            list_del_init(link);
+        spin_lock(&context->alert_lock);
+        context->completion_alertable = false;
+        spin_unlock(&context->alert_lock);
+        spin_unlock_irqrestore(&port->lock, flags);
+        if (!waiter.assigned)
+            whisky_nt_deliver_apc(context, 0);
+    }
+    list_for_each_entry(packet, &batch, link) {
+        result.key_context = packet->key_context;
+        result.apc_context = packet->apc_context;
+        result.io_status.status = packet->status;
+        result.io_status.padding = 0;
+        result.io_status.information = packet->information;
+        if (!information || whisky_copy_to_kernel_nofault(&information[index],
+                                                         &result, sizeof(result))) {
+            spin_lock_irqsave(&port->lock, flags);
+            list_splice_init(&batch, &port->packets);
+            port->header.signal_state += amount;
+            whisky_completion_handoff_locked(port);
+            spin_unlock_irqrestore(&port->lock, flags);
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+            break;
+        }
+        ++index;
+    }
+    if ((s32)status >= 0 && (!removed ||
+        whisky_copy_to_kernel_nofault(removed, &amount, sizeof(amount)))) {
+        spin_lock_irqsave(&port->lock, flags);
+        list_splice_init(&batch, &port->packets);
+        port->header.signal_state += amount;
+        whisky_completion_handoff_locked(port);
+        spin_unlock_irqrestore(&port->lock, flags);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    list_for_each_entry_safe(packet, next, &batch, link) {
+        list_del_init(&packet->link);
+        whisky_retire_completion_packet(port, packet);
+    }
+    whisky_object_put(object);
+out:
+    whisky_context_put(context);
+    return status;
+}
+
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSetInformation(
     unsigned long port_handle, u32 information_class,
     const void *information, u32 information_length)
@@ -57575,10 +63609,11 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSetInformation(
     struct whisky_nt_object *port_object, *callback_object = NULL;
     struct whisky_nt_alpc_port *port;
     struct whisky_nt_alpc_register_callback registration;
-    struct whisky_nt_alpc_port_attributes attributes;
-    u32 status, validation;
+    u32 status, requested = 0;
     unsigned long flags;
 
+    if (!port_handle || !information)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
     if (information_class == WHISKY_NT_ALPC_INFO_REGISTER_CALLBACK) {
         if (!information || information_length != sizeof(registration))
             return WHISKY_NT_STATUS_INVALID_PARAMETER;
@@ -57589,16 +63624,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSetInformation(
             registration.callback_object, WHISKY_NT_OBJECT_CALLBACK);
         if (!callback_object)
             return WHISKY_NT_STATUS_OBJECT_TYPE_MISMATCH;
-    } else if (information_class == WHISKY_NT_ALPC_INFO_PORT_ATTRIBUTES) {
-        if (!information || information_length != sizeof(attributes))
-            return WHISKY_NT_STATUS_INVALID_PARAMETER;
-        if (copy_from_kernel_nofault(&attributes, information,
-                                     sizeof(attributes)))
-            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
-        validation = whisky_nt_alpc_validate_attributes(&attributes);
-        if (validation != WHISKY_NT_STATUS_SUCCESS)
-            return validation;
-    } else {
+    } else if (information_class != WHISKY_NT_ALPC_INFO_PORT_ATTRIBUTES) {
         return WHISKY_NT_STATUS_INVALID_INFO_CLASS;
     }
 
@@ -57612,28 +63638,131 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcSetInformation(
         goto done;
     port = port_object->native_body;
     spin_lock_irqsave(&port->lock, flags);
-    if (port->stopping || port->disconnected) {
-        status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
-    } else if (information_class ==
-               WHISKY_NT_ALPC_INFO_REGISTER_CALLBACK) {
-        if (port->callback_object) {
+    if (information_class == WHISKY_NT_ALPC_INFO_PORT_ATTRIBUTES) {
+        if (information_length != sizeof(port->attributes))
+            status = WHISKY_NT_STATUS_INFO_LENGTH_MISMATCH;
+        else if (copy_from_kernel_nofault(&requested, information, sizeof(requested)))
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        else if (requested & ~WHISKY_NT_ALPC_PORT_FLAGS_VALID)
             status = WHISKY_NT_STATUS_INVALID_PARAMETER;
-        } else {
-            port->callback_object = callback_object;
-            port->callback_context = registration.callback_context;
-            callback_object = NULL;
-            status = WHISKY_NT_STATUS_SUCCESS;
+        else {
+            u32 mask = WHISKY_NT_ALPC_PORT_ALLOW_REQUESTS;
+
+            WRITE_ONCE(port->attributes.flags,
+                       (port->attributes.flags & ~mask) | (requested & mask));
+            status = 0;
         }
-    } else if (attributes.flags != port->attributes.flags) {
+    } else if (port->stopping || port->disconnected) {
+        status = WHISKY_NT_STATUS_PORT_DISCONNECTED;
+    } else if (port->callback_object) {
         status = WHISKY_NT_STATUS_INVALID_PARAMETER;
     } else {
-        port->attributes = attributes;
+        port->callback_object = callback_object;
+        port->callback_context = registration.callback_context;
+        callback_object = NULL;
         status = WHISKY_NT_STATUS_SUCCESS;
     }
     spin_unlock_irqrestore(&port->lock, flags);
     whisky_object_put(port_object);
 done:
     whisky_object_put(callback_object);
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcDisconnectPort(
+    unsigned long port_handle, u32 flags)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    struct whisky_task_context *context;
+    struct whisky_nt_object *port_object;
+    struct whisky_nt_alpc_port *port;
+    unsigned long irq_flags;
+    u32 status;
+
+    if (flags & ~1U)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    whisky_nt_xstate_suspend();
+    context = whisky_find_task_context_get(current);
+    port_object = whisky_reference_handle(
+        context ? context->process : NULL, port_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, WHISKY_NT_ALPC_PORT_CONNECT, true,
+        &status);
+    if (!port_object)
+        goto out;
+    port = port_object->native_body;
+    /* Serialize state publication and queue changes with send and close.
+     * AlpcpDisconnectPort sets NoFlushOnClose even on a repeated call. */
+    mutex_lock(&whisky_alpc_transport);
+    spin_lock_irqsave(&port->lock, irq_flags);
+    if (flags & 1)
+        port->no_flush_on_close = true;
+    status = (port->stopping || port->disconnected) ? WHISKY_NT_STATUS_PORT_DISCONNECTED :
+             WHISKY_NT_STATUS_SUCCESS;
+    port->disconnected = true;
+    spin_unlock_irqrestore(&port->lock, irq_flags);
+    if (!status)
+        whisky_alpc_cancel_transfers_locked(port, false);
+    mutex_unlock(&whisky_alpc_transport);
+    wake_up_all(&whisky_alpc_changed);
+    if (!status)
+        whisky_nt_rm_port_exit(port_object);
+    whisky_object_put(port_object);
+out:
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlpcQueryInformation(
+    unsigned long port_handle, u32 information_class, void *information,
+    u32 information_length, u32 *returned_length)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    struct whisky_task_context *context;
+    struct whisky_nt_object *port_object;
+    struct whisky_nt_alpc_port *port;
+    struct {
+        u32 flags;
+        u32 sequence;
+        void *context;
+    } basic;
+    u32 required = sizeof(basic), status;
+
+    if (!information || !port_handle)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    whisky_nt_xstate_suspend();
+    context = whisky_find_task_context_get(current);
+    port_object = whisky_reference_handle(
+        context ? context->process : NULL, port_handle,
+        WHISKY_NT_OBJECT_ALPC_PORT, 0x20000U, true, &status);
+    if (!port_object)
+        goto out;
+    port = port_object->native_body;
+    if (information_class != 0) {
+        /* Class 1 is set-only. */
+        status = information_class == WHISKY_NT_ALPC_INFO_PORT_ATTRIBUTES ?
+            WHISKY_NT_STATUS_INVALID_PARAMETER : WHISKY_NT_STATUS_INVALID_INFO_CLASS;
+    } else {
+        status = WHISKY_NT_STATUS_INFO_LENGTH_MISMATCH;
+        if (information_length >= required) {
+            mutex_lock(&whisky_alpc_transport);
+            basic.flags = READ_ONCE(port->attributes.flags) & WHISKY_NT_ALPC_PORT_FLAGS_VALID;
+            basic.sequence = port->receive_sequence;
+            basic.context = port->port_context;
+            mutex_unlock(&whisky_alpc_transport);
+            status = whisky_copy_to_kernel_nofault(information, &basic, required) ?
+                WHISKY_NT_STATUS_ACCESS_VIOLATION : 0;
+        }
+        if (status != WHISKY_NT_STATUS_ACCESS_VIOLATION && returned_length &&
+            whisky_copy_to_kernel_nofault(returned_length, &required, sizeof(required)))
+            status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+    whisky_object_put(port_object);
+out:
     if (context)
         whisky_context_put(context);
     whisky_nt_xstate_resume();
@@ -57759,6 +63888,7 @@ static unsigned long whisky_close_handle_ex(struct whisky_nt_process *process,
     mutex_unlock(&table->lock);
     if (!entry)
         return WHISKY_NT_STATUS_INVALID_HANDLE;
+    whisky_alpc_notify_rm_close(entry->object);
     whisky_release_object_handle(entry->object);
     kfree(entry);
     return WHISKY_NT_STATUS_SUCCESS;
@@ -58071,11 +64201,10 @@ static void whisky_nt_ttm_cleanup(void)
 
     mutex_lock(&whisky_nt_ttm_lock);
     session = whisky_nt_ttm_system_session;
-    mutex_unlock(&whisky_nt_ttm_lock);
-    if (!session)
+    if (!session || session->terminating) {
+        mutex_unlock(&whisky_nt_ttm_lock);
         return;
-
-    mutex_lock(&whisky_nt_ttm_lock);
+    }
     session->terminating = true;
     mutex_unlock(&whisky_nt_ttm_lock);
     cancel_work_sync(&session->state_work);
@@ -58459,7 +64588,8 @@ power_request_complete:
         queue = queue_object->native_body;
         whisky_nt_ttm_sync_devices_locked(session);
         list_for_each_entry(device, &session->devices, link) {
-            if (!(device->flags & 2)) {
+            if ((device->flags & 0x0aU) == 2U &&
+                !READ_ONCE(device->node->removed)) {
                 if (whisky_nt_ttm_queue_device_event_locked(queue, device, 0)) {
                     status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
                     break;
@@ -58495,9 +64625,6 @@ power_request_complete:
         queue->publication_state |= 1U;
         list_add_tail(&queue_object->ttm_node, &session->queue_objects);
         queue->publication_state |= 2U;
-        list_for_each_entry(device, &session->devices, link)
-            if (!(device->flags & 2))
-                device->flags = (device->flags & ~1U) | 2U;
         queue_object_session_owned = true;
         break;
     }
@@ -58635,7 +64762,7 @@ free_components:
     return status;
 }
 
-static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateKey(
+static u32 whisky_nt_create_key(
     unsigned long *handle, u32 access,
     const struct whisky_nt_object_attributes_header *attributes,
     u32 title_index, const struct whisky_nt_kernel_unicode_string *class_name,
@@ -58833,6 +64960,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateKey(
     record->volatile_key = !!(create_options & 0x00000001U);
     whisky_object_get(object); /* Registry record owns an independent reference. */
     list_add_tail(&record->node, &whisky_registry_key_objects);
+    whisky_registry_audit_key_created_locked(record->object);
     leaf = NULL;
     mutex_unlock(&whisky_nt_namespace_lock);
     table_handle = whisky_open_object_handle(
@@ -58863,6 +64991,23 @@ out:
         whisky_context_put(context);
     kfree(path);
     kfree(leaf);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwCreateKey(
+    unsigned long *handle, u32 access,
+    const struct whisky_nt_object_attributes_header *attributes,
+    u32 title_index, const struct whisky_nt_kernel_unicode_string *class_name,
+    u32 create_options, u32 *disposition)
+{
+    u32 status;
+
+    /* Creation allocates and takes namespace/Registry mutexes, including
+     * through reentrant filters. Release the PE FPU hold on every path. */
+    whisky_nt_xstate_suspend();
+    status = whisky_nt_create_key(handle, access, attributes, title_index,
+                                  class_name, create_options, disposition);
+    whisky_nt_xstate_resume();
     return status;
 }
 
@@ -59828,7 +65973,6 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwEnumerateKey(
     struct whisky_nt_object *key;
     struct whisky_nt_object *child = NULL;
     struct whisky_nt_key_basic_information basic = {};
-    struct whisky_nt_key_basic_information *output;
     u16 *name = NULL;
     u32 name_length;
     u32 required_length;
@@ -60018,6 +66162,13 @@ static u32 whisky_registry_delete_key_object(struct whisky_nt_object *key)
         if ((s32)status < 0)
             goto unlock_key;
         WRITE_ONCE(key->registry_values->deleted, true);
+        whisky_registry_audit_changed_locked(key->registry_values);
+        if (whisky_audit_selected_key == key) {
+            whisky_audit_selected_key = NULL;
+            key->registry_values->audit_policy_key = false;
+        }
+        if (whisky_audit_control_set == key)
+            whisky_audit_control_set = NULL;
         parent = whisky_namespace_unpublish_locked(key);
         drop_permanent = whisky_object_set_permanent_locked(key, false);
         list_for_each_entry(record, &whisky_registry_key_objects, node) {
@@ -60119,9 +66270,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetValueKey(
 
 /* 19041.2965 RVA 0x6d6a00. Named writes create or open a kernel
  * handle, and RTL_REGISTRY_HANDLE borrows the caller's existing handle. */
-static u32 WHISKY_NT_MS_ABI whisky_nt_RtlWriteRegistryValue(
-    u32 relative_to, const u16 *path, const u16 *value_name, u32 type,
-    const void *data, u32 length)
+static u32 whisky_nt_change_registry_value(u32 relative_to, const u16 *path,
+    const u16 *value_name, u32 type, const void *data, u32 length, bool remove)
 {
     struct whisky_nt_kernel_unicode_string key_name = {}, name;
     struct whisky_nt_object_attributes_header attributes = {
@@ -60162,8 +66312,11 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_RtlWriteRegistryValue(
             goto out;
     }
     whisky_nt_RtlInitUnicodeString(&name, value_name);
-    status = whisky_nt_ZwSetValueKey(handle, &name, 0, type & 0x00ffffffU,
-                                     data, length);
+    if (remove)
+        status = whisky_nt_ZwDeleteValueKey(handle, &name);
+    else
+        status = whisky_nt_ZwSetValueKey(handle, &name, 0, type & 0x00ffffffU,
+                                         data, length);
     if (!borrowed)
         whisky_nt_ZwClose(handle);
 
@@ -60171,6 +66324,21 @@ out:
     kfree(resolved_path);
     whisky_nt_xstate_resume();
     return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlWriteRegistryValue(
+    u32 relative_to, const u16 *path, const u16 *value_name, u32 type,
+    const void *data, u32 length)
+{
+    return whisky_nt_change_registry_value(relative_to, path, value_name, type,
+                                           data, length, false);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_RtlDeleteRegistryValue(
+    u32 relative_to, const u16 *path, const u16 *value_name)
+{
+    return whisky_nt_change_registry_value(relative_to, path, value_name, 0,
+                                           NULL, 0, true);
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwDeleteValueKey(
@@ -60571,6 +66739,492 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenProcessToken(
     return whisky_nt_ZwOpenProcessTokenEx(process, access, 0, handle);
 }
 
+/* The three Zw services below operate on Executive objects only. An
+ * impersonation slot owns one object reference independent of all handles.
+ * The task context lock also protects subject capture and token opens. */
+static u32 whisky_nt_swap_thread_token(struct whisky_task_context *caller,
+    struct whisky_nt_object *thread, struct whisky_nt_token *token)
+{
+    struct whisky_task_context *target;
+    struct whisky_nt_ethread_layout *body;
+    struct whisky_nt_token *old = NULL;
+    unsigned long irq;
+    u32 status = 0xc000004bU; /* STATUS_THREAD_IS_TERMINATING */
+
+    rcu_read_lock();
+    spin_lock_irqsave(&whisky_task_context_lock, irq);
+    target = thread ? whisky_find_nt_thread_context_rcu(thread->native_body) : caller;
+    if (!target || !target->linked || !target->thread_object || !target->process ||
+        !target->process->primary_token || target->token_rundown)
+        goto done;
+    body = target->thread_object->native_body;
+    /* The current Executive has ordinary host tokens only. Require
+     * matching logon and identity or SeImpersonatePrivilege for a full
+     * client identity. Anonymous logon is available to every caller. */
+    if (token && token->impersonation_level >= 2 &&
+        token->authentication_id != 0x3e6 &&
+        (token->authentication_id != target->process->primary_token->authentication_id ||
+         memcmp(&token->user, &target->process->primary_token->user, sizeof(token->user))) &&
+        !(READ_ONCE(target->process->primary_token->enabled_privileges) & BIT_ULL(29))) {
+        status = WHISKY_NT_STATUS_PRIVILEGE_NOT_HELD;
+        goto done;
+    }
+    if (token && !whisky_object_get(token->object))
+        goto done;
+    old = target->impersonation_token;
+    target->impersonation_token = token;
+    WRITE_ONCE(body->client_security.impersonation_data,
+               token ? (unsigned long)token | token->impersonation_level : 0);
+    if (token)
+        atomic_or(BIT(3), (atomic_t *)&body->cross_thread_flags);
+    else
+        atomic_andnot(BIT(3), (atomic_t *)&body->cross_thread_flags);
+    status = WHISKY_NT_STATUS_SUCCESS;
+done:
+    spin_unlock_irqrestore(&whisky_task_context_lock, irq);
+    rcu_read_unlock();
+    if (old)
+        whisky_object_put(old->object);
+    return status;
+}
+
+static void whisky_nt_rundown_token(struct whisky_task_context *ctx)
+{
+    struct whisky_nt_token *token;
+    unsigned long irq;
+
+    spin_lock_irqsave(&whisky_task_context_lock, irq);
+    ctx->token_rundown = true;
+    token = ctx->impersonation_token;
+    ctx->impersonation_token = NULL;
+    if (token && ctx->thread_object) {
+        struct whisky_nt_ethread_layout *body = ctx->thread_object->native_body;
+
+        WRITE_ONCE(body->client_security.impersonation_data, 0);
+        atomic_andnot(BIT(3), (atomic_t *)&body->cross_thread_flags);
+    }
+    spin_unlock_irqrestore(&whisky_task_context_lock, irq);
+    if (token)
+        whisky_object_put(token->object);
+}
+
+static bool whisky_nt_anonymous_includes_world(void)
+{
+    static const u16 path[] =
+        u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Lsa";
+    static const u16 name[] = u"EveryoneIncludesAnonymous";
+    struct whisky_nt_object *key;
+    struct whisky_registry_value *value;
+    bool include = false;
+
+    key = whisky_registry_namespace_key(path, sizeof(path) - sizeof(u16), false);
+    if (!key)
+        return false;
+    if (key->registry_values) {
+        mutex_lock(&key->registry_values->lock);
+        value = whisky_registry_find_value_locked(key->registry_values, name,
+                                                   sizeof(name) - sizeof(u16));
+        if (value && value->type == WHISKY_NT_REG_DWORD &&
+            value->data_length == sizeof(u32))
+            include = get_unaligned_le32(value->data) == 1;
+        mutex_unlock(&key->registry_values->lock);
+    }
+    whisky_object_put(key);
+    return include;
+}
+
+static atomic_t whisky_nt_live_token_copies = ATOMIC_INIT(0);
+
+static void whisky_nt_token_copy_destroy(struct whisky_nt_object *object)
+{
+    atomic_dec(&whisky_nt_live_token_copies);
+}
+
+/* The SID links in the token point inside its allocation. Rebase them
+ * while copying groups, including the integrity and default owner links. */
+static struct whisky_nt_object *whisky_nt_new_token(struct whisky_nt_token *source,
+    bool primary, u8 level, bool effective_only)
+{
+    struct whisky_nt_token *token = kzalloc(sizeof(*token), GFP_KERNEL_ACCOUNT);
+    struct whisky_nt_object *object;
+
+    if (!token)
+        return NULL;
+    object = whisky_alloc_native_object(WHISKY_NT_OBJECT_TOKEN, token, sizeof(*token), NULL);
+    if (!object) {
+        kfree(token);
+        return NULL;
+    }
+    atomic_inc(&whisky_nt_live_token_copies);
+    object->native_destroy = whisky_nt_token_copy_destroy;
+    token->object = object;
+    init_rwsem(&token->security_lock);
+    token->primary = primary;
+    token->impersonation_level = level;
+    token->modified_id = atomic64_inc_return(&whisky_token_change_id);
+    token->primary_group = &token->user;
+    token->default_owner = &token->user;
+    if (source) {
+        down_read(&source->security_lock);
+        token->user = source->user;
+        token->authentication_id = source->authentication_id;
+        token->enabled_privileges = source->enabled_privileges;
+        token->present_privileges = effective_only ? source->enabled_privileges :
+                                                    source->present_privileges;
+        token->default_privileges = source->default_privileges & token->present_privileges;
+        token->default_dacl = source->default_dacl;
+        for (unsigned int i = 0; i < source->group_count; ++i) {
+            u32 attrs = source->group_attributes[i];
+            unsigned int n = token->group_count;
+
+            if (effective_only && !(attrs & (WHISKY_NT_GROUP_ENABLED |
+                WHISKY_NT_GROUP_USE_FOR_DENY_ONLY | 0x60U)))
+                continue;
+            token->groups[n] = source->groups[i];
+            token->group_attributes[n] = attrs;
+            if (source->default_owner == &source->groups[i])
+                token->default_owner = &token->groups[n];
+            if (source->primary_group == &source->groups[i])
+                token->primary_group = &token->groups[n];
+            if (source->integrity_sid == &source->groups[i])
+                token->integrity_sid = &token->groups[n];
+            ++token->group_count;
+        }
+        up_read(&source->security_lock);
+    } else {
+        /* Anonymous logon has its own identity and no SYSTEM privileges.
+         * Each assignment gets a private token, avoiding a mutable singleton. */
+        token->authentication_id = 0x3e6;
+        token->user = whisky_se_sids[21];
+        token->groups[0] = whisky_se_sids[25];
+        token->group_attributes[0] = 0x60;
+        token->group_count = 1;
+        if (whisky_nt_anonymous_includes_world()) {
+            token->groups[1] = whisky_se_sids[1];
+            token->group_attributes[1] = 7;
+            token->group_count++;
+        }
+        token->integrity_sid = &token->groups[0];
+        token->default_dacl = whisky_se_public_default_dacl_pointer;
+    }
+    mutex_lock(&whisky_nt_native_lock);
+    whisky_publish_native_object_locked(object);
+    mutex_unlock(&whisky_nt_native_lock);
+    return object;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwDuplicateToken(
+    unsigned long existing, u32 access, const struct whisky_nt_object_attributes_header *oa,
+    u8 effective_only, u32 type, unsigned long *output)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_nt_object_attributes_header local = {};
+    struct whisky_nt_security_quality_of_service qos = {};
+    struct whisky_task_context *ctx;
+    struct whisky_nt_object *source, *copy = NULL;
+    struct whisky_nt_token *token;
+    struct whisky_nt_handle_table *table;
+    unsigned long handle, result;
+    u32 status, granted, level;
+    bool kernel;
+
+    if (type != 1 && type != 2)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (oa && copy_from_kernel_nofault(&local, oa, sizeof(local)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (oa && local.length != sizeof(local))
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (local.object_name || local.root_directory ||
+        (local.attributes & ~(WHISKY_NT_OBJ_KERNEL_HANDLE | WHISKY_NT_OBJ_INHERIT |
+                              WHISKY_NT_OBJ_FORCE_ACCESS_CHECK | WHISKY_NT_OBJ_CASE_INSENSITIVE)))
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (local.security_quality_of_service) {
+        if (copy_from_kernel_nofault(&qos, (void *)local.security_quality_of_service, sizeof(qos)))
+            return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        if (qos.length != sizeof(qos) || qos.context_tracking_mode > 1 || qos.effective_only > 1)
+            return WHISKY_NT_STATUS_INVALID_PARAMETER;
+        if (qos.impersonation_level > 3)
+            return WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+    }
+    ctx = whisky_find_task_context_get(current);
+    if (!ctx)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    source = whisky_reference_handle_ex(ctx->process, existing, WHISKY_NT_OBJECT_TOKEN,
+        2, true, &status, NULL, &granted);
+    if (!source)
+        goto done;
+    if ((local.attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK) && !(granted & 2)) {
+        status = WHISKY_NT_STATUS_ACCESS_DENIED;
+        goto done;
+    }
+    token = source->native_body;
+    level = local.security_quality_of_service ? qos.impersonation_level :
+                                                token->impersonation_level;
+    if (!token->primary && ((type == 2 && level > token->impersonation_level) ||
+        (type == 1 && token->impersonation_level < 2))) {
+        status = WHISKY_NT_STATUS_BAD_IMPERSONATION_LEVEL;
+        goto done;
+    }
+    copy = whisky_nt_new_token(token, type == 1, level, effective_only);
+    if (!copy) {
+        status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+        goto done;
+    }
+    if (local.security_descriptor) {
+        int err = whisky_nt_capture_security_descriptor_kernel(
+            (void *)local.security_descriptor, &copy->security_descriptor,
+            &copy->security_descriptor_length);
+
+        if (err || !copy->security_descriptor) {
+            status = err == -EFAULT ? WHISKY_NT_STATUS_ACCESS_VIOLATION :
+                     err == -ENOMEM ? WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES :
+                                      WHISKY_NT_STATUS_INVALID_SECURITY_DESCR;
+            goto done;
+        }
+    } else {
+        down_read(&source->security_lock);
+        if (source->security_descriptor_length) {
+            copy->security_descriptor_length = source->security_descriptor_length;
+            copy->security_descriptor = kmemdup(source->security_descriptor,
+                source->security_descriptor_length, GFP_KERNEL_ACCOUNT);
+        }
+        up_read(&source->security_lock);
+        if (copy->security_descriptor_length && !copy->security_descriptor) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+    }
+    kernel = !!(local.attributes & WHISKY_NT_OBJ_KERNEL_HANDLE);
+    table = kernel ? &whisky_kernel_handles : &ctx->process->handles;
+    handle = whisky_open_object_handle(table, copy, access ?: granted, false,
+        !!(local.attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK), local.attributes, &result);
+    status = result;
+    if (handle && (!output || !whisky_nt_copy_output(output, &handle, sizeof(handle), true))) {
+        whisky_close_handle(ctx->process, handle, kernel);
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    }
+done:
+    whisky_object_put(copy);
+    whisky_object_put(source);
+    whisky_context_put(ctx);
+    return status;
+}
+
+static u32 whisky_nt_set_thread_identity(unsigned long target, unsigned long handle,
+                                         bool anonymous)
+{
+    struct whisky_task_context *ctx = whisky_find_task_context_get(current);
+    struct whisky_nt_object *thread = NULL, *object = NULL;
+    u32 status;
+
+    if (!ctx)
+        return WHISKY_NT_STATUS_INVALID_HANDLE;
+    if (target != (unsigned long)-2) {
+        thread = whisky_reference_handle(ctx->process, target, WHISKY_NT_OBJECT_THREAD,
+            anonymous ? 0x100 : 0x80, true, &status);
+        if (!thread)
+            goto done;
+    }
+    if (anonymous) {
+        object = whisky_nt_new_token(NULL, false, 2, true);
+        if (!object) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto done;
+        }
+    } else if (handle) {
+        struct whisky_nt_token *token;
+
+        object = whisky_reference_handle(ctx->process, handle, WHISKY_NT_OBJECT_TOKEN,
+                                          4, true, &status);
+        if (!object)
+            goto done;
+        token = object->native_body;
+        if (token->primary) {
+            status = 0xc00000a8U; /* STATUS_BAD_TOKEN_TYPE */
+            goto done;
+        }
+    }
+    status = whisky_nt_swap_thread_token(ctx, thread, object ? object->native_body : NULL);
+done:
+    whisky_object_put(object);
+    whisky_object_put(thread);
+    whisky_context_put(ctx);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwSetInformationThread(
+    unsigned long thread, u32 info, const void *data, u32 length)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    unsigned long token;
+
+    if (info != 5)
+        return WHISKY_NT_STATUS_INVALID_INFO_CLASS;
+    if (length != sizeof(token))
+        return WHISKY_NT_STATUS_INFO_LENGTH_MISMATCH;
+    if (!data || copy_from_kernel_nofault(&token, data, sizeof(token)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    return whisky_nt_set_thread_identity(thread, token, false);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwImpersonateAnonymousToken(unsigned long thread)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+
+    return whisky_nt_set_thread_identity(thread, 0, true);
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwOpenThreadTokenEx(
+    unsigned long thread_handle, u32 desired_access, u8 open_as_self,
+    u32 handle_attributes, unsigned long *token_handle)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_task_context *context =
+        whisky_find_task_context_get(current);
+    struct whisky_nt_object *thread_object = NULL;
+    struct whisky_nt_process *process = context ? context->process : NULL;
+    struct whisky_nt_handle_table *table;
+    struct whisky_nt_object *token_object = NULL;
+    struct whisky_task_context *target;
+    unsigned long irq;
+    unsigned long handle, status;
+    u32 result = WHISKY_NT_STATUS_INVALID_HANDLE;
+    bool kernel_handle;
+
+    if (!context || !process || !token_handle || (handle_attributes & ~0x1ff2U)) {
+        result = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    if (thread_handle != (unsigned long)-2) {
+        thread_object = whisky_reference_handle(
+            process, thread_handle, WHISKY_NT_OBJECT_THREAD, 0x800, true, &result);
+        if (!thread_object)
+            goto out;
+    }
+    /* Pin the effective token before leaving the lookup critical section.
+     * Handle creation can sleep and can outlive the target thread. */
+    rcu_read_lock();
+    spin_lock_irqsave(&whisky_task_context_lock, irq);
+    target = thread_object ?
+        whisky_find_nt_thread_context_rcu(thread_object->native_body) : context;
+    if (target && target->impersonation_token)
+        token_object = whisky_object_get(target->impersonation_token->object);
+    spin_unlock_irqrestore(&whisky_task_context_lock, irq);
+    rcu_read_unlock();
+    if (!token_object) {
+        result = 0xc000007cU; /* STATUS_NO_TOKEN */
+        goto out;
+    }
+    if (!((struct whisky_nt_token *)token_object->native_body)->impersonation_level) {
+        result = 0xc00000a6U; /* STATUS_CANT_OPEN_ANONYMOUS */
+        goto out;
+    }
+    kernel_handle = !!(handle_attributes & WHISKY_NT_OBJ_KERNEL_HANDLE);
+    table = kernel_handle ? &whisky_kernel_handles : &process->handles;
+    if (open_as_self && (handle_attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK)) {
+        struct whisky_nt_security_subject_context subject = {
+            .primary_token = process->primary_token,
+        };
+        unsigned long access = desired_access;
+
+        down_read(&token_object->security_lock);
+        result = whisky_nt_grant_object_access(WHISKY_NT_OBJECT_TOKEN, &access,
+            token_object->security_descriptor, token_object->security_descriptor_length,
+            true, &subject, 0);
+        up_read(&token_object->security_lock);
+        if (result)
+            goto out;
+        handle = whisky_insert_object_handle(table, token_object, access, false,
+                                             handle_attributes, &status);
+    } else {
+        handle = whisky_open_object_handle(table, token_object, desired_access, false,
+            !!(handle_attributes & WHISKY_NT_OBJ_FORCE_ACCESS_CHECK),
+            handle_attributes, &status);
+    }
+    if (!handle) {
+        result = status;
+        goto out;
+    }
+    if (kernel_handle)
+        handle |= WHISKY_NT_HANDLE_KERNEL_MASK;
+    if (!whisky_nt_copy_output(token_handle, &handle, sizeof(handle), true)) {
+        whisky_close_handle(process, handle, true);
+        result = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+        goto out;
+    }
+    result = WHISKY_NT_STATUS_SUCCESS;
+out:
+    whisky_object_put(token_object);
+    whisky_object_put(thread_object);
+    if (context)
+        whisky_context_put(context);
+    return result;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryInformationToken(
+    unsigned long token_handle, u32 information_class, void *information,
+    u32 information_length, u32 *return_length)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    WHISKY_NT_HOST_SCOPE;
+    struct whisky_task_context *context;
+    struct whisky_nt_object *object;
+    struct whisky_nt_token *token;
+    struct {
+        unsigned long sid;
+        u32 attributes;
+        u32 padding;
+    } user = {};
+    u32 required = sizeof(u32), status, value;
+
+    if (information_class != 1 && information_class != 8 && information_class != 9)
+        return WHISKY_NT_STATUS_INVALID_INFO_CLASS;
+    context = whisky_find_task_context_get(current);
+    object = whisky_reference_handle(context ? context->process : NULL,
+        token_handle, WHISKY_NT_OBJECT_TOKEN, WHISKY_NT_TOKEN_QUERY, true, &status);
+    if (!object)
+        goto out;
+    token = object->native_body;
+    /* The token type, impersonation level and user SID are immutable. */
+    if (information_class == 9 && token->primary) {
+        status = WHISKY_NT_STATUS_INVALID_INFO_CLASS;
+        goto out;
+    }
+    if (information_class == 1)
+        required = sizeof(user) + whisky_nt_RtlLengthSid(&token->user);
+    status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    if (!whisky_nt_copy_output(return_length, &required, sizeof(required), true))
+        goto out;
+    if (information_length < required) {
+        status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+        goto out;
+    }
+    if (!information)
+        goto out;
+    if (information_class == 1) {
+        user.sid = (unsigned long)information + sizeof(user);
+        if (!whisky_nt_copy_output(information, &user, sizeof(user), true) ||
+            !whisky_nt_copy_output((void *)user.sid, &token->user,
+                                   required - sizeof(user), true))
+            goto out;
+    } else {
+        value = information_class == 8 ?
+            (token->primary ? 1U : 2U) : token->impersonation_level;
+        if (!whisky_nt_copy_output(information, &value, sizeof(value), true))
+            goto out;
+    }
+    status = WHISKY_NT_STATUS_SUCCESS;
+out:
+    whisky_object_put(object);
+    if (context)
+        whisky_context_put(context);
+    return status;
+}
+
 static u32 whisky_nt_capture_token_privileges(
     const void *input, bool kernel_mode,
     struct whisky_nt_luid_and_attributes **entries, u32 *count)
@@ -60748,6 +67402,9 @@ static u32 whisky_nt_adjust_privileges_token(
         status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
         goto unlock;
     }
+    if (token->present_privileges != present || token->enabled_privileges != enabled ||
+        token->default_privileges != defaults)
+        WRITE_ONCE(token->modified_id, atomic64_inc_return(&whisky_token_change_id));
     token->present_privileges = present;
     token->enabled_privileges = enabled;
     token->default_privileges = defaults;
@@ -60960,11 +67617,7 @@ static bool whisky_nt_deliver_apc(struct whisky_task_context *context, u8 mode)
     list_for_each_entry(entry, &context->apc_entries, node) {
         u8 *candidate = entry->apc;
 
-        if (READ_ONCE(candidate[0x51]) != mode)
-            continue;
-        if (READ_ONCE(*(void **)(candidate + 0x30)) &&
-            (whisky_nt_context_apcs_disabled(context, false) ||
-             context->normal_apc_in_progress))
+        if (!whisky_nt_apc_can_deliver(context, candidate, mode))
             continue;
         apc = candidate;
         kernel_routine = *(void **)(candidate + 0x20);
@@ -61144,8 +67797,10 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeInsertQueueApc(
         goto release_entry;
     }
     spin_lock_irqsave(&context->apc_lock, flags);
+    /* System threads have no syscall gateway. Their APC admission
+     * ends at the same apc_lock-protected rundown as user threads. */
     if (whisky_nt_apc_is_inserted(apc) || context->apc_rundown ||
-        !READ_ONCE(context->accepting)) {
+        (!context->system_thread_apcs && !READ_ONCE(context->accepting))) {
         spin_unlock_irqrestore(&context->apc_lock, flags);
         rcu_read_unlock();
         goto release_entry;
@@ -61325,7 +67980,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_SeReportSecurityEventWithSubCategory(
         token = subject.client_token ?: subject.primary_token;
         sid = &token->user;
     }
-    if (!whisky_nt_audit_should_report(subcategory, record.event_type, dispatch))
+    /* Do not deliver a server silo record to the host audit queue. */
+    if (whisky_nt_PsGetCurrentServerSilo() ||
+        !whisky_nt_audit_should_report(subcategory, record.event_type, dispatch))
         goto out;
     if (!sid)
         sid = &whisky_se_sids[10];
@@ -61387,6 +68044,8 @@ static void WHISKY_NT_MS_ABI whisky_nt_SeAuditFipsCryptoSelftests(
     u32 status;
 
     whisky_nt_xstate_suspend();
+    if (whisky_nt_PsGetCurrentServerSilo())
+        goto resume;
     if (whisky_nt_pool_current_irql()) {
         pr_warn_ratelimited("whisky_ntmm: FIPS audit metadata requires PASSIVE_LEVEL\n");
         goto resume;
@@ -61586,6 +68245,8 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeAlertThread(void *thread, u8 mode)
     task = context->task;
     spin_lock_irqsave(&context->alert_lock, flags);
     previous = mode ? context->alert_user : context->alert_kernel;
+    wake_waiter = (!mode && context->completion_alertable) ||
+                  (context->alpc_alert_modes & BIT(mode));
     if (mode)
         context->alert_user = true;
     else
@@ -61604,6 +68265,29 @@ static u8 WHISKY_NT_MS_ABI whisky_nt_KeAlertThread(void *thread, u8 mode)
         wake_up_process(task);
     rcu_read_unlock();
     return previous ? 1 : 0;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwAlertThread(unsigned long thread_handle)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    struct whisky_task_context *context =
+        whisky_find_task_context_get(current);
+    struct whisky_nt_object *object;
+    u32 status;
+
+    whisky_nt_xstate_suspend();
+    object = whisky_reference_handle(
+        context ? context->process : NULL, thread_handle,
+        WHISKY_NT_OBJECT_THREAD, 0, true, &status);
+    if (object) {
+        (void)whisky_nt_KeAlertThread(object->native_body, 1);
+        whisky_object_put(object);
+        status = WHISKY_NT_STATUS_SUCCESS;
+    }
+    if (context)
+        whisky_context_put(context);
+    whisky_nt_xstate_resume();
+    return status;
 }
 
 static void whisky_remove_task_context(struct whisky_task_context *context)
@@ -62620,6 +69304,8 @@ static void whisky_nt_rundown_current_thread(struct whisky_task_context *context
     bool io_pending;
     bool own_frame;
 
+    whisky_nt_rundown_token(context);
+    whisky_completion_disassociate(context);
     spin_lock_irqsave(&whisky_nt_irp_lock, flags);
     context->io_rundown = true;
     io_pending = !list_empty(&context->pending_irps);
@@ -62788,6 +69474,7 @@ static int whisky_initialize_target_thread(
     target->tcb.process = &((struct whisky_nt_eprocess_layout *)
         process->native_object->native_body)->pcb;
     target->tcb.apc_state.process = target->tcb.process;
+    target->silo = WHISKY_NT_SILO_INHERIT;
     target->tcb.previous_mode = 0;
     target->tcb.apc_state_index = 0;
     target->tcb.teb = NULL;
@@ -62828,7 +69515,7 @@ static int whisky_initialize_target_thread(
 }
 
 static struct whisky_nt_object *whisky_create_host_thread_object(
-    struct task_struct *task)
+    struct task_struct *task, bool running_reference)
 {
     struct whisky_nt_system_thread *thread;
     struct whisky_nt_object *object;
@@ -62841,7 +69528,8 @@ static struct whisky_nt_object *whisky_create_host_thread_object(
         kfree(thread);
         return NULL;
     }
-    thread->running_reference = true;
+    thread->running_reference = running_reference;
+    thread->user_registration = running_reference;
     object = whisky_alloc_native_object(WHISKY_NT_OBJECT_THREAD,
                                         thread, sizeof(*thread), NULL);
     if (!object) {
@@ -62852,17 +69540,22 @@ static struct whisky_nt_object *whisky_create_host_thread_object(
     thread->object = object;
     object->native_destroy = whisky_nt_system_thread_destroy;
     whisky_nt_process_link_thread(thread->owning_process, thread);
-    /* Return the creator reference and retain a separate running reference. */
-    if (!whisky_object_get(object)) {
+    /* User registrations retain a running reference until host task exit.
+     * Automatic callback contexts can run on persistent Linux workers: their
+     * context owns the thread, with independent Object Manager references
+     * retaining it after callback rundown when needed. */
+    if (running_reference && !whisky_object_get(object)) {
         whisky_object_put(object);
         return NULL;
     }
     mutex_lock(&whisky_nt_native_lock);
     whisky_publish_native_object_locked(object);
     mutex_unlock(&whisky_nt_native_lock);
-    spin_lock(&whisky_nt_system_thread_lock);
-    list_add_tail(&thread->exit_node, &whisky_nt_system_threads);
-    spin_unlock(&whisky_nt_system_thread_lock);
+    if (running_reference) {
+        spin_lock(&whisky_nt_system_thread_lock);
+        list_add_tail(&thread->exit_node, &whisky_nt_system_threads);
+        spin_unlock(&whisky_nt_system_thread_lock);
+    }
     return object;
 }
 
@@ -62912,7 +69605,7 @@ static int whisky_register_current(struct file *file,
         result = -ENOMEM;
         goto out_unlock;
     }
-    thread_object = whisky_create_host_thread_object(current);
+    thread_object = whisky_create_host_thread_object(current, true);
     if (!thread_object) {
         whisky_process_put(process);
         result = -ENOMEM;
@@ -63618,7 +70311,6 @@ static struct whisky_task_context *whisky_alloc_task_context(void)
     INIT_WORK(&context->destroy_work, whisky_context_destroy_work);
     init_waitqueue_head(&context->rundown_wait);
     spin_lock_init(&context->alert_lock);
-    spin_lock_init(&context->activity_lock);
     context->alert_kernel = false;
     context->alert_user = false;
     spin_lock_init(&context->apc_lock);
@@ -63748,7 +70440,8 @@ static void whisky_nt_work_item_run(struct work_struct *work)
     void *device = READ_ONCE(item->device);
     void *callback_context = READ_ONCE(item->context);
     bool executive = READ_ONCE(item->executive);
-    void *work_item_identity = executive ? item->executive_work_item : item;
+    void *work_item_identity = item->executive_work_item ?: item;
+    bool io_submission = !executive && item->executive_work_item;
     bool pooled = READ_ONCE(item->pooled);
     u32 queue_index = READ_ONCE(item->executive_queue_index);
     bool io_extended = READ_ONCE(item->io_extended);
@@ -63757,7 +70450,7 @@ static void whisky_nt_work_item_run(struct work_struct *work)
     /* The executive clears the queued work pointer before invoking the
      * worker routine. IoFreeWorkItem from that routine is therefore legal,
      * while a still queued item remains protected. */
-    if (executive && !item->executive_direct) {
+    if ((executive && !item->executive_direct) || io_submission) {
         struct list_head *entry = item->executive_work_item;
         struct list_head *previous;
         struct list_head *next;
@@ -63773,11 +70466,12 @@ static void whisky_nt_work_item_run(struct work_struct *work)
                                    item->executive_queue_index, 0);
         }
         __list_del(previous, next);
-        WRITE_ONCE(*(u64 *)item->executive_work_item, 0);
+        smp_store_release((u64 *)item->executive_work_item, 0);
         spin_unlock_irqrestore(&whisky_nt_ex_work_item_lock, flags);
-    } else if (!executive) {
-        /* Transfer the submission references before the item becomes
-         * freeable or may be requeued by its own callback. */
+    }
+    if (!executive) {
+        /* An I/O submission owns these references independently of the
+         * public item. PoFx still uses its own embedded host worker. */
         callback_image = item->callback_image;
         device_reference = item->device_reference;
         item->callback_image = NULL;
@@ -63822,7 +70516,7 @@ static void whisky_nt_work_item_run(struct work_struct *work)
             whisky_call_nt_ex_work_item(callback_target, callback_context);
         else if (io_extended)
             whisky_call_nt_callback(callback_target, callback_context,
-                                    item, device);
+                                    work_item_identity, device);
         else
             whisky_call_nt_work_item(callback_target, device, callback_context);
         if (pooled) {
@@ -63866,6 +70560,8 @@ release_callback:
      * flag above rather than touching the item after native callback return. */
     if (executive)
         whisky_nt_ex_work_item_finish(item);
+    else if (io_submission)
+        kfree(item);
 }
 
 static void whisky_nt_dpc_run_callback(struct whisky_nt_dpc_state *state,
@@ -64266,6 +70962,43 @@ static void whisky_nt_native_callback_end(
 }
 
 /* Reserved by WHISKY_NT_CALL_FRAME in whisky_xstate_test.S. */
+static void whisky_retire_completion_packet(struct whisky_nt_io_completion *port,
+    struct whisky_nt_io_completion_packet *packet)
+{
+    struct whisky_mini_packet_owner *owner, *found = NULL;
+    struct whisky_nt_native_callback_scope scope = {};
+    unsigned long flags;
+
+    if (packet->packet_type != 4) {
+        kfree(packet);
+        return;
+    }
+    spin_lock_irqsave(&port->lock, flags);
+    list_for_each_entry(owner, &port->mini_owners, link) {
+        if (owner->packet == packet) {
+            list_del(&owner->link);
+            found = owner;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&port->lock, flags);
+    if (WARN_ON_ONCE(!found))
+        return;
+    /* IopFreeMiniCompletionPacket invokes the owner with the packet in
+     * RCX and its context in RDX. The callback may immediately reuse it. */
+    smp_store_release(&packet->link.next, NULL);
+    if (found->callback) {
+        if (!whisky_nt_native_callback_begin(&scope, false)) {
+            found->callback(packet, found->context);
+            whisky_nt_native_callback_end(&scope);
+        } else {
+            pr_err("whisky_ntmm: unable to enter mini completion callback\n");
+        }
+        whisky_image_release_callback(found->image);
+    }
+    kfree(found);
+}
+
 static_assert(sizeof(struct whisky_nt_native_callback_scope) <= 0x80);
 
 void whisky_nt_native_callback_enter(void *storage, const void *target)
@@ -64510,6 +71243,9 @@ static void whisky_nt_process_notify_exit_work(struct work_struct *work)
     struct whisky_nt_process *process = container_of(
         work, struct whisky_nt_process, notification_exit_work);
 
+    /* The exit notification reference keeps the EPROCESS stable. Drain
+     * any security recipient before releasing process handles. */
+    whisky_nt_rm_process_exit(process->native_object);
     whisky_nt_deliver_process_notification(process, false);
     whisky_process_put(process);
 }
@@ -64535,6 +71271,80 @@ static void *WHISKY_NT_MS_ABI whisky_nt_PsGetHostSilo(void)
 {
     /* NT represents the host silo by a null silo pointer. */
     return NULL;
+}
+
+/* Windows 19045.2965, nt RVAs 204c30 and 204c10. The caller retains
+ * the job. The saved value is the raw override, including -3 for inheritance. */
+static void *WHISKY_NT_MS_ABI whisky_nt_PsAttachSiloToCurrentThread(void *silo)
+{
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+    struct whisky_nt_ejob_layout *previous = READ_ONCE(thread->silo);
+
+    WRITE_ONCE(thread->silo, silo);
+    return previous;
+}
+
+static void WHISKY_NT_MS_ABI whisky_nt_PsDetachSiloFromCurrentThread(void *previous)
+{
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+
+    WRITE_ONCE(thread->silo, previous);
+}
+
+/* Only the fields used by the target's job walks are described here. */
+struct whisky_nt_ejob_layout {
+    u8 prefix[0x430];
+    struct whisky_nt_ejob_layout *parent;
+    u8 to_server_globals[0x4f8 - 0x438];
+    void *server_globals;
+    u8 to_job_flags[0x528 - 0x500];
+    u32 job_flags;
+};
+static_assert(offsetof(struct whisky_nt_ejob_layout, parent) == 0x430);
+static_assert(offsetof(struct whisky_nt_ejob_layout, server_globals) == 0x4f8);
+static_assert(offsetof(struct whisky_nt_ejob_layout, job_flags) == 0x528);
+
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentSilo(void)
+{
+    struct whisky_nt_ethread_layout *thread = whisky_nt_KeGetCurrentThread();
+    struct whisky_nt_ejob_layout *job = READ_ONCE(thread->silo);
+    struct whisky_nt_eprocess_layout *process;
+
+    if (job != WHISKY_NT_SILO_INHERIT)
+        return job;
+    process = container_of(READ_ONCE(thread->tcb.process),
+                           struct whisky_nt_eprocess_layout, pcb);
+    job = READ_ONCE(process->job);
+    while (job && !(READ_ONCE(job->job_flags) & BIT(30)))
+        job = READ_ONCE(job->parent);
+    return job;
+}
+
+static void *WHISKY_NT_MS_ABI whisky_nt_PsGetCurrentServerSilo(void)
+{
+    struct whisky_nt_ethread_layout *thread;
+    struct whisky_nt_eprocess_layout *process;
+    struct whisky_nt_ejob_layout *job;
+    struct whisky_task_context *context;
+    bool nested;
+
+    rcu_read_lock();
+    context = whisky_find_task_context_rcu(current);
+    nested = context && context->kpcr &&
+             READ_ONCE(context->kpcr->kpcr.prcb.nesting_level);
+    rcu_read_unlock();
+    if (nested)
+        return NULL;
+    thread = whisky_nt_KeGetCurrentThread();
+    job = READ_ONCE(thread->silo);
+    if (job == WHISKY_NT_SILO_INHERIT) {
+        process = container_of(READ_ONCE(thread->tcb.process),
+                               struct whisky_nt_eprocess_layout, pcb);
+        return READ_ONCE(process->server_silo);
+    }
+    while (job && !READ_ONCE(job->server_globals))
+        job = READ_ONCE(job->parent);
+    return job;
 }
 
 static void whisky_nt_silo_free_monitor(struct whisky_nt_silo_monitor *monitor)
@@ -64910,9 +71720,7 @@ static DEFINE_MUTEX(whisky_nt_extension_lifecycle_lock);
 static DEFINE_SPINLOCK(whisky_nt_extension_lock);
 static DECLARE_WAIT_QUEUE_HEAD(whisky_nt_extension_rundown);
 
-extern u32 whisky_call_nt_extension(void *target, unsigned long first,
-    unsigned long second, unsigned long third, unsigned long fourth,
-    unsigned long fifth);
+
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ExRegisterExtension(
     void **handle, u32 version, const struct whisky_nt_extension_registration *source)
@@ -65144,6 +71952,10 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PcwAddInstance(
 
 #define WHISKY_WNF_NAME_KEY 0x41c64e6da3bc0074ULL
 #define WHISKY_WNF_DATA_CHANGED 1U
+#define WHISKY_WNF_SUBSCRIBERS_PRESENT 2U
+#define WHISKY_WNF_NO_SUBSCRIBERS 4U
+#define WHISKY_WNF_DELIVERY_COMPLETE 8U
+#define WHISKY_WNF_NAME_DELETED 16U
 
 struct whisky_wnf_state {
     struct list_head node;
@@ -65151,7 +71963,8 @@ struct whisky_wnf_state {
     u32 maximum_size;
     u32 stamp;
     u32 size;
-    bool published;
+    u32 subscribers;
+    u32 outstanding;
     bool has_type;
     u8 type[16];
     void *data;
@@ -65163,16 +71976,20 @@ typedef u32 (WHISKY_NT_MS_ABI_TYPE *whisky_wnf_callback)(
 
 struct whisky_wnf_subscription {
     struct list_head node;
-    struct work_struct work;
+    struct delayed_work work;
     struct whisky_wnf_state *state;
     struct whisky_nt_image *image;
     whisky_wnf_callback callback;
     void *context;
-    u32 stamp;
+    u32 events;
+    u32 pending;
+    bool running;
     bool stopping;
     bool free_on_return;
 };
 
+static struct workqueue_struct *whisky_wnf_wq;
+static bool whisky_wnf_stopping;
 static DEFINE_MUTEX(whisky_wnf_lock);
 static LIST_HEAD(whisky_wnf_states);
 static LIST_HEAD(whisky_wnf_subscriptions);
@@ -65183,7 +72000,7 @@ static int whisky_wnf_validate_name(u64 name)
     u32 scope = (decoded >> 6) & 15;
 
     if ((decoded & 15) != 1 || scope > 5 ||
-        ((decoded & BIT_ULL(10)) && scope != 0 && scope != 2))
+        ((decoded & BIT_ULL(10)) && scope != 0 && scope != 2 && scope != 4))
         return -EINVAL;
     if ((decoded & (BIT_ULL(10) | GENMASK_ULL(9, 4))) != 0)
         return -EOPNOTSUPP;
@@ -65260,56 +72077,101 @@ static void whisky_wnf_free_subscription(struct whisky_wnf_subscription *sub)
     kfree(sub);
 }
 
+/* ExpWnfInsertSubscriptionInPendingQueue merges pending event bits.
+ * A data bit owns a delivery count until dispatch or cancellation. The
+ * callback runs without the state lock and can publish another update. */
+static void whisky_wnf_queue_locked(struct whisky_wnf_subscription *sub,
+                                    u32 events)
+{
+    lockdep_assert_held(&whisky_wnf_lock);
+    events &= sub->events & ~sub->pending;
+    if (!events || sub->stopping || whisky_wnf_stopping)
+        return;
+    if (events & WHISKY_WNF_DATA_CHANGED)
+        ++sub->state->outstanding;
+    sub->pending |= events;
+    if (!sub->running) {
+        sub->running = true;
+        queue_delayed_work(whisky_wnf_wq, &sub->work, 0);
+    }
+}
+
+static void whisky_wnf_notify_locked(struct whisky_wnf_state *state, u32 events)
+{
+    struct whisky_wnf_subscription *sub;
+
+    lockdep_assert_held(&whisky_wnf_lock);
+    list_for_each_entry(sub, &whisky_wnf_subscriptions, node)
+        if (sub->state == state)
+            whisky_wnf_queue_locked(sub, events);
+}
+
+static void whisky_wnf_complete_locked(struct whisky_wnf_state *state, u32 events)
+{
+    lockdep_assert_held(&whisky_wnf_lock);
+    if (!(events & WHISKY_WNF_DATA_CHANGED))
+        return;
+    --state->outstanding;
+    if (!state->outstanding)
+        whisky_wnf_notify_locked(state, WHISKY_WNF_DELIVERY_COMPLETE);
+}
+
+static void whisky_wnf_unlink_locked(struct whisky_wnf_subscription *sub)
+{
+    struct whisky_wnf_state *state = sub->state;
+
+    lockdep_assert_held(&whisky_wnf_lock);
+    sub->stopping = true;
+    list_del_init(&sub->node);
+    whisky_wnf_complete_locked(state, sub->pending);
+    sub->pending = 0;
+    if (sub->events & WHISKY_WNF_DATA_CHANGED) {
+        --state->subscribers;
+        if (!state->subscribers)
+            whisky_wnf_notify_locked(state, WHISKY_WNF_NO_SUBSCRIBERS);
+    }
+}
+
 static void whisky_wnf_dispatch(struct work_struct *work)
 {
     struct whisky_wnf_subscription *sub =
-        container_of(work, struct whisky_wnf_subscription, work);
-    struct whisky_task_context *context;
-    struct whisky_nt_xstate_frame frame = {};
-    unsigned long flags;
-    u32 stamp;
+        container_of(to_delayed_work(work), struct whisky_wnf_subscription, work);
     bool release;
 
-    context = whisky_alloc_task_context();
-    if (!context)
-        return;
-    context->process = whisky_process_get_current();
-    if (!context->process)
-        goto put_context;
-    context->task = current;
+    mutex_lock(&whisky_wnf_lock);
+    while (!sub->stopping && sub->pending) {
+        struct whisky_nt_native_callback_scope scope = {};
+        struct whisky_wnf_state *state = sub->state;
+        u64 name = state->name;
+        u8 type[16];
+        bool typed = state->has_type;
+        u32 events = sub->pending;
+        u32 stamp = (events & WHISKY_WNF_DATA_CHANGED) ? state->stamp : 0;
 
-    spin_lock_irqsave(&whisky_task_context_lock, flags);
-    context->linked = true;
-    hash_add_rcu(whisky_task_contexts, &context->node, (unsigned long)current);
-    atomic64_inc(&whisky_registration_count);
-    spin_unlock_irqrestore(&whisky_task_context_lock, flags);
-
-    for (;;) {
-        mutex_lock(&whisky_wnf_lock);
-        if (sub->stopping || sub->stamp == sub->state->stamp) {
-            mutex_unlock(&whisky_wnf_lock);
+        if (typed)
+            memcpy(type, state->type, sizeof(type));
+        sub->pending = 0;
+        mutex_unlock(&whisky_wnf_lock);
+        if (whisky_nt_native_callback_begin(&scope, true)) {
+            /* Retain the notification on transient context allocation
+             * failure. A simultaneous publication may already own a count. */
+            mutex_lock(&whisky_wnf_lock);
+            if (!sub->stopping && !whisky_wnf_stopping) {
+                whisky_wnf_queue_locked(sub, events);
+                whisky_wnf_complete_locked(state, events);
+                queue_delayed_work(whisky_wnf_wq, &sub->work, 1);
+                mutex_unlock(&whisky_wnf_lock);
+                return;
+            }
+            whisky_wnf_complete_locked(state, events);
             break;
         }
-        stamp = sub->state->stamp;
-        mutex_unlock(&whisky_wnf_lock);
-
-        if (whisky_nt_xstate_frame_begin(context, &frame))
-            break;
-        sub->callback(sub, &sub->state->name, WHISKY_WNF_DATA_CHANGED, stamp,
-                      sub->state->has_type ? sub->state->type : NULL,
-                      sub->context);
-        whisky_nt_xstate_frame_end(context, &frame);
-
+        sub->callback(sub, &name, events, stamp, typed ? type : NULL, sub->context);
+        whisky_nt_native_callback_end(&scope);
         mutex_lock(&whisky_wnf_lock);
-        sub->stamp = stamp;
-        mutex_unlock(&whisky_wnf_lock);
+        whisky_wnf_complete_locked(state, events);
     }
-    whisky_nt_rundown_current_thread(context);
-    whisky_remove_task_context(context);
-    synchronize_rcu();
-put_context:
-    whisky_context_put(context);
-    mutex_lock(&whisky_wnf_lock);
+    sub->running = false;
     release = sub->free_on_return;
     mutex_unlock(&whisky_wnf_lock);
     if (release)
@@ -65332,7 +72194,9 @@ static u32 whisky_wnf_subscribe(void **output, const u64 *name_pointer,
     validation = whisky_wnf_validate_name(name);
     if (validation == -EINVAL)
         return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (validation || events != WHISKY_WNF_DATA_CHANGED)
+    /* Deletion needs name lifetime tracking outside the permanent
+     * system registrations handled here. */
+    if (validation || (events & WHISKY_WNF_NAME_DELETED))
         return WHISKY_NT_STATUS_NOT_SUPPORTED;
 
     sub = kzalloc(sizeof(*sub), GFP_KERNEL);
@@ -65342,19 +72206,33 @@ static u32 whisky_wnf_subscribe(void **output, const u64 *name_pointer,
         kfree(sub);
         return WHISKY_NT_STATUS_PROCEDURE_NOT_FOUND;
     }
-    INIT_WORK(&sub->work, whisky_wnf_dispatch);
+    INIT_DELAYED_WORK(&sub->work, whisky_wnf_dispatch);
     sub->callback = (whisky_wnf_callback)routine;
     sub->context = context;
-    sub->stamp = stamp;
+    sub->events = events;
 
     mutex_lock(&whisky_wnf_lock);
-    status = whisky_wnf_get_state_locked(name, &sub->state);
+    status = whisky_wnf_stopping ? WHISKY_NT_STATUS_UNSUCCESSFUL :
+             whisky_wnf_get_state_locked(name, &sub->state);
     if (!status && whisky_copy_to_kernel_nofault(output, &sub, sizeof(sub)))
         status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
     if (!status) {
+        struct whisky_wnf_state *state = sub->state;
+        u32 initial = 0;
+
+        if (events & WHISKY_WNF_DATA_CHANGED) {
+            ++state->subscribers;
+            if (state->subscribers == 1)
+                whisky_wnf_notify_locked(state, WHISKY_WNF_SUBSCRIBERS_PRESENT);
+        }
         list_add_tail(&sub->node, &whisky_wnf_subscriptions);
-        if (sub->state->published && stamp != sub->state->stamp)
-            queue_work(system_unbound_wq, &sub->work);
+        if (state->stamp && stamp != state->stamp)
+            initial |= WHISKY_WNF_DATA_CHANGED;
+        if (!state->outstanding)
+            initial |= WHISKY_WNF_DELIVERY_COMPLETE;
+        initial |= state->subscribers ? WHISKY_WNF_SUBSCRIBERS_PRESENT :
+                                        WHISKY_WNF_NO_SUBSCRIBERS;
+        whisky_wnf_queue_locked(sub, initial);
     }
     mutex_unlock(&whisky_wnf_lock);
     if (status)
@@ -65368,22 +72246,25 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExSubscribeWnfStateChange(
 {
     u32 status;
 
+    whisky_nt_KeEnterCriticalRegion();
     whisky_nt_xstate_suspend();
     status = whisky_wnf_subscribe(output, name, events, stamp, routine, context);
     whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
     return status;
 }
 
 static void whisky_wnf_retire_subscription(struct whisky_wnf_subscription *sub)
 {
-    if (current_work() == &sub->work) {
-        cancel_work(&sub->work);
+    if (current_work() == &sub->work.work) {
+        /* The running callback owns retirement. No enqueue is possible
+         * after unlink, including a retry after callback setup failure. */
         mutex_lock(&whisky_wnf_lock);
         sub->free_on_return = true;
         mutex_unlock(&whisky_wnf_lock);
         return;
     }
-    cancel_work_sync(&sub->work);
+    cancel_delayed_work_sync(&sub->work);
     whisky_wnf_free_subscription(sub);
 }
 
@@ -65393,12 +72274,12 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExUnsubscribeWnfStateChange(
     struct whisky_wnf_subscription *sub;
     struct whisky_wnf_subscription *retired = NULL;
 
+    whisky_nt_KeEnterCriticalRegion();
     whisky_nt_xstate_suspend();
     mutex_lock(&whisky_wnf_lock);
     list_for_each_entry(sub, &whisky_wnf_subscriptions, node) {
         if (sub == subscription) {
-            sub->stopping = true;
-            list_del(&sub->node);
+            whisky_wnf_unlink_locked(sub);
             retired = sub;
             break;
         }
@@ -65407,6 +72288,7 @@ static void WHISKY_NT_MS_ABI whisky_nt_ExUnsubscribeWnfStateChange(
     if (retired)
         whisky_wnf_retire_subscription(retired);
     whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
 }
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ExQueryWnfStateData(
@@ -65416,9 +72298,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExQueryWnfStateData(
     u32 capacity;
     u32 status = WHISKY_NT_STATUS_OBJECT_NAME_NOT_FOUND;
 
-    if (!stamp || !size ||
-        copy_from_kernel_nofault(&capacity, size, sizeof(capacity)))
-        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    whisky_nt_KeEnterCriticalRegion();
     whisky_nt_xstate_suspend();
     mutex_lock(&whisky_wnf_lock);
     list_for_each_entry(sub, &whisky_wnf_subscriptions, node) {
@@ -65427,7 +72307,9 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExQueryWnfStateData(
         if (sub != subscription)
             continue;
         state = sub->state;
-        if (whisky_copy_to_kernel_nofault(stamp, &state->stamp, sizeof(*stamp)) ||
+        if (!stamp || !size ||
+            copy_from_kernel_nofault(&capacity, size, sizeof(capacity)) ||
+            whisky_copy_to_kernel_nofault(stamp, &state->stamp, sizeof(*stamp)) ||
             whisky_copy_to_kernel_nofault(size, &state->size, sizeof(*size)))
             status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
         else if (capacity < state->size)
@@ -65441,26 +72323,22 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_ExQueryWnfStateData(
     }
     mutex_unlock(&whisky_wnf_lock);
     whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
     return status;
 }
 
 static u32 whisky_wnf_update(const u64 *name_pointer, const void *buffer,
                              u32 size, const u8 *type_pointer,
-                             const void *scope, u32 stamp, u8 check_stamp)
+                             const void *scope, u32 stamp, u32 check_stamp)
 {
     struct whisky_wnf_state *state;
-    struct whisky_wnf_subscription *sub;
     void *data = NULL;
     u64 name;
     u8 type[16];
     u32 status;
     int validation;
 
-    if (!name_pointer || (size && !buffer))
-        return WHISKY_NT_STATUS_INVALID_PARAMETER;
-    if (copy_from_kernel_nofault(&name, name_pointer, sizeof(name)) ||
-        (type_pointer && copy_from_kernel_nofault(type, type_pointer,
-                                                sizeof(type))))
+    if (!name_pointer || copy_from_kernel_nofault(&name, name_pointer, sizeof(name)))
         return WHISKY_NT_STATUS_ACCESS_VIOLATION;
     validation = whisky_wnf_validate_name(name);
     if (validation == -EINVAL)
@@ -65468,13 +72346,17 @@ static u32 whisky_wnf_update(const u64 *name_pointer, const void *buffer,
     if (validation || scope)
         return WHISKY_NT_STATUS_NOT_SUPPORTED;
 
+    if ((size && !buffer) || (type_pointer &&
+        copy_from_kernel_nofault(type, type_pointer, sizeof(type))))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+
     mutex_lock(&whisky_wnf_lock);
     status = whisky_wnf_get_state_locked(name, &state);
     if (status)
         goto out;
     if (size > state->maximum_size ||
-        (type_pointer && (!state->has_type ||
-                          memcmp(type, state->type, sizeof(type))))) {
+        (state->has_type && (!type_pointer ||
+                             memcmp(type, state->type, sizeof(type))))) {
         status = WHISKY_NT_STATUS_INVALID_PARAMETER;
         goto out;
     }
@@ -65495,11 +72377,9 @@ static u32 whisky_wnf_update(const u64 *name_pointer, const void *buffer,
     }
     swap(state->data, data);
     state->size = size;
-    state->published = true;
-    ++state->stamp;
-    list_for_each_entry(sub, &whisky_wnf_subscriptions, node)
-        if (sub->state == state)
-            queue_work(system_unbound_wq, &sub->work);
+    if (!++state->stamp)
+        state->stamp = 1;
+    whisky_wnf_notify_locked(state, WHISKY_WNF_DATA_CHANGED);
 out:
     mutex_unlock(&whisky_wnf_lock);
     kvfree(data);
@@ -65508,14 +72388,89 @@ out:
 
 static u32 WHISKY_NT_MS_ABI whisky_nt_ZwUpdateWnfStateData(
     const u64 *name, const void *buffer, u32 size, const u8 *type,
-    const void *scope, u32 stamp, u8 check_stamp)
+    const void *scope, u32 stamp, u32 check_stamp)
 {
     WHISKY_NT_SERVICE_MODE_SCOPE;
     u32 status;
 
+    whisky_nt_KeEnterCriticalRegion();
     whisky_nt_xstate_suspend();
-    status = whisky_wnf_update(name, buffer, size, type, scope, stamp, check_stamp);
+    status = whisky_wnf_update(name, buffer, size, type, scope, stamp,
+                               check_stamp);
     whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
+    return status;
+}
+
+static u32 whisky_wnf_query(
+    const u64 *name_pointer, const u8 *type_pointer, const void *scope,
+    u32 *change_stamp, void *buffer, u32 *buffer_size)
+{
+    struct whisky_wnf_state *state;
+    void *data_copy = NULL;
+    u8 type[16];
+    u64 name;
+    u32 capacity, required, stamp, status;
+    int validation;
+
+    if (!name_pointer || copy_from_kernel_nofault(&name, name_pointer, sizeof(name)))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    validation = whisky_wnf_validate_name(name);
+    if (validation == -EINVAL)
+        return WHISKY_NT_STATUS_INVALID_PARAMETER;
+    if (scope || validation)
+        return WHISKY_NT_STATUS_NOT_SUPPORTED;
+    if (!buffer_size || copy_from_kernel_nofault(&capacity, buffer_size, sizeof(capacity)) ||
+        (type_pointer && copy_from_kernel_nofault(type, type_pointer, sizeof(type))))
+        return WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    mutex_lock(&whisky_wnf_lock);
+    status = whisky_wnf_get_state_locked(name, &state);
+    if (status)
+        goto out;
+    if (state->has_type && (!type_pointer || memcmp(type, state->type, sizeof(type)))) {
+        status = WHISKY_NT_STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+    /* A registered name without an instance reads as stamp zero and an
+     * empty payload. Snapshot all three fields under the same lock. */
+    required = state->size;
+    stamp = state->stamp;
+    if (required && capacity >= required) {
+        data_copy = kvmemdup(state->data, required, GFP_KERNEL);
+        if (!data_copy) {
+            status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
+            goto out;
+        }
+    }
+    mutex_unlock(&whisky_wnf_lock);
+    if (!change_stamp || whisky_copy_to_kernel_nofault(change_stamp, &stamp, sizeof(stamp)) ||
+        whisky_copy_to_kernel_nofault(buffer_size, &required, sizeof(required)))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    else if (capacity < required)
+        status = WHISKY_NT_STATUS_BUFFER_TOO_SMALL;
+    else if (required && (!buffer ||
+             whisky_copy_to_kernel_nofault(buffer, data_copy, required)))
+        status = WHISKY_NT_STATUS_ACCESS_VIOLATION;
+    kvfree(data_copy);
+    return status;
+out:
+    mutex_unlock(&whisky_wnf_lock);
+    return status;
+}
+
+static u32 WHISKY_NT_MS_ABI whisky_nt_ZwQueryWnfStateData(
+    const u64 *name_pointer, const u8 *type_pointer, const void *scope,
+    u32 *change_stamp, void *buffer, u32 *buffer_size)
+{
+    WHISKY_NT_SERVICE_MODE_SCOPE;
+    u32 status;
+
+    whisky_nt_KeEnterCriticalRegion();
+    whisky_nt_xstate_suspend();
+    status = whisky_wnf_query(name_pointer, type_pointer, scope, change_stamp,
+                              buffer, buffer_size);
+    whisky_nt_xstate_resume();
+    whisky_nt_KeLeaveCriticalRegion();
     return status;
 }
 
@@ -65526,10 +72481,12 @@ static void whisky_nt_wnf_cleanup(struct whisky_nt_image *image)
     LIST_HEAD(retired);
 
     mutex_lock(&whisky_wnf_lock);
+    if (!image)
+        whisky_wnf_stopping = true;
     list_for_each_entry_safe(sub, next, &whisky_wnf_subscriptions, node) {
         if (!image || sub->image == image) {
-            sub->stopping = true;
-            list_move_tail(&sub->node, &retired);
+            whisky_wnf_unlink_locked(sub);
+            list_add_tail(&sub->node, &retired);
         }
     }
     mutex_unlock(&whisky_wnf_lock);
@@ -65539,8 +72496,12 @@ static void whisky_nt_wnf_cleanup(struct whisky_nt_image *image)
     }
 
     if (!image) {
+        /* A self-unsubscribed callback is no longer in the public list. */
+        destroy_workqueue(whisky_wnf_wq);
+        whisky_wnf_wq = NULL;
         mutex_lock(&whisky_wnf_lock);
         list_for_each_entry_safe(state, state_next, &whisky_wnf_states, node) {
+            WARN_ON_ONCE(state->subscribers || state->outstanding);
             list_del(&state->node);
             kvfree(state->data);
             kfree(state);
@@ -65607,14 +72568,6 @@ static void whisky_nt_system_thread_finish(
         thread->context = NULL;
         whisky_context_put(context);
     }
-    WRITE_ONCE(thread->target.tcb.header.signal_state, 1);
-    wake_up_all(whisky_nt_event_wait_queue(
-        (struct whisky_nt_dispatch_event *)&thread->target.tcb.header));
-    WRITE_ONCE(thread->dispatch_event.signal_state, 1);
-    pr_emerg("whisky_ntmm: system thread signals body=%px refs=%d handles=%d\n",
-            thread, refcount_read(&thread->object->refs),
-            atomic_read(&thread->object->handles));
-    wake_up_all(whisky_nt_event_wait_queue(&thread->dispatch_event));
     if (image) {
         if (thread->image_execution_user)
             atomic_dec(&image->execution_users);
@@ -65624,6 +72577,16 @@ static void whisky_nt_system_thread_finish(
     }
     whisky_image_release_callback(thread->callback_image);
     thread->callback_image = NULL;
+    /* A successful join permits the caller to unload the driver. Publish
+     * termination only after its callback and execution references drain. */
+    WRITE_ONCE(thread->target.tcb.header.signal_state, 1);
+    wake_up_all(whisky_nt_event_wait_queue(
+        (struct whisky_nt_dispatch_event *)&thread->target.tcb.header));
+    WRITE_ONCE(thread->dispatch_event.signal_state, 1);
+    pr_emerg("whisky_ntmm: system thread signals body=%px refs=%d handles=%d\n",
+            thread, refcount_read(&thread->object->refs),
+            atomic_read(&thread->object->handles));
+    wake_up_all(whisky_nt_event_wait_queue(&thread->dispatch_event));
     complete_all(&thread->started_completion);
 }
 
@@ -65722,6 +72685,7 @@ static int whisky_nt_system_thread_main(void *opaque)
         return status;
     }
     spin_lock(&whisky_task_context_lock);
+    context->system_thread_apcs = true;
     context->linked = true;
     hash_add_rcu(whisky_task_contexts, &context->node, (unsigned long)current);
     atomic64_inc(&whisky_registration_count);
@@ -65746,6 +72710,7 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
     struct whisky_nt_system_thread *thread;
     struct whisky_nt_object *thread_object = NULL;
     struct task_struct *task = NULL;
+    bool module_reference = false;
     unsigned long handle = 0;
     unsigned long handle_status = WHISKY_NT_STATUS_SUCCESS;
     struct {
@@ -65797,6 +72762,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
         status = WHISKY_NT_STATUS_INVALID_PARAMETER;
         goto release_driver_image;
     }
+    /* The creator can close its registration while this thread still
+     * executes the module. Transfer a separate pin to host-exit rundown. */
+    if (!try_module_get(THIS_MODULE)) {
+        status = WHISKY_NT_STATUS_DELETE_PENDING;
+        goto release_callback_image;
+    }
+    module_reference = true;
     thread = kzalloc(sizeof(*thread), GFP_KERNEL);
     if (!thread) {
         status = WHISKY_NT_STATUS_INSUFFICIENT_RESOURCES;
@@ -65865,6 +72837,8 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_PsCreateSystemThread(
     }
     thread->task = task;
     thread->running_reference = true;
+    thread->module_reference = true;
+    module_reference = false;
     spin_lock(&whisky_nt_system_thread_lock);
     list_add_tail(&thread->exit_node, &whisky_nt_system_threads);
     spin_unlock(&whisky_nt_system_thread_lock);
@@ -65905,6 +72879,8 @@ release_callback_image:
     whisky_image_release_callback(callback_image);
 release_driver_image:
     whisky_image_put(driver_image);
+    if (module_reference)
+        module_put(THIS_MODULE);
     whisky_nt_xstate_resume();
     return status;
 out:
@@ -66411,7 +73387,9 @@ static noinline void whisky_nt_interrupt_on_stack(
 
     while (test_and_set_bit_lock(0, (unsigned long *)interrupt->actual_lock))
         cpu_relax();
-    if (READ_ONCE(connection->connected)) {
+    if (READ_ONCE(connection->connected) &&
+        !(READ_ONCE(connection->interrupt.internal_state) & 1) &&
+        !(READ_ONCE(interrupt->internal_state) & 1)) {
         /* Linux owns routing. Delivery establishes this processor's live
          * binding without changing any retained processor-object address. */
         WRITE_ONCE(interrupt->connected, 1);
@@ -67972,7 +74950,11 @@ static void whisky_nt_pnp_process_actions(void)
         whisky_nt_pnp_start_discovered_children();
         whisky_nt_pnp_dispatch_events(false);
         whisky_nt_file_teardown_drain();
-        wait_event(whisky_nt_pnp_event_wait, kthread_should_stop() ||
+        /* A pass may enqueue more work. A waiter needs the observed
+         * generation, never a future one sampled after the callbacks. */
+        atomic64_set_release(&whisky_nt_pnp_completed_generation, generation);
+        wake_up_all(&whisky_nt_pnp_drain_wait);
+        wait_event_idle(whisky_nt_pnp_event_wait, kthread_should_stop() ||
                    generation != atomic64_read(&whisky_nt_pnp_queue_generation));
     }
     whisky_nt_pnp_dispatch_events(true);
@@ -68869,6 +75851,24 @@ driver_start_out_image:
         whisky_image_put(image);
         return result;
     }
+    case WHISKY_NTMM_REGISTRY_SNAPSHOT: {
+        struct whisky_ntmm_registry_snapshot request;
+        void *bytes;
+        int result;
+
+        if (!context || !context->authorized || context->task != current)
+            return -EPERM;
+        if (copy_from_user(&request, (void __user *)argument, sizeof(request)))
+            return -EFAULT;
+        if (!request.bytes || request.length < 8 || request.length > MAX_RW_COUNT)
+            return -EINVAL;
+        bytes = vmemdup_user(u64_to_user_ptr(request.bytes), request.length);
+        if (IS_ERR(bytes))
+            return PTR_ERR(bytes);
+        result = whisky_registry_import_snapshot(bytes, request.length);
+        kvfree(bytes);
+        return result;
+    }
     case WHISKY_NTMM_REGISTRY_SET: {
         struct whisky_ntmm_registry_value request;
         u16 *key_path = NULL;
@@ -68998,6 +75998,23 @@ registry_set_out:
         boot_phase.status = whisky_nt_hal_run_boot_phase(boot_phase.phase);
         return copy_to_user((void __user *)argument, &boot_phase,
                             sizeof(boot_phase)) ? -EFAULT : 0;
+    }
+    case WHISKY_NTMM_PNP_DRAIN: {
+        struct whisky_task_context *context = file->private_data;
+        long remaining;
+
+        if (!context || !context->authorized || context->task != current)
+            return -EPERM;
+        if (argument)
+            return -EINVAL;
+        /* The action worker processes a new generation on every wake.
+         * Do not issue a synthetic invalidation just to observe progress. */
+        remaining = wait_event_interruptible_timeout(whisky_nt_pnp_drain_wait,
+            atomic64_read_acquire(&whisky_nt_pnp_completed_generation) ==
+                atomic64_read(&whisky_nt_pnp_queue_generation), 30 * HZ);
+        if (remaining <= 0)
+            return remaining ?: -ETIMEDOUT;
+        return 0;
     }
     case WHISKY_NTMM_PNP_BIND_FIRMWARE: {
         struct whisky_ntmm_pnp_bind_firmware bind;
@@ -69147,6 +76164,7 @@ static long whisky_ntmm_ioctl(struct file *file, unsigned int command,
 
     if (command != WHISKY_NTMM_DRIVER_START &&
         command != WHISKY_NTMM_DRIVER_STOP &&
+        command != WHISKY_NTMM_PNP_DRAIN &&
         command != WHISKY_NTMM_SHUTDOWN_IO)
         return whisky_ntmm_ioctl_impl(file, command, argument);
     context = file->private_data;
@@ -69273,6 +76291,14 @@ static int __init whisky_ntmm_init(void)
         }
         whisky_object_put(whisky_registry_root_key);
         whisky_registry_root_key = NULL;
+        /* The first PCI enumeration creates Enum keys before an optional
+         * SYSTEM import. Resolve CurrentControlSet through a link from the
+         * start so a later Select write cannot collide with a physical key.
+         * The operator override pins selection across subsequent imports. */
+        result = whisky_registry_publish_current_control_set(
+            whisky_registry_current_control_set ?: 1);
+        if (result)
+            goto destroy_registry_namespace;
         /* ntoskrnl's boot entropy initialization creates this volatile
          * SYSTEM hive state before CNG DriverEntry. It is runtime state and
          * therefore is not part of the persisted SYSTEM snapshot. */
@@ -69379,12 +76405,35 @@ static int __init whisky_ntmm_init(void)
     if (result < 0)
         goto stop_ipi;
     whisky_nt_cache_hotplug_state = result;
+    {
+        u32 shared = whisky_nt_KeGetRecommendedSharedDataAlignment();
+        u32 padding = 16;
+
+        while (padding < PAGE_SIZE && padding <= shared / 2)
+            padding *= 2;
+        whisky_nt_pool_cache_alignment = padding;
+    }
     result = whisky_ibt_mode_init();
     if (result)
         goto stop_cache_hotplug;
-    result = misc_register(&whisky_ntmm_device);
+    result = whisky_nt_prepare_mdl_arena((unsigned long)whisky_nt_system_pte_base,
+                                         SZ_64M);
     if (result)
         goto stop_ibt_mode;
+    result = whisky_nt_paged_pool_init();
+    if (result)
+        goto stop_ibt_mode;
+    whisky_wnf_wq = alloc_workqueue("whisky_nt_wnf", WQ_UNBOUND, 0);
+    if (!whisky_wnf_wq) {
+        result = -ENOMEM;
+        goto stop_ibt_mode;
+    }
+    result = misc_register(&whisky_ntmm_device);
+    if (result) {
+        destroy_workqueue(whisky_wnf_wq);
+        whisky_wnf_wq = NULL;
+        goto stop_ibt_mode;
+    }
     WRITE_ONCE(whisky_wmi_registration_ready, true);
     whisky_nt_schedule_bug_probe_init();
     pr_info("whisky_ntmm: loaded, shared PFN=%lu\n",
@@ -69458,6 +76507,9 @@ destroy_root_namespace:
 destroy_system_ptes:
     whisky_nt_system_ptes_destroy();
 destroy_pool_arena:
+    whisky_nt_pool_cleanup();
+    flush_workqueue(whisky_nt_object_wq);
+    whisky_nt_paged_pool_destroy();
     whisky_nt_pool_arena_destroy();
     flush_workqueue(whisky_nt_object_wq);
     destroy_workqueue(whisky_nt_object_wq);
@@ -69482,12 +76534,35 @@ unregister_owner_exit:
     return result;
 }
 
+static void whisky_flush_object_retirement(void)
+{
+    unsigned int retry_ms = 20;
+
+    /* Drain nested context and object destruction while the queue is
+     * still available. A destructor can release another port. Failed
+     * removal retains every file/mm/section reference and pending count,
+     * including during unload. Keep our operations resident until host
+     * removal succeeds or mm teardown owns the remaining mappings. */
+    do {
+        whisky_drain_views();
+        flush_workqueue(whisky_nt_object_wq);
+        if (atomic_read(&whisky_pending_views)) {
+            pr_warn_ratelimited("whisky_ntmm: waiting for retired user mappings during unload pending=%d\n",
+                                atomic_read(&whisky_pending_views));
+            msleep(retry_ms);
+            retry_ms = min(retry_ms * 2, 1000U);
+        }
+    } while (atomic_read(&whisky_pending_object_destructions) ||
+             atomic_read(&whisky_pending_views));
+}
+
 static void __exit whisky_ntmm_exit(void)
 {
     struct whisky_upper_mapping *mapping;
 
     whisky_nt_schedule_bug_probe_cleanup();
     misc_deregister(&whisky_ntmm_device);
+    whisky_storage_rundown();
     whisky_nt_io_error_log_shutdown();
     cpuhp_remove_state(whisky_nt_cache_hotplug_state);
     whisky_nt_cache_hotplug_state = -1;
@@ -69534,6 +76609,7 @@ static void __exit whisky_ntmm_exit(void)
     whisky_nt_pnp_stop_target_worker();
     whisky_nt_pnp_cleanup(NULL);
     whisky_discard_all_driver_objects();
+    whisky_nt_wnf_cleanup(NULL);
     whisky_nt_dependency_cleanup_all();
     whisky_nt_ttm_cleanup();
     whisky_nt_resource_cleanup_image(NULL);
@@ -69552,6 +76628,8 @@ static void __exit whisky_ntmm_exit(void)
     whisky_nt_executive_stop_worker(&whisky_nt_pnp_action_worker);
     whisky_nt_executive_stop_worker(&whisky_nt_power_worker);
     whisky_nt_ex_work_item_workers_stop();
+    whisky_report_shutdown();
+    whisky_whea_destroy_sources();
     whisky_nt_object_types_cleanup();
     /* Registry records retain object references and must be retired before
      * the general namespace teardown can release those objects. */
@@ -69561,13 +76639,16 @@ static void __exit whisky_ntmm_exit(void)
     whisky_nt_ipi_cleanup();
     whisky_nt_extension_cleanup(NULL);
     whisky_nt_silo_cleanup(NULL);
-    whisky_nt_wnf_cleanup(NULL);
     whisky_nt_sleepstudy_cleanup_image(NULL);
     whisky_destroy_handles(&whisky_kernel_handles);
     whisky_drain_object_namespace();
     whisky_object_put(whisky_nt_root);
     whisky_nt_root = NULL;
-    flush_workqueue(whisky_nt_object_wq);
+    spin_lock(&whisky_retired_lock);
+    whisky_views_stopping = true;
+    spin_unlock(&whisky_retired_lock);
+    cancel_delayed_work_sync(&whisky_view_retry);
+    whisky_flush_object_retirement();
     whisky_unload_all_nt_images();
     whisky_nt_ppm_cleanup();
     whisky_nt_hal_cleanup();
@@ -69596,18 +76677,31 @@ static void __exit whisky_ntmm_exit(void)
         whisky_shared_pages[index] = NULL;
     }
     whisky_seh_cleanup();
-    /* Destructors can drop the final image reference and enqueue an RCU
-     * callback. Drain those producers before waiting for callbacks that queue
-     * image reclamation work onto this module-owned workqueue. */
-    flush_workqueue(whisky_nt_object_wq);
+    /* Destructors and deferred image frees can queue further cleanup. */
     do {
+        whisky_flush_object_retirement();
         rcu_barrier();
         flush_workqueue(whisky_nt_object_wq);
-    } while (atomic_read(&whisky_nt_deferred_image_frees));
-    whisky_nt_export_gateways_cleanup();
+    } while (atomic_read(&whisky_nt_deferred_image_frees) ||
+             atomic_read(&whisky_pending_object_destructions) ||
+             atomic_read(&whisky_pending_views));
     whisky_nt_system_ptes_destroy();
     whisky_nt_power_memory_cleanup();
-    whisky_nt_pool_cleanup();
+    /* A leaked driver pool block can be the last owner of a retired
+     * EPROCESS. Return its charge while the destruction queue is live,
+     * then drain any native objects/images released by that reference. */
+    do {
+        whisky_nt_pool_cleanup();
+        whisky_flush_object_retirement();
+        rcu_barrier();
+        flush_workqueue(whisky_nt_object_wq);
+    } while (!xa_empty(&whisky_nt_pool_allocations) ||
+             atomic_read(&whisky_nt_deferred_image_frees) ||
+             atomic_read(&whisky_pending_object_destructions) ||
+             atomic_read(&whisky_pending_views));
+    whisky_nt_export_gateways_cleanup();
+    whisky_nt_pool_quota_shutdown_check();
+    whisky_nt_paged_pool_destroy();
     whisky_nt_push_lock_cleanup();
     whisky_nt_pool_arena_destroy();
     destroy_workqueue(whisky_nt_object_wq);
@@ -69616,6 +76710,8 @@ static void __exit whisky_ntmm_exit(void)
     kfree(whisky_nls_upcase);
     whisky_gs_window_destroy();
     whisky_ibt_mode_cleanup();
+    pr_info("whisky_ntmm: live token copies after rundown=%d\n",
+            atomic_read(&whisky_nt_live_token_copies));
     pr_info("whisky_ntmm: unloaded\n");
 }
 
@@ -69625,3 +76721,7 @@ module_exit(whisky_ntmm_exit);
 MODULE_DESCRIPTION("Whisky NT native-address foundation probe");
 MODULE_AUTHOR("Wojciech Dudek");
 MODULE_LICENSE("GPL");
+
+#ifdef CONFIG_EFI
+MODULE_IMPORT_NS("EFIVAR");
+#endif

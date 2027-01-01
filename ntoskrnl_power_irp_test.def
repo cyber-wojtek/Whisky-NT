@@ -6,6 +6,7 @@ EXPORTS
     IoDetachDevice
     IoDeleteDevice
     PoRequestPowerIrp
+    PoQueryWatchdogTime
     IofCompleteRequest
     IoCancelIrp
     IoAcquireCancelSpinLock

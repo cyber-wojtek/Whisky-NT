@@ -38,6 +38,12 @@ __declspec(dllimport) UCHAR PoEnergyEstimationEnabled(void);
 __declspec(dllimport) void PsUpdateComponentPower(void *process,
                                                    ULONG operation,
                                                    ULONGLONG amount);
+__declspec(dllimport) void *PsGetCurrentProcess(void);
+__declspec(dllimport) UCHAR KeGetCurrentIrql(void);
+__declspec(dllimport) UCHAR KfRaiseIrql(UCHAR level);
+__declspec(dllimport) void KeLowerIrql(UCHAR level);
+__declspec(dllimport) ULONG DbgPrintEx(ULONG component, ULONG level,
+                                     const char *format, ...);
 
 static const struct guid provider_id = {
     0x732d94c1, 0x1758, 0x4a83,
@@ -68,6 +74,39 @@ static void provider_callback(const struct guid *source_id, ULONG is_enabled,
     callback_count++;
 }
 
+static ULONGLONG flags(void)
+{
+    ULONGLONG value;
+    __asm__ volatile("pushfq; popq %0" : "=r"(value));
+    return value;
+}
+
+static NTSTATUS component_power_calls(UCHAR *process)
+{
+    void *current = PsGetCurrentProcess();
+    for (ULONG level = 0; level <= 2; ++level) {
+        UCHAR previous = KfRaiseIrql((UCHAR)level);
+        ULONGLONG interrupt_flag = flags() & 0x200;
+        ULONG valid = 1;
+
+        for (ULONG call = 0; call < 32; ++call) {
+            ULONG operation = call < 16 ? call % 4 : 0xffffffff;
+            ULONGLONG amount = call & 1 ? 0xffffffffffffffffULL : 0;
+
+            PsUpdateComponentPower(NULL, operation, amount);
+            PsUpdateComponentPower(process, operation, amount);
+            PsUpdateComponentPower(current, operation, amount);
+            if (KeGetCurrentIrql() != level || (flags() & 0x200) != interrupt_flag)
+                valid = 0;
+        }
+        KeLowerIrql(previous);
+        if (!valid)
+            return (NTSTATUS)0xc0011009L;
+        DbgPrintEx(0, 0, "W079 cold calls irql=%u null=32 explicit=32 current=32 state=preserved\n", level);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS DriverEntry(void *driver_object, void *registry_path)
 {
     UCHAR process[0x8f2];
@@ -84,19 +123,14 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         return (NTSTATUS)0xc0011001L;
     if (PoEnergyEstimationEnabled())
         return (NTSTATUS)0xc0011007L;
-    PsUpdateComponentPower(NULL, 1, 0x123456789abcdef0ULL);
-    process[0x8e8] = 0;
-    process[0x8e9] = 0;
-    process[0x8ea] = 0;
-    process[0x8eb] = 0;
-    process[0x8ec] = 0;
-    process[0x8ed] = 0;
-    process[0x8ee] = 0;
-    process[0x8e0] = 0xa5;
-    process[0x8f1] = 0x5a;
-    PsUpdateComponentPower(process, 1, 0x123456789abcdef0ULL);
-    if (process[0x8e0] != 0xa5 || process[0x8f1] != 0x5a)
-        return (NTSTATUS)0xc0011008L;
+    for (ULONG i = 0; i < sizeof(process); ++i)
+        process[i] = i >= 0x8e8 && i < 0x8f0 ? 0 : 0xa5;
+    status = component_power_calls(process);
+    if (status)
+        return status;
+    for (ULONG i = 0; i < sizeof(process); ++i)
+        if (process[i] != (i >= 0x8e8 && i < 0x8f0 ? 0 : 0xa5))
+            return (NTSTATUS)0xc0011008L;
     status = EtwRegister(&provider_id, provider_callback, NULL,
                          &registration_handle);
     if (status || !registration_handle || IoIsActivityTracingEnabled())

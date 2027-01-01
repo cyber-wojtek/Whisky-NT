@@ -49,6 +49,10 @@ __declspec(dllimport) UCHAR IoIsFileOriginRemote(const void *file);
 __declspec(dllimport) NTSTATUS IoSetFileOrigin(void *file, UCHAR remote);
 __declspec(dllimport) NTSTATUS IoGetDeviceObjectPointer(
     UNICODE_STRING *name, ULONG desired_access, void **file, void **device);
+__declspec(dllimport) void *IoGetInitiatorProcess(void *file);
+__declspec(dllimport) NTSTATUS IoReplaceFileObjectName(
+    void *file, const USHORT *name, USHORT name_length);
+__declspec(dllimport) void *PsGetCurrentProcess(void);
 struct object_attributes {
     ULONG length;
     void *root;
@@ -167,6 +171,10 @@ static NTSTATUS test_file_open(DRIVER_OBJECT *driver)
         result = (NTSTATUS)0xc0010091;
         goto cleanup;
     }
+    if (IoGetInitiatorProcess(NULL)) {
+        result = (NTSTATUS)0xc00100b0;
+        goto cleanup;
+    }
     if (*(ULONG *)((unsigned char *)device + 4) != 0) {
         result = (NTSTATUS)0xc0010094;
         goto cleanup;
@@ -250,13 +258,43 @@ static NTSTATUS test_file_open(DRIVER_OBJECT *driver)
         }
         if (file) {
             UCHAR previous_irql = 0;
+            void *initiator;
+
+            if (variant == 0) {
+                static const USHORT short_name[] = u"\\Device\\NewName";
+                USHORT long_name[40];
+                UNICODE_STRING *file_name =
+                    (UNICODE_STRING *)((unsigned char *)file + 0x58);
+
+                if (IoReplaceFileObjectName(file, short_name,
+                        sizeof(short_name) - sizeof(USHORT)) ||
+                    file_name->Length != sizeof(short_name) - sizeof(USHORT) ||
+                    file_name->MaximumLength != 0x38) {
+                    result = (NTSTATUS)0xc00100b1;
+                    goto cleanup;
+                }
+                for (index = 0; index < sizeof(long_name) / sizeof(long_name[0]);
+                     ++index)
+                    long_name[index] = 'x';
+                if (IoReplaceFileObjectName(file, long_name,
+                        sizeof(long_name)) ||
+                    file_name->Length != sizeof(long_name) ||
+                    file_name->MaximumLength != 0x78 ||
+                    file_name->Buffer[0] != 'x' || file_name->Buffer[39] != 'x') {
+                    result = (NTSTATUS)0xc00100b2;
+                    goto cleanup;
+                }
+            }
+            initiator = IoGetInitiatorProcess(file);
 
             if (*(USHORT *)file != 5 ||
                 *(USHORT *)((unsigned char *)file + 2) != 0xd8 ||
-                ObGetObjectType(file) != IoFileObjectType) {
+                ObGetObjectType(file) != IoFileObjectType ||
+                !initiator || initiator != PsGetCurrentProcess()) {
                 result = (NTSTATUS)0xc0010092;
                 goto cleanup;
             }
+            ObfDereferenceObject(initiator);
             if (variant == 12)
                 previous_irql = KeRaiseIrqlToDpcLevel();
             if (variant == 13)

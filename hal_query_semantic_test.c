@@ -348,6 +348,21 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     (void)registry_path;
     if (HalDispatchTable.version != 4 || !query)
         return (NTSTATUS)0xc0020101;
+#ifdef WHISKY_HAL_PREINIT_TEST
+    /* The initial table entry returns without touching any argument. */
+    return_length = 0x55667788;
+    processor_mode = 0x12345678;
+    status = query(0x11, sizeof(processor_mode), &processor_mode, &return_length);
+    if (status != (NTSTATUS)0xc0000148 || return_length != 0x55667788 ||
+        processor_mode != 0x12345678 ||
+        query(0x7fffffff, 0, NULL, NULL) != (NTSTATUS)0xc0000148)
+        return (NTSTATUS)0xc0020157;
+    status = hal_private_dispatch_test();
+    if (status)
+        return status;
+    *(void **)((UCHAR *)driver_object + 0x68) = driver_unload_callback;
+    return 0;
+#endif
     status = hal_convert_device_idt_to_irql_test();
     if (status)
         return status;
@@ -631,10 +646,14 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     } create_terminal_output = {};
     ULONGLONG terminal_handle = 0;
     ULONGLONG event_queue_handle = 0;
+    ULONGLONG observer = 0;
+    void *late_pdo = NULL;
     void *terminal_body = (void *)0;
     void *default_terminal_body = (void *)0;
     void *pnp_device = (void *)0;
 #define TTM_TEST_FAILURE(code) do { \
+        if (late_pdo) IoDeleteDevice(late_pdo); \
+        if (observer) ZwClose(observer); \
         if (pnp_device) IoDeleteDevice(pnp_device); \
         if (event_queue_handle) ZwClose(event_queue_handle); \
         if (terminal_handle) ZwClose(terminal_handle); \
@@ -679,34 +698,114 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
     if (status || !event_queue_handle)
         TTM_TEST_FAILURE(0xc002011e);
 
-    memset(&ttm, 0, sizeof(ttm));
-    ttm.type = 0x1004;
-    ttm.value = event_queue_handle;
-    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
-                                sizeof(ttm.payload));
-    if (status || *(ULONG *)ttm.payload != 0 ||
-        *(ULONG *)(ttm.payload + 8) == 0 ||
-        *(int32_t *)(ttm.payload + 0x0c) != -1 ||
-        *(USHORT *)(ttm.payload + 0x18) == 0)
-        TTM_TEST_FAILURE(0xc002011f);
-    ULONG device_id = *(ULONG *)(ttm.payload + 8);
-    memset(&ttm, 0, sizeof(ttm));
-    ttm.type = 0x1004;
-    ttm.value = event_queue_handle;
-    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
-                                sizeof(ttm.payload));
-    if (status || *(ULONG *)ttm.payload != 1 ||
-        *(ULONG *)(ttm.payload + 8) != 0)
-        TTM_TEST_FAILURE(0xc0020140);
+    /* TtmiPublishDeviceEnumerationEvents walks the complete device list.
+     * A phase-7 guest already has platform PDOs. Match our retained PDO
+     * and check the complete ordered stream against the session list. */
+    ULONG device_id = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        ULONG match = 0;
+        if (pass) {
+            memset(&ttm, 0, sizeof(ttm));
+            ttm.type = 0x1003;
+            ttm.value = terminal_handle;
+            if (ZwPowerInformation(0x57, &ttm, 0x10, &observer, 8) ||
+                !observer || observer == event_queue_handle)
+                TTM_TEST_FAILURE(0xc0020158);
+        }
+        UCHAR *session = *(void **)((UCHAR *)terminal_body + 0x10);
+        struct ttm_test_list_entry *head =
+            (struct ttm_test_list_entry *)(session + 0x58);
+        for (struct ttm_test_list_entry *link = head->flink; link != head;
+             link = link->flink) {
+            struct ttm_test_device *expected = (struct ttm_test_device *)link;
 
-    memset(ttm.payload, 0xa5, sizeof(ttm.payload));
-    status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
-                                sizeof(ttm.payload));
-    if (status != (NTSTATUS)0x8000001a)
-        TTM_TEST_FAILURE(0xc0020128);
-    for (ULONG index = 0; index < sizeof(ttm.payload); ++index)
-        if (ttm.payload[index] != 0xa5)
-            TTM_TEST_FAILURE(0xc0020127);
+            memset(&ttm, 0, sizeof(ttm));
+            ttm.type = 0x1004;
+            ttm.value = pass ? observer : event_queue_handle;
+            status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                        sizeof(ttm.payload));
+            if (status || *(ULONG *)ttm.payload != 0 || !expected->device_id ||
+                *(ULONG *)(ttm.payload + 8) != expected->device_id ||
+                *(int32_t *)(ttm.payload + 12) != expected->terminal_id ||
+                *(ULONG *)(ttm.payload + 16) != expected->category ||
+                *(ULONG *)(ttm.payload + 20) != expected->device_type ||
+                !expected->pnp_node)
+                TTM_TEST_FAILURE(0xc002011f);
+            if (*(void **)((UCHAR *)expected->pnp_node + 0x20) == pnp_device) {
+                if (match || expected->terminal_id != -1 ||
+                    !*(USHORT *)(ttm.payload + 0x18))
+                    TTM_TEST_FAILURE(0xc0020155);
+                match = expected->device_id;
+            }
+        }
+        if (!match || (pass && match != device_id))
+            TTM_TEST_FAILURE(0xc0020156);
+        device_id = match;
+        memset(&ttm, 0, sizeof(ttm));
+        ttm.type = 0x1004;
+        ttm.value = pass ? observer : event_queue_handle;
+        status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                    sizeof(ttm.payload));
+        if (status || *(ULONG *)ttm.payload != 1 ||
+            *(ULONG *)(ttm.payload + 8) != 0)
+            TTM_TEST_FAILURE(0xc0020140);
+
+        memset(ttm.payload, 0xa5, sizeof(ttm.payload));
+        status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                    sizeof(ttm.payload));
+        if (status != (NTSTATUS)0x8000001a)
+            TTM_TEST_FAILURE(0xc0020128);
+        for (ULONG index = 0; index < sizeof(ttm.payload); ++index)
+            if (ttm.payload[index] != 0xa5)
+                TTM_TEST_FAILURE(0xc0020127);
+
+    }
+
+    /* A freshly reported PDO is announced to both existing queues.
+     * Wait for worker publication before deletion. */
+    if (IoReportDetectedDevice(driver_object, 0, 0, 0x32, NULL, NULL,
+                               0, &late_pdo) || !late_pdo)
+        TTM_TEST_FAILURE(0xc0020159);
+    ULONG late_id = 0;
+    UCHAR pause[0x80] = {};
+    KeInitializeEvent(pause, 0, 0);
+    const int64_t interval = -100000;
+    for (unsigned phase = 0; phase < 2; ++phase) {
+        if (phase) {
+            IoDeleteDevice(late_pdo);
+            late_pdo = NULL;
+        }
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            memset(&ttm, 0, sizeof(ttm));
+            ttm.type = 0x1004;
+            ttm.value = pass ? observer : event_queue_handle;
+            for (unsigned retry = 0; retry < 100; ++retry) {
+                status = ZwPowerInformation(0x57, &ttm, 0x10, ttm.payload,
+                                            sizeof(ttm.payload));
+                if (status != (NTSTATUS)0x8000001a)
+                    break;
+                KeWaitForSingleObject(pause, 0, 0, 0, &interval);
+            }
+            if (status || *(ULONG *)ttm.payload != (phase ? 5U : 3U))
+                TTM_TEST_FAILURE(0xc002015a);
+            ULONG id = *(ULONG *)(ttm.payload + 8);
+            if (!phase && !pass)
+                late_id = id;
+            if (!id || id == device_id || id != late_id)
+                TTM_TEST_FAILURE(0xc002015b);
+            if (phase) {
+                for (unsigned i = 12; i < sizeof(ttm.payload); ++i)
+                    if (ttm.payload[i])
+                        TTM_TEST_FAILURE(0xc002015c);
+            } else if (*(int32_t *)(ttm.payload + 12) != -1 ||
+                       !*(USHORT *)(ttm.payload + 24)) {
+                TTM_TEST_FAILURE(0xc002015d);
+            }
+        }
+    }
+    if (ZwClose(observer))
+        TTM_TEST_FAILURE(0xc002015e);
+    observer = 0;
 
     memset(&ttm, 0, sizeof(ttm));
     ttm.type = 0x100a;
@@ -738,6 +837,9 @@ NTSTATUS DriverEntry(void *driver_object, void *registry_path)
         *(ULONG *)(ttm.payload + 8) != device_id ||
         *(int32_t *)(ttm.payload + 0x0c) != 0)
         TTM_TEST_FAILURE(0xc002012f);
+    for (ULONG i = 16; i < sizeof(ttm.payload); ++i)
+        if (ttm.payload[i])
+            TTM_TEST_FAILURE(0xc002015f);
 
     volatile struct ttm_test_device *ttm_device =
         find_ttm_device(terminal_body, device_id);

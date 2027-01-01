@@ -1,3 +1,4 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     EtwActivityIdControl
+    KeGetCurrentThread

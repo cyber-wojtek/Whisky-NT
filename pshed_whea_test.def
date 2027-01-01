@@ -1,0 +1,3 @@
+LIBRARY PSHED.dll
+EXPORTS
+    PshedSetErrorSourceInfo

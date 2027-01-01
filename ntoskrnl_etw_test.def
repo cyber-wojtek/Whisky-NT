@@ -9,6 +9,9 @@ EXPORTS
     IoIsActivityTracingEnabled
     PoEnergyEstimationEnabled
     PsUpdateComponentPower
+    PsGetCurrentProcess
+    KeGetCurrentIrql
+    DbgPrintEx
     KeDelayExecutionThread
     KeInitializeEvent
     KeLowerIrql

@@ -23,6 +23,7 @@ __declspec(dllimport) void IoInitializeIrp(void *, uint16_t, uint8_t);
 __declspec(dllimport) void IoReuseIrp(void *, NTSTATUS);
 __declspec(dllimport) NTSTATUS IoGetActivityIdIrp(void *, uint8_t *);
 __declspec(dllimport) NTSTATUS IoSetActivityIdIrp(void *, const uint8_t *);
+__declspec(dllimport) NTSTATUS EtwActivityIdControl(uint32_t, uint8_t *);
 __declspec(dllimport) uint8_t KeGetCurrentIrql(void);
 __declspec(dllimport) void *KeGetCurrentThread(void);
 static void unload(void *driver)
@@ -53,6 +54,88 @@ static int equal(const uint8_t *x, const uint8_t *y)
             return 0;
     return 1;
 }
+#ifdef WHISKY_TEST_ACTIVITY_TEB
+/* Capture twice on the same IRP. A later change to the thread ID must
+ * leave the first snapshot intact until the next implicit capture. */
+static NTSTATUS check_implicit_activity(void)
+{
+    uint8_t saved[16], actual[16];
+    uint8_t *irp = IoAllocateIrp(1, 0);
+    uint8_t *extension;
+    NTSTATUS status = 0;
+
+    if (!irp)
+        return 0xc0010819U;
+    if (EtwActivityIdControl(1, saved)) {
+        IoFreeIrp(irp);
+        return 0xc001081aU;
+    }
+    *(void **)(irp + 0x98) = KeGetCurrentThread();
+    if (EtwActivityIdControl(2, (uint8_t *)first_activity_id) ||
+        IoSetActivityIdIrp(irp, 0)) {
+        status = 0xc001081bU;
+        goto restore;
+    }
+    extension = *(uint8_t **)(irp + 0xc8);
+    if (!extension || (irp[0x47] & 0xc0) != 0x40 ||
+        *(uint16_t *)(extension + 2) != 1 || !equal(extension + 0x18, first_activity_id)) {
+        status = 0xc001081cU;
+        goto restore;
+    }
+    if (EtwActivityIdControl(2, (uint8_t *)second_activity_id) ||
+        IoGetActivityIdIrp(irp, actual) || !equal(actual, first_activity_id)) {
+        status = 0xc001081dU;
+        goto restore;
+    }
+    if (IoSetActivityIdIrp(irp, 0) || *(void **)(irp + 0xc8) != extension ||
+        IoGetActivityIdIrp(irp, actual) || !equal(actual, second_activity_id)) {
+        status = 0xc001081eU;
+        goto restore;
+    }
+    *(void **)(irp + 0x98) = 0;
+    if (IoSetActivityIdIrp(irp, 0) != 0xc00000bbU ||
+        *(void **)(irp + 0xc8) || (irp[0x47] & 0x40) ||
+        IoGetActivityIdIrp(irp, actual) != 0xc0000225U ||
+        !equal(actual, second_activity_id))
+        status = 0xc001081fU;
+restore:
+    if (EtwActivityIdControl(2, saved) || EtwActivityIdControl(1, actual) ||
+        !equal(actual, saved))
+        status = 0xc0010820U;
+    IoFreeIrp(irp);
+    return status;
+}
+
+#endif
+
+static NTSTATUS check_current_requestor(void)
+{
+    uint8_t *thread = KeGetCurrentThread();
+    void *volatile *teb = (void *volatile *)(thread + 0xf0);
+    uint8_t *irp;
+    NTSTATUS status = 0;
+
+    if (*teb)
+        return 0xc0010824U;
+    irp = IoAllocateIrp(1, 0);
+    if (!irp)
+        return 0xc0010825U;
+    *(void **)(irp + 0x98) = thread;
+    if (IoSetActivityIdIrp(irp, first_activity_id) ||
+        IoSetActivityIdIrp(irp, 0) != 0xc00000bbU ||
+        *(void **)(irp + 0xc8) || (irp[0x47] & 0x40))
+        status = 0xc0010826U;
+    IoFreeIrp(irp);
+#ifdef WHISKY_TEST_ACTIVITY_TEB
+    if (!status) {
+        *teb = (void *)(uintptr_t)0x30000000;
+        status = check_implicit_activity();
+        *teb = 0;
+    }
+#endif
+    return status;
+}
+
 NTSTATUS DriverEntry(struct driver_object *driver, void *registry_path)
 {
     uint8_t actual_id[16] = {0};
@@ -204,5 +287,5 @@ NTSTATUS DriverEntry(struct driver_object *driver, void *registry_path)
         return 0xc0010818U;
     }
     ExFreePool(irp);
-    return 0;
+    return check_current_requestor();
 }

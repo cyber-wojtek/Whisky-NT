@@ -7,3 +7,7 @@ ifeq ($(WHISKY_AUDIT_QUEUE_TEST),1)
 obj-m += whisky_audit_queue_test.o
 whisky_audit_queue_test-y := audit_queue_semantic_test.o whisky_nt_audit.o
 endif
+
+ifeq ($(WHISKY_WHEA_QUEUE_TEST),1)
+obj-m += whea_queue_test.o
+endif

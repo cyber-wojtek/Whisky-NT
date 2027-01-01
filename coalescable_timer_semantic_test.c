@@ -15,6 +15,80 @@ __declspec(dllimport) NTSTATUS KeWaitForSingleObject(
     void *object, uint32_t reason, uint8_t mode, uint8_t alertable,
     const int64_t *timeout);
 
+/* The image stays mapped across a stop and second DriverEntry. Once the
+ * timer is cancelled or a one-shot completes, its storage belongs to the
+ * caller. Reuse it before returning, then check it after image cleanup. */
+static _Alignas(8) volatile uint8_t cancelled[0x40], expired[0x40];
+static volatile uint32_t reuse_generation;
+
+__declspec(dllimport) uint32_t PsCreateSystemThread(
+    uintptr_t *, uint32_t, void *, uintptr_t, void *, void (*)(void *), void *);
+__declspec(dllimport) void PsTerminateSystemThread(uint32_t);
+__declspec(dllimport) uint32_t ZwWaitForSingleObject(uintptr_t, uint8_t, const int64_t *);
+__declspec(dllimport) uint32_t ZwClose(uintptr_t);
+
+static _Alignas(8) uint8_t shared_timer[0x40];
+static uint32_t ready, begin, worker_error;
+
+static void reset_worker(void *argument)
+{
+    uint8_t *timer = argument;
+
+    __atomic_store_n(&ready, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&begin, __ATOMIC_ACQUIRE))
+        __asm__ volatile("pause");
+    for (unsigned i = 0; i < 256; ++i) {
+        KeSetCoalescableTimer(timer, -600000000, 0, 0, 0);
+        KeCancelTimer(timer);
+        if (KeReadStateTimer(timer))
+            __atomic_store_n(&worker_error, 1, __ATOMIC_RELEASE);
+    }
+    PsTerminateSystemThread(0);
+}
+
+static NTSTATUS check_reset(void)
+{
+    uintptr_t thread = 0;
+    int64_t bound = -30000000;
+    uint32_t status;
+
+    ready = begin = worker_error = 0;
+    KeInitializeTimer(shared_timer);
+    if (PsCreateSystemThread(&thread, 0x100000, 0, 0, 0, reset_worker, shared_timer))
+        return (NTSTATUS)0xc0020a70;
+    /* Wait with a bounded NT delay so the worker can run on one CPU. */
+    for (unsigned i = 0; i < 1000 && !__atomic_load_n(&ready, __ATOMIC_ACQUIRE); ++i) {
+        int64_t delay = -10000;
+
+        KeWaitForSingleObject(shared_timer, 0, 0, 0, &delay);
+    }
+    status = __atomic_load_n(&ready, __ATOMIC_ACQUIRE) ? 0 : 0xc0020a71U;
+    __atomic_store_n(&begin, 1, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 256; ++i) {
+        KeSetCoalescableTimer(shared_timer, -600000000, 10, 1, 0);
+        KeCancelTimer(shared_timer);
+    }
+    if (ZwWaitForSingleObject(thread, 0, &bound)) {
+        status = 0xc0020a72U;
+        ZwWaitForSingleObject(thread, 0, 0);
+    }
+    if (ZwClose(thread))
+        status = 0xc0020a73U;
+    if (status)
+        return (NTSTATUS)status;
+    if (__atomic_load_n(&worker_error, __ATOMIC_ACQUIRE) ||
+        KeReadStateTimer(shared_timer) || KeCancelTimer(shared_timer))
+        return (NTSTATUS)0xc0020a74;
+    for (unsigned i = 0; i < 32; ++i) {
+        KeInitializeTimer(shared_timer);
+        if (KeSetCoalescableTimer(shared_timer, -600000000, 0, 0, 0) ||
+            !KeSetCoalescableTimer(shared_timer, -500000000, 0, 0, 0) ||
+            !KeCancelTimer(shared_timer) || KeCancelTimer(shared_timer))
+            return (NTSTATUS)0xc0020a75;
+    }
+    return 0;
+}
+
 static void unload(void *driver)
 {
     (void)driver;
@@ -42,6 +116,18 @@ NTSTATUS DriverEntry(void *driver, void *registry)
     if (relocation_anchor != unload || !time_increment)
         return (NTSTATUS)0xc0020a00;
     *(void **)((uint8_t *)driver + 0x68) = (void *)unload;
+    if (reuse_generation) {
+        unsigned int damage = 0;
+
+        for (unsigned int i = 0; i < sizeof(cancelled); ++i) {
+            if (cancelled[i] != 0xa5)
+                damage |= 1;
+            if (expired[i] != 0xdb)
+                damage |= 2;
+        }
+        if (damage)
+            return (NTSTATUS)(0xc0020a60U | damage);
+    }
     KeInitializeTimer(timer);
     if (*(uint8_t *)timer != 8 || KeReadStateTimer(timer) != 0)
         return (NTSTATUS)0xc0020a01;
@@ -93,5 +179,19 @@ NTSTATUS DriverEntry(void *driver, void *registry)
         (*(uint8_t *)timer & 0x80))
         return (NTSTATUS)0xc0020a08;
 
-    return 0;
+    KeInitializeTimer((void *)cancelled);
+    if (KeSetCoalescableTimer((void *)cancelled, -50000000, 10, 0, 0) ||
+        !KeCancelTimer((void *)cancelled) || KeReadStateTimer((void *)cancelled))
+        return (NTSTATUS)0xc0020a50;
+    KeInitializeTimer((void *)expired);
+    if (KeSetCoalescableTimer((void *)expired, -100000, 0, 0, 0) ||
+        KeWaitForSingleObject((void *)expired, 0, 0, 0, &wait_timeout) ||
+        KeReadStateTimer((void *)expired) != 1)
+        return (NTSTATUS)0xc0020a51;
+    for (unsigned int i = 0; i < sizeof(cancelled); ++i) {
+        cancelled[i] = 0xa5;
+        expired[i] = 0xdb;
+    }
+    ++reuse_generation;
+    return check_reset();
 }

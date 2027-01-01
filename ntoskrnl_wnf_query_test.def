@@ -1,0 +1,10 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwQueryWnfStateData
+    ZwUpdateWnfStateData
+    ExSubscribeWnfStateChange
+    ExUnsubscribeWnfStateChange
+    ExQueryWnfStateData
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject

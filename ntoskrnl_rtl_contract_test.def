@@ -1,0 +1,6 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    RtlNtStatusToDosError
+    RtlNtStatusToDosErrorNoTeb
+    RtlGetFirstRange
+    RtlGetNextRange

@@ -133,20 +133,53 @@ static enum hrtimer_restart whisky_nt_power_watchdog_expire(struct hrtimer *time
     whisky_nt_power_watchdog_bugcheck(request);
 }
 
+#include "whisky_nt_power_watchdog.h"
+
+static_assert(offsetof(struct whisky_nt_device_node_layout,
+                       po_irp_manager.device_irp_queue.current_irp) == 0x108);
+static_assert(offsetof(struct whisky_nt_device_node_layout,
+                       po_irp_manager.system_irp_queue.current_irp) == 0x118);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, watchdog_enabled) == 0xc4);
+static_assert(offsetof(struct whisky_nt_pop_irp_data, watchdog_start) == 0x30);
+static_assert(WHISKY_NT_IRP_HEADER_SIZE + 0x40 - WHISKY_NT_IRP_STACK_SIZE == 0xc8);
+
+static u8 WHISKY_NT_MS_ABI whisky_nt_PoQueryWatchdogTime(void *device, u32 *seconds)
+{
+    struct whisky_nt_pnp_device_node *node = whisky_nt_pnp_node_from_device(device);
+    unsigned long flags;
+    u64 deadline;
+    u32 remaining;
+
+    if (!node)
+        return false;
+    spin_lock_irqsave(&whisky_nt_power_lock, flags);
+    deadline = whisky_watchdog_earliest(&node->native.po_irp_manager,
+        READ_ONCE(whisky_nt_power_watchdog_sleep),
+        READ_ONCE(whisky_nt_power_watchdog_resume));
+    spin_unlock_irqrestore(&whisky_nt_power_lock, flags);
+    whisky_nt_pnp_node_put(node);
+    if (!whisky_watchdog_remaining(deadline, div_u64(ktime_get_ns(), 100), &remaining))
+        return false;
+    if (whisky_copy_to_kernel_nofault(seconds, &remaining, sizeof(remaining)))
+        whisky_nt_raise_access_violation(seconds, true);
+    return true;
+}
+
 static void whisky_nt_power_arm_watchdog(struct whisky_nt_power_request *request)
 {
     struct whisky_nt_pop_irp_data *native = &request->native;
     struct whisky_nt_ktimer_layout *timer = &native->watchdog_timer;
     u32 seconds;
+    unsigned long flags;
 
     if (native->minor_function == WHISKY_NT_IRP_MN_WAIT_WAKE)
         return;
-    seconds = native->power_state == 1 ? READ_ONCE(whisky_nt_power_watchdog_resume) :
-                                        READ_ONCE(whisky_nt_power_watchdog_sleep);
+    seconds = whisky_watchdog_timeout(native->power_state_type, native->power_state,
+        READ_ONCE(whisky_nt_power_watchdog_sleep), READ_ONCE(whisky_nt_power_watchdog_resume));
     if (!seconds)
         return;
+    spin_lock_irqsave(&whisky_nt_power_lock, flags);
     native->watchdog_start = div_u64(ktime_get_ns(), 100);
-    native->watchdog_enabled = 1;
     timer->header.type = 8;
     timer->header.wait_list_head.flink = &timer->header.wait_list_head;
     timer->header.wait_list_head.blink = &timer->header.wait_list_head;
@@ -157,6 +190,8 @@ static void whisky_nt_power_arm_watchdog(struct whisky_nt_power_request *request
     native->watchdog_dpc.deferred_context = request;
     hrtimer_start(&request->watchdog, ns_to_ktime((u64)seconds * NSEC_PER_SEC),
                   HRTIMER_MODE_REL);
+    native->watchdog_enabled = 1;
+    spin_unlock_irqrestore(&whisky_nt_power_lock, flags);
 }
 
 static void whisky_nt_power_record_current_device(struct whisky_nt_irp_meta *meta,
@@ -363,9 +398,13 @@ static u32 WHISKY_NT_MS_ABI whisky_nt_power_completion(
         whisky_nt_callback_leave(depth);
     }
     if (native->watchdog_enabled) {
+        unsigned long flags;
+
         if (hrtimer_try_to_cancel(&request->watchdog) != 1)
             whisky_nt_power_watchdog_bugcheck(request);
+        spin_lock_irqsave(&whisky_nt_power_lock, flags);
         native->watchdog_enabled = 0;
+        spin_unlock_irqrestore(&whisky_nt_power_lock, flags);
     }
     whisky_nt_power_retire_request(request);
     if (request->fx_device)

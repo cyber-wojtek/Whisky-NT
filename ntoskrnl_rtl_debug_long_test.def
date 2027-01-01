@@ -1,0 +1,8 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    DbgSetDebugFilterState
+    DbgPrint
+    vDbgPrintEx
+    DbgPrintEx
+    DbgQueryDebugFilterState
+    __C_specific_handler

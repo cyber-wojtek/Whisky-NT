@@ -261,7 +261,7 @@ static int check_close_with_receiver(ULONG port_flags)
         return 3;
     if (completed_early)
         return 6;
-    if ((uint32_t)context.status != 0xc0000037U)
+    if ((uint32_t)context.status != 0xc0000700U) /* STATUS_PORT_CLOSED */
         return 4;
     if ((uint32_t)ZwClose(context.port) != 0xc0000008U)
         return 5;
@@ -271,7 +271,7 @@ static int check_close_with_receiver(ULONG port_flags)
 static int check_port_wait_semantics(void)
 {
     struct object_attributes object_attributes;
-    uint8_t port_attributes[0x48];
+    uint64_t port_attributes[9];
     struct port_message sent_message;
     uint8_t receive_storage[0x320];
     struct port_message *receive_message =
@@ -285,7 +285,11 @@ static int check_port_wait_semantics(void)
     fill_bytes((uint8_t *)&object_attributes, 0, sizeof(object_attributes));
     object_attributes.length = sizeof(object_attributes);
     object_attributes.attributes = 0x200;
-    fill_bytes(port_attributes, 0, sizeof(port_attributes));
+    fill_bytes((uint8_t *)port_attributes, 0, sizeof(port_attributes));
+    if ((uint32_t)ZwAlpcCreatePort(&port_handle, &object_attributes,
+                                   port_attributes) != 0xc000000dU || port_handle)
+        return 6;
+    port_attributes[2] = 512; /* MaxMessageLength */
     fill_bytes((uint8_t *)&sent_message, 0, sizeof(sent_message));
     sent_message.total_length = sizeof(sent_message);
     sent_message.type = 1;

@@ -1,0 +1,24 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAllocatePoolWithQuotaTag
+    ExAllocatePoolWithTag
+    ExFreePoolWithTag
+    PsGetCurrentProcess
+    PsGetCurrentProcessId
+    PsIsSystemProcess
+    PsChargeProcessPoolQuota
+    PsReturnPoolQuota
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    PsSetCreateProcessNotifyRoutine
+    ObfReferenceObject
+    ObfDereferenceObject
+    KeGetRecommendedSharedDataAlignment
+    KfRaiseIrql
+    KeLowerIrql
+    KeGetCurrentIrql
+    KeDelayExecutionThread
+    ZwWaitForSingleObject
+    ZwClose
+    DbgPrintEx
+    __C_specific_handler

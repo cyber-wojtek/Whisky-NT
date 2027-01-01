@@ -81,6 +81,7 @@ struct check {
     uint8_t irql;
 };
 
+__declspec(dllimport) uint8_t PoQueryWatchdogTime(void *, uint32_t *);
 static void *pdo, *top, *lower, *owner_thread, *fx_handle;
 static void *fx_packet, *fx_context;
 static void *volatile held;
@@ -158,6 +159,11 @@ static NTSTATUS power(void *device, void *irp)
                      UINT64_C(6000000000)) :
                 (data[0xc4] || *(uint64_t *)(data + 0x30)))
         fail_at(25);
+    if (minor) {
+        uint32_t seconds = UINT32_MAX;
+        if (!PoQueryWatchdogTime(pdo, &seconds) || seconds > 600)
+            fail_at(26);
+    }
     if (fx_handle && minor == 2 &&
         (irp != fx_packet || data != fx_context ||
          *(void **)(data + 0xc8) != fx_handle))
@@ -323,6 +329,9 @@ NTSTATUS DriverEntry(void *driver, void *path)
         return fail(8);
     *(uint32_t *)((uint8_t *)top + 0x30) &= ~0x80U;
     owner_thread = KeGetCurrentThread();
+    uint32_t seconds = UINT32_MAX;
+    if (PoQueryWatchdogTime(pdo, &seconds) || seconds != UINT32_MAX)
+        return fail(27);
 
     output = (void *)1;
     if (PoRequestPowerIrp(pdo, 1, 1, 0, 0, &output) != INVALID_PARAMETER_2 || output)
@@ -342,6 +351,8 @@ NTSTATUS DriverEntry(void *driver, void *path)
         inline_set.calls != 1 || dispatches != 1 || errors)
         return fail(11);
 
+    if (PoQueryWatchdogTime(pdo, &seconds) || seconds != UINT32_MAX)
+        return fail(28);
     first = (struct check){ pdo, 3, 3, 0, information, 0, 0 };
     concurrent[0].request = (struct check){ pdo, 2, 1, 0, information, 0, 0 };
     concurrent[1].request = (struct check){ pdo, 3, 4, 0, information, 0, 0 };
@@ -352,6 +363,8 @@ NTSTATUS DriverEntry(void *driver, void *path)
     if (submit_concurrently(concurrent) ||
         concurrent[0].request.calls || concurrent[1].request.calls || dispatches != 2)
         return fail(13);
+    if (!PoQueryWatchdogTime(pdo, &seconds) || seconds > 600)
+        fail_at(29);
     pause = 0;
     packet = __atomic_exchange_n(&held, 0, __ATOMIC_ACQ_REL);
     __atomic_exchange_n((void **)((uint8_t *)packet + 0x68), 0, __ATOMIC_ACQ_REL);

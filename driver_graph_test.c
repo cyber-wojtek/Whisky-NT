@@ -25,6 +25,37 @@
 
 static volatile unsigned char selector;
 
+/* Check while the creator still owns its mm. Process exit would hide an
+ * orphaned ALPC view. Object deletion may still be on the release queue. */
+static bool alpc_views_drained(void)
+{
+    for (unsigned int attempt = 0; attempt < 200; ++attempt) {
+        FILE *maps = fopen("/proc/self/maps", "r");
+        char *line = NULL;
+        size_t capacity = 0;
+        bool found = false;
+
+        if (!maps) {
+            perror("open process maps");
+            return false;
+        }
+        while (getline(&line, &capacity, maps) >= 0) {
+            if (strstr(line, "whisky_alpc_section")) {
+                found = true;
+                break;
+            }
+        }
+        free(line);
+        bool complete = feof(maps) && !ferror(maps);
+        fclose(maps);
+        if (!found)
+            return complete;
+        usleep(10000);
+    }
+    fprintf(stderr, "ALPC view still mapped after driver teardown\n");
+    return false;
+}
+
 static int read_firmware_field(const char *entry, const char *field,
                                char *value, size_t capacity)
 {
@@ -176,131 +207,72 @@ static void stage_wdf_diagnostics(int fd, void *gateway)
                          filter_value, sizeof(filter_value), 8);
 }
 
-static uint32_t read_u32(FILE *file)
+static int stage_registry_snapshot(int fd, void *gateway, const char *path)
 {
-    uint32_t value;
-
-    if (fread(&value, sizeof(value), 1, file) != 1) {
-        fprintf(stderr, "truncated SYSTEM Registry snapshot\n");
-        exit(EXIT_FAILURE);
-    }
-    return value;
-}
-
-static void stage_registry_snapshot(int fd, void *gateway, const char *path)
-{
-    char magic[4];
+    struct whisky_ntmm_registry_snapshot request = {};
+    size_t capacity = 0, used = 0;
+    unsigned char *bytes = NULL;
     FILE *file;
-    uint32_t value_count;
-    uint32_t metadata_count = 0;
-    bool has_metadata;
+    long rc;
+    int result = -1;
 
     selector = SYSCALL_DISPATCH_FILTER_ALLOW;
     file = fopen(path, "rb");
     if (!file) {
         perror(path);
-        exit(EXIT_FAILURE);
+        goto out;
     }
-    if (fread(magic, sizeof(magic), 1, file) != 1 ||
-        (memcmp(magic, "WHRG", sizeof(magic)) &&
-         memcmp(magic, "WHR2", sizeof(magic)))) {
-        fprintf(stderr, "%s is not a Whisky Registry snapshot\n", path);
-        exit(EXIT_FAILURE);
+    /* Preserve stream input. Finish all file I/O before sending a single
+     * immutable snapshot to the Executive, including the metadata tail. */
+    for (;;) {
+        if (capacity == used) {
+            size_t next = capacity ? capacity * 2 : 65536;
+            unsigned char *larger;
+
+            if (next <= capacity) {
+                fprintf(stderr, "Registry snapshot exceeds addressable memory\n");
+                goto out;
+            }
+            larger = realloc(bytes, next);
+            if (!larger) {
+                perror("allocate Registry snapshot");
+                goto out;
+            }
+            bytes = larger;
+            capacity = next;
+        }
+        used += fread(bytes + used, 1, capacity - used, file);
+        if (ferror(file)) {
+            perror("read Registry snapshot");
+            goto out;
+        }
+        if (feof(file))
+            break;
     }
-    has_metadata = !memcmp(magic, "WHR2", sizeof(magic));
-    value_count = read_u32(file);
-    if (has_metadata)
-        metadata_count = read_u32(file);
+    if (fclose(file)) {
+        file = NULL;
+        perror("close Registry snapshot");
+        goto out;
+    }
+    file = NULL;
     fputs("staging active SYSTEM Registry branches\n", stderr);
     fflush(stderr);
-    for (uint32_t index = 0; index < value_count; ++index) {
-        struct whisky_ntmm_registry_value request = {};
-        uint16_t *key_path;
-        uint16_t *value_name;
-        void *data;
-
-        request.key_path_length = read_u32(file);
-        request.value_name_length = read_u32(file);
-        request.type = read_u32(file);
-        request.data_length = read_u32(file);
-        if ((request.key_path_length & 1) ||
-            (request.value_name_length & 1) ||
-            request.key_path_length > 0xfffe ||
-            request.value_name_length > 0xfffe ||
-            request.data_length > 16 * 1024 * 1024) {
-            fprintf(stderr, "invalid Registry snapshot record %u\n", index);
-            exit(EXIT_FAILURE);
-        }
-        key_path = malloc(request.key_path_length);
-        value_name = request.value_name_length ?
-            malloc(request.value_name_length) : NULL;
-        data = request.data_length ? malloc(request.data_length) : NULL;
-        if (!key_path || (request.value_name_length && !value_name) ||
-            (request.data_length && !data)) {
-            perror("allocate Registry snapshot record");
-            exit(EXIT_FAILURE);
-        }
-        if (fread(key_path, request.key_path_length, 1, file) != 1 ||
-            (request.value_name_length &&
-             fread(value_name, request.value_name_length, 1, file) != 1) ||
-            (request.data_length &&
-             fread(data, request.data_length, 1, file) != 1)) {
-            fprintf(stderr, "truncated Registry snapshot record %u\n", index);
-            exit(EXIT_FAILURE);
-        }
-        request.key_path = (uintptr_t)key_path;
-        request.value_name = (uintptr_t)value_name;
-        request.data = (uintptr_t)data;
-        if (gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SET,
-                         (long)(uintptr_t)&request)) {
-            fprintf(stderr, "Registry snapshot record %u failed\n", index);
-            perror("registry snapshot");
-            exit(EXIT_FAILURE);
-        }
-        free(key_path);
-        free(value_name);
-        free(data);
+    request.bytes = (uintptr_t)bytes;
+    request.length = used;
+    rc = gateway_call(gateway, SYS_ioctl, fd, WHISKY_NTMM_REGISTRY_SNAPSHOT,
+                      (long)(uintptr_t)&request);
+    if (rc) {
+        fprintf(stderr, "Registry snapshot failed (%ld, %s)\n", rc,
+                rc < 0 ? strerror((int)-rc) : "unexpected result");
+        goto out;
     }
-    for (uint32_t index = 0; index < metadata_count; ++index) {
-        struct whisky_ntmm_registry_key_metadata request = {};
-        uint16_t *key_path;
-
-        request.key_path_length = read_u32(file);
-        if ((request.key_path_length & 1) ||
-            !request.key_path_length || request.key_path_length > 0xfffe) {
-            fprintf(stderr, "invalid Registry key metadata record %u\n",
-                    index);
-            exit(EXIT_FAILURE);
-        }
-        request.last_write_time_100ns = read_u32(file);
-        request.last_write_time_100ns |= (uint64_t)read_u32(file) << 32;
-        key_path = malloc(request.key_path_length);
-        if (!key_path) {
-            perror("allocate Registry key metadata record");
-            exit(EXIT_FAILURE);
-        }
-        if (fread(key_path, request.key_path_length, 1, file) != 1) {
-            fprintf(stderr, "truncated Registry key metadata record %u\n",
-                    index);
-            exit(EXIT_FAILURE);
-        }
-        request.key_path = (uintptr_t)key_path;
-        if (gateway_call(gateway, SYS_ioctl, fd,
-                         WHISKY_NTMM_REGISTRY_KEY_METADATA,
-                         (long)(uintptr_t)&request)) {
-            fprintf(stderr, "Registry key metadata record %u failed\n",
-                    index);
-            perror("registry key metadata");
-            exit(EXIT_FAILURE);
-        }
-        free(key_path);
-    }
-    if (fgetc(file) != EOF) {
-        fprintf(stderr, "trailing data in SYSTEM Registry snapshot\n");
-        exit(EXIT_FAILURE);
-    }
-    fclose(file);
+    result = 0;
+out:
+    free(bytes);
+    if (file)
+        fclose(file);
     selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+    return result;
 }
 
 static void stage_boot_volume(int fd, void *gateway, const struct stat *volume_stat)
@@ -560,6 +532,39 @@ static int unload_image(int fd, __u64 *image_id, const char *name)
     fprintf(stderr, "PE_UNLOAD %s failed errno=%d (%s)\n",
             name, errno, strerror(errno));
     return -1;
+}
+
+/* Registry import can fail after provider publication. Release only images
+ * acquired by this invocation, in reverse dependency order, before dropping
+ * the dispatch registration. Preserve the original failure on every path. */
+static int registry_stage_failure(int fd, struct whisky_ntmm_pe_load *kernel,
+                                  struct whisky_ntmm_pe_load *hal,
+                                  struct whisky_ntmm_pe_load *wmilib)
+{
+    int failed = 0;
+
+    selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+    if (wmilib->image_id && unload_image(fd, &wmilib->image_id, "wmilib.sys"))
+        failed = 1;
+    if (hal->image_id && unload_image(fd, &hal->image_id, "hal.dll"))
+        failed = 1;
+    if (kernel->image_id && unload_image(fd, &kernel->image_id, "ntoskrnl.exe"))
+        failed = 1;
+    if (ioctl(fd, WHISKY_NTMM_PNP_DRAIN, 0)) {
+        perror("drain PnP actions after Registry failure");
+        failed = 1;
+    }
+    if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0)) {
+        perror("unregister after Registry failure");
+        failed = 1;
+    }
+    if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0)) {
+        perror("restore dispatch after Registry failure");
+        failed = 1;
+    }
+    fprintf(stderr, "Registry import failed, provider cleanup %s\n",
+            failed ? "failed" : "complete");
+    return EXIT_FAILURE;
 }
 
 static int start_boot_services(int fd, void *gateway, const char *sequence,
@@ -1077,8 +1082,27 @@ int main(int argc, char **argv)
                       WHISKY_NTMM_PE_EXECUTABLE,
                   &wmilib, "\\SystemRoot\\System32\\drivers\\wmilib.sys");
         }
-        if (registry_snapshot)
-            stage_registry_snapshot(fd, gateway, registry_snapshot);
+        if (registry_snapshot && stage_registry_snapshot(fd, gateway, registry_snapshot))
+            return registry_stage_failure(fd, &kernel, &hal, &wmilib);
+        if (getenv("WHISKY_STANDALONE_PSHED")) {
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            read_image(getenv("WHISKY_STANDALONE_PSHED"), &pshed_data, &pshed_size);
+            stage(fd, gateway, "PSHED.DLL", pshed_data, pshed_size,
+                  WHISKY_NTMM_PE_KERNEL_IMAGE | WHISKY_NTMM_PE_EXPORT_PROVIDER |
+                  WHISKY_NTMM_PE_EXECUTABLE, &pshed, "\\SystemRoot\\System32\\PSHED.DLL");
+            selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+            free(pshed_data);
+            selector = SYSCALL_DISPATCH_FILTER_BLOCK;
+        }
+        /* A staged provider and an initialized HAL are distinct states.
+         * Keep the pre-init path available to semantic fixtures. */
+        if (getenv("WHISKY_STANDALONE_HAL_PHASE7")) {
+            if (!getenv("WHISKY_STANDALONE_HAL")) {
+                fprintf(stderr, "HAL phase 7 requires staged HAL providers\n");
+                return 1;
+            }
+            run_boot_phase(fd, gateway, 7);
+        }
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
         struct whisky_ntmm_pe_load fixture = {
             .image = (uintptr_t)partmgr_data,
@@ -1170,12 +1194,40 @@ int main(int argc, char **argv)
                         (void *)(uintptr_t)start.driver_object, start_result);
             }
         }
+        /* Repeat a full entry/stop on the same mapped image so a fixture
+         * can inspect its own storage after Executive driver teardown. */
+        if (passed && !rejection && getenv("WHISKY_STANDALONE_RESTART")) {
+            struct whisky_ntmm_driver_start again = start;
+            struct whisky_ntmm_driver_stop finish = {};
+            long entry_rc, close_rc = -1;
+            int entry_error, close_error = 0;
+
+            again.entry_status = 0;
+            again.driver_object = 0;
+            entry_rc = ioctl(fd, WHISKY_NTMM_DRIVER_START, &again);
+            entry_error = entry_rc < 0 ? errno : 0;
+            if (!entry_rc && !again.entry_status && again.driver_object) {
+                finish.driver_object = again.driver_object;
+                close_rc = ioctl(fd, WHISKY_NTMM_DRIVER_STOP, &finish);
+                close_error = close_rc < 0 ? errno : 0;
+            }
+            passed = !entry_rc && !again.entry_status && again.driver_object &&
+                     !close_rc && finish.unload_called;
+            fprintf(stderr, "Standalone restart %s start=%ld/%d entry=%08x "
+                    "stop=%ld/%d unload_called=%u\n", passed ? "PASS" : "FAIL",
+                    entry_rc, entry_error, again.entry_status, close_rc, close_error,
+                    finish.unload_called);
+        }
         if (fixture.image_id) {
             image_unload_result = ioctl(fd, WHISKY_NTMM_PE_UNLOAD,
                                         &fixture.image_id);
             image_unload_errno = image_unload_result < 0 ? errno : 0;
         }
         if (image_unload_result)
+            passed = false;
+        if (pshed.image_id && unload_image(fd, &pshed.image_id, "PSHED.DLL"))
+            passed = false;
+        if (wmilib.image_id && unload_image(fd, &wmilib.image_id, "wmilib.sys"))
             passed = false;
         if (hal.image_id && unload_image(fd, &hal.image_id, "hal.dll"))
             passed = false;
@@ -1189,8 +1241,14 @@ int main(int argc, char **argv)
         if (kernel.image_id && unload_image(fd, &kernel.image_id, "ntoskrnl.exe"))
             passed = false;
         selector = SYSCALL_DISPATCH_FILTER_ALLOW;
+        if (ioctl(fd, WHISKY_NTMM_PNP_DRAIN, 0)) {
+            perror("drain PnP actions");
+            passed = false;
+        }
         if (ioctl(fd, WHISKY_NTMM_UNREGISTER, 0) ||
             prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_OFF, 0, 0, 0))
+            passed = false;
+        if (!alpc_views_drained())
             passed = false;
         printf("Standalone PE %s%s%s %s load=%ld/%d executable=%u unresolved=%u "
                "entry=%08x object=%p start=%ld/%d stop=%ld/%d unload_called=%u "
@@ -1257,8 +1315,8 @@ int main(int argc, char **argv)
         return passed ? 0 : 1;
     }
     stage_boot_volume(fd, gateway, &volume_stat);
-    if (registry_snapshot)
-        stage_registry_snapshot(fd, gateway, registry_snapshot);
+    if (registry_snapshot && stage_registry_snapshot(fd, gateway, registry_snapshot))
+        return registry_stage_failure(fd, &kernel, &hal, &wmilib);
     if (getenv("WHISKY_WDF_DIAGNOSTICS"))
         stage_wdf_diagnostics(fd, gateway);
     selector = SYSCALL_DISPATCH_FILTER_BLOCK;

@@ -1,0 +1,22 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwCreateIoCompletion
+    ZwRemoveIoCompletionEx
+    IoSetIoCompletionEx
+    ObReferenceObjectByHandle
+    ObfDereferenceObject
+    ZwClose
+    ZwQueryWnfStateData
+    KeGetCurrentThread
+    KeQueryActiveProcessorCountEx
+    PsCreateSystemThread
+    ZwWaitForSingleObject
+    KeDelayExecutionThread
+    KeInitializeEvent
+    KeSetEvent
+    KeWaitForSingleObject
+    KeAlertThread
+    PsTerminateSystemThread
+    KeInitializeApc
+    KeInsertQueueApc
+    KeGetCurrentIrql

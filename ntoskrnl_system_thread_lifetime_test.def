@@ -1,0 +1,7 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    PsCreateSystemThread
+    PsTerminateSystemThread
+    KeDelayExecutionThread
+    ZwClose
+    DbgPrintEx

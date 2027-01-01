@@ -176,18 +176,36 @@ static int process_audit_image_name_valid(const uint8_t *process, int system)
     NTSTATUS status = SeLocateProcessImageName(process, &first);
     int valid;
 
-    if (!system)
-        return !stored && status == (NTSTATUS)0xc0000225 &&
-               first == (void *)(uintptr_t)1;
     if (status || !first || !stored)
         return 0;
     valid = !SeLocateProcessImageName(process, &second) && second &&
             first != second && first != stored && second != stored &&
-            !stored->length && !stored->maximum_length && !stored->buffer &&
-            !first->length && !first->maximum_length && !first->buffer &&
-            !second->length && !second->maximum_length && !second->buffer &&
             SeLocateProcessImageName(process, (void *)(uintptr_t)1) ==
                 (NTSTATUS)0xc0000005;
+    if (system) {
+        valid = valid && !stored->length && !stored->maximum_length &&
+                !stored->buffer && !first->length && !first->maximum_length &&
+                !first->buffer && !second->length && !second->maximum_length &&
+                !second->buffer;
+    } else if (valid) {
+        const uint16_t *source = (const uint16_t *)stored->buffer;
+        uint16_t *one = (uint16_t *)first->buffer;
+        const uint16_t *two = (const uint16_t *)second->buffer;
+
+        valid = stored->length && !(stored->length & 1) &&
+                stored->maximum_length == stored->length + 2 &&
+                first->length == stored->length && second->length == stored->length &&
+                first->maximum_length == stored->maximum_length &&
+                second->maximum_length == stored->maximum_length &&
+                source && source[0] == '/' && !source[stored->length / 2] &&
+                one == (uint16_t *)(first + 1) && two == (const uint16_t *)(second + 1);
+        for (unsigned int i = 0; valid && i < stored->maximum_length / 2; ++i)
+            valid = one[i] == source[i] && two[i] == source[i];
+        if (valid) {
+            one[0] = 0;
+            valid = source[0] == '/' && two[0] == '/';
+        }
+    }
     if (first != stored)
         ExFreePoolWithTag(first, 0x6e497350);
     if (second && second != first && second != stored)

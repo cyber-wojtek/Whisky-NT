@@ -17,8 +17,6 @@ extern void whisky_nt_seh_use_import_caller(
     struct whisky_seh_context *context);
 extern void whisky_nt_seh_restore_import_caller(
     struct whisky_seh_context *context);
-extern void whisky_nt_seh_retire_imports(
-    const struct whisky_seh_context *context);
 extern void whisky_nt_seh_exception_exit(void);
 extern void whisky_nt_seh_exception_resume(void);
 

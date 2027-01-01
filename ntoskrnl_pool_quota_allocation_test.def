@@ -1,0 +1,10 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ExAllocatePoolWithQuotaTag
+    ExFreePoolWithTag
+    PsGetCurrentProcess
+    KfRaiseIrql
+    KeLowerIrql
+    KeGetCurrentIrql
+    DbgPrintEx
+    __C_specific_handler

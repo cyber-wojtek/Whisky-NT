@@ -40,6 +40,8 @@ modules.order
 /pe_loader_test
 /provider_graph_test
 /driver_graph_test
+/alpc_lifetime_client
+/activity_teb_test
 /dispatcher_graph_test
 
 # CMake and Ninja artifacts

@@ -1,0 +1,11 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwAlpcCreatePort
+    ZwAlpcCreatePortSection
+    ZwAlpcCreateSectionView
+    ZwAlpcDeleteSectionView
+    ZwClose
+    PsGetCurrentProcessId
+    PsSetCreateProcessNotifyRoutine
+    KeDelayExecutionThread
+    DbgPrintEx

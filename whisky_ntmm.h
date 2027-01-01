@@ -151,6 +151,13 @@ struct whisky_ntmm_registry_key_metadata {
     __u64 last_write_time_100ns;
 };
 
+/* One captured WHRG or WHR2 transaction. The caller owns the bytes
+ * until this synchronous ioctl returns. */
+struct whisky_ntmm_registry_snapshot {
+    __u64 bytes;
+    __u64 length;
+};
+
 struct whisky_ntmm_boot_volume {
     __u32 version;
     __u32 initialization_phase;
@@ -234,12 +241,15 @@ struct whisky_ntmm_pci_claim {
 #define WHISKY_NTMM_XSTATE_HANDOFF _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x0b, struct whisky_ntmm_xstate_test)
 #define WHISKY_NTMM_DRIVER_START _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x0c, struct whisky_ntmm_driver_start)
 #define WHISKY_NTMM_DRIVER_STOP _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x0d, struct whisky_ntmm_driver_stop)
+#define WHISKY_NTMM_REGISTRY_SNAPSHOT _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x21, struct whisky_ntmm_registry_snapshot)
 #define WHISKY_NTMM_REGISTRY_SET _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x0e, struct whisky_ntmm_registry_value)
 #define WHISKY_NTMM_REGISTRY_KEY_METADATA _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x1e, struct whisky_ntmm_registry_key_metadata)
 #define WHISKY_NTMM_BOOT_VOLUME _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x0f, struct whisky_ntmm_boot_volume)
 #define WHISKY_NTMM_BOOT_DRIVERS_COMPLETE _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x10)
 #define WHISKY_NTMM_BOOT_PHASE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x11, struct whisky_ntmm_boot_phase)
 #define WHISKY_NTMM_EM_DATABASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x12, struct whisky_ntmm_em_database)
+/* Wait through a complete action-worker pass with no new invalidations. */
+#define WHISKY_NTMM_PNP_DRAIN _IO(WHISKY_NTMM_IOCTL_MAGIC, 0x20)
 #define WHISKY_NTMM_PNP_BIND_FIRMWARE _IOWR(WHISKY_NTMM_IOCTL_MAGIC, 0x13, struct whisky_ntmm_pnp_bind_firmware)
 #define WHISKY_NTMM_PCI_CLAIM _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x14, struct whisky_ntmm_pci_device)
 #define WHISKY_NTMM_PCI_RELEASE _IOW(WHISKY_NTMM_IOCTL_MAGIC, 0x15, struct whisky_ntmm_pci_device)

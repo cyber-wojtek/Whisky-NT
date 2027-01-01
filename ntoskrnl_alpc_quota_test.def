@@ -1,0 +1,14 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    KeGetCurrentThread
+    PsGetCurrentProcess
+    PsGetCurrentProcessId
+    ObfReferenceObject
+    ObfDereferenceObject
+    PsSetCreateProcessNotifyRoutine
+    ZwAlpcCreatePort
+    ZwAlpcCreateResourceReserve
+    ZwAlpcDeleteResourceReserve
+    ZwClose
+    KeDelayExecutionThread
+    DbgPrintEx
